@@ -1,0 +1,1161 @@
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use openresponsor_core::*;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::{FromRow, SqlitePool};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("database error: {0}")]
+    Sqlx(#[from] sqlx::Error),
+    #[error("database migration error: {0}")]
+    Migrate(#[from] sqlx::migrate::MigrateError),
+    #[error("failed to create data directory {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("stored data is invalid: {0}")]
+    InvalidData(String),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+#[derive(Clone)]
+pub struct Store {
+    pool: SqlitePool,
+}
+
+impl Store {
+    pub async fn connect(path: &Path) -> Result<Self, StoreError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| StoreError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(5)
+            .connect_with(options)
+            .await?;
+        Self::from_pool(pool).await
+    }
+
+    pub async fn in_memory() -> Result<Self, StoreError> {
+        let options = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        Self::from_pool(pool).await
+    }
+
+    async fn from_pool(pool: SqlitePool) -> Result<Self, StoreError> {
+        sqlx::migrate!("./migrations").run(&pool).await?;
+        Ok(Self { pool })
+    }
+
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    pub async fn ping(&self) -> Result<(), StoreError> {
+        sqlx::query("SELECT 1").fetch_one(&self.pool).await?;
+        Ok(())
+    }
+
+    // ----- settings -----
+
+    pub async fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT value_json FROM settings WHERE key = ?")
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|(value,)| value))
+    }
+
+    pub async fn set_setting(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        let now = now();
+        sqlx::query(
+            "INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        )
+        .bind(key)
+        .bind(value)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    // ----- providers -----
+
+    pub async fn insert_provider(&self, provider: &Provider) -> Result<(), StoreError> {
+        let settings_json = serde_json::to_string(&provider.settings)?;
+        sqlx::query(
+            "INSERT INTO providers
+             (id, name, kind, display_name, base_url, auth_type, auth_header, settings_json, enabled, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&provider.id)
+        .bind(&provider.name)
+        .bind(provider.kind.as_str())
+        .bind(&provider.display_name)
+        .bind(&provider.base_url)
+        .bind(provider.auth_type.as_str())
+        .bind(&provider.auth_header)
+        .bind(settings_json)
+        .bind(provider.enabled)
+        .bind(provider.created_at)
+        .bind(provider.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_providers(&self) -> Result<Vec<Provider>, StoreError> {
+        let rows = sqlx::query_as::<_, ProviderRow>(
+            "SELECT id, name, kind, display_name, base_url, auth_type, auth_header, settings_json, enabled, created_at, updated_at
+             FROM providers ORDER BY name",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(Provider::try_from).collect()
+    }
+
+    pub async fn get_provider_by_name(&self, name: &str) -> Result<Option<Provider>, StoreError> {
+        let row = sqlx::query_as::<_, ProviderRow>(
+            "SELECT id, name, kind, display_name, base_url, auth_type, auth_header, settings_json, enabled, created_at, updated_at
+             FROM providers WHERE name = ?",
+        )
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(Provider::try_from).transpose()
+    }
+
+    pub async fn get_provider_by_id(&self, id: &str) -> Result<Option<Provider>, StoreError> {
+        let row = sqlx::query_as::<_, ProviderRow>(
+            "SELECT id, name, kind, display_name, base_url, auth_type, auth_header, settings_json, enabled, created_at, updated_at
+             FROM providers WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(Provider::try_from).transpose()
+    }
+
+    pub async fn delete_provider(&self, id: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query("DELETE FROM providers WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn set_provider_enabled(&self, id: &str, enabled: bool) -> Result<bool, StoreError> {
+        let result = sqlx::query("UPDATE providers SET enabled = ?, updated_at = ? WHERE id = ?")
+            .bind(enabled)
+            .bind(now())
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    // ----- credentials -----
+
+    pub async fn insert_credential(&self, credential: &Credential) -> Result<(), StoreError> {
+        let metadata_json = serde_json::to_string(&credential.metadata)?;
+        sqlx::query(
+            "INSERT INTO credentials
+             (id, provider_id, label, secret_encrypted, metadata_json, priority, enabled, expires_at, last_used_at, last_error, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&credential.id)
+        .bind(&credential.provider_id)
+        .bind(&credential.label)
+        .bind(&credential.secret_encrypted)
+        .bind(metadata_json)
+        .bind(credential.priority as i64)
+        .bind(credential.enabled)
+        .bind(credential.expires_at)
+        .bind(credential.last_used_at)
+        .bind(&credential.last_error)
+        .bind(credential.created_at)
+        .bind(credential.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_credentials_by_provider(
+        &self,
+        provider_id: &str,
+    ) -> Result<Vec<Credential>, StoreError> {
+        let rows = sqlx::query_as::<_, CredentialRow>(
+            "SELECT id, provider_id, label, secret_encrypted, metadata_json, priority, enabled, expires_at, last_used_at, last_error, created_at, updated_at
+             FROM credentials WHERE provider_id = ? ORDER BY priority ASC, created_at ASC",
+        )
+        .bind(provider_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(Credential::try_from).collect()
+    }
+
+    pub async fn list_enabled_credentials(
+        &self,
+        provider_id: &str,
+    ) -> Result<Vec<Credential>, StoreError> {
+        let rows = sqlx::query_as::<_, CredentialRow>(
+            "SELECT id, provider_id, label, secret_encrypted, metadata_json, priority, enabled, expires_at, last_used_at, last_error, created_at, updated_at
+             FROM credentials WHERE provider_id = ? AND enabled = 1 ORDER BY priority ASC, created_at ASC",
+        )
+        .bind(provider_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(Credential::try_from).collect()
+    }
+
+    pub async fn delete_credential(&self, id: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query("DELETE FROM credentials WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn update_credential_status(
+        &self,
+        id: &str,
+        last_error: Option<&str>,
+        touch_used: bool,
+    ) -> Result<(), StoreError> {
+        let now = now();
+        if touch_used {
+            sqlx::query(
+                "UPDATE credentials SET last_error = ?, last_used_at = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(last_error)
+            .bind(now)
+            .bind(now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        } else {
+            sqlx::query("UPDATE credentials SET last_error = ?, updated_at = ? WHERE id = ?")
+                .bind(last_error)
+                .bind(now)
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
+    // ----- models -----
+
+    pub async fn insert_model(&self, model: &Model) -> Result<(), StoreError> {
+        let capabilities_json = serde_json::to_string(&model.capabilities)?;
+        let pricing_json = model
+            .pricing
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let metadata_json = serde_json::to_string(&model.metadata)?;
+        sqlx::query(
+            "INSERT INTO models
+             (id, provider_id, upstream_model_id, display_name, capabilities_json, context_window, max_output_tokens, pricing_json, enabled, source, metadata_json, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&model.id)
+        .bind(&model.provider_id)
+        .bind(&model.upstream_model_id)
+        .bind(&model.display_name)
+        .bind(capabilities_json)
+        .bind(model.context_window.map(|v| v as i64))
+        .bind(model.max_output_tokens.map(|v| v as i64))
+        .bind(pricing_json)
+        .bind(model.enabled)
+        .bind(model.source.as_str())
+        .bind(metadata_json)
+        .bind(model.created_at)
+        .bind(model.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Insert or refresh a discovered model, never overwriting manual overrides.
+    pub async fn upsert_discovered_model(&self, model: &Model) -> Result<(), StoreError> {
+        let capabilities_json = serde_json::to_string(&model.capabilities)?;
+        let metadata_json = serde_json::to_string(&model.metadata)?;
+        sqlx::query(
+            "INSERT INTO models
+             (id, provider_id, upstream_model_id, display_name, capabilities_json, context_window, max_output_tokens, pricing_json, enabled, source, metadata_json, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(provider_id, upstream_model_id) DO UPDATE SET
+                 display_name = excluded.display_name,
+                 capabilities_json = excluded.capabilities_json,
+                 metadata_json = excluded.metadata_json,
+                 source = excluded.source,
+                 updated_at = excluded.updated_at
+             WHERE models.source != 'manual'",
+        )
+        .bind(&model.id)
+        .bind(&model.provider_id)
+        .bind(&model.upstream_model_id)
+        .bind(&model.display_name)
+        .bind(capabilities_json)
+        .bind(model.context_window.map(|v| v as i64))
+        .bind(model.max_output_tokens.map(|v| v as i64))
+        .bind(Option::<String>::None)
+        .bind(model.enabled)
+        .bind(model.source.as_str())
+        .bind(metadata_json)
+        .bind(model.created_at)
+        .bind(model.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_models(&self, provider_id: Option<&str>) -> Result<Vec<Model>, StoreError> {
+        let rows = match provider_id {
+            Some(provider_id) => {
+                sqlx::query_as::<_, ModelRow>(
+                    "SELECT id, provider_id, upstream_model_id, display_name, capabilities_json, context_window, max_output_tokens, pricing_json, enabled, source, metadata_json, created_at, updated_at
+                     FROM models WHERE provider_id = ? ORDER BY id",
+                )
+                .bind(provider_id)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query_as::<_, ModelRow>(
+                    "SELECT id, provider_id, upstream_model_id, display_name, capabilities_json, context_window, max_output_tokens, pricing_json, enabled, source, metadata_json, created_at, updated_at
+                     FROM models ORDER BY id",
+                )
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        rows.into_iter().map(Model::try_from).collect()
+    }
+
+    pub async fn get_model(&self, id: &str) -> Result<Option<Model>, StoreError> {
+        let row = sqlx::query_as::<_, ModelRow>(
+            "SELECT id, provider_id, upstream_model_id, display_name, capabilities_json, context_window, max_output_tokens, pricing_json, enabled, source, metadata_json, created_at, updated_at
+             FROM models WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(Model::try_from).transpose()
+    }
+
+    pub async fn delete_model(&self, id: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query("DELETE FROM models WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn set_model_enabled(&self, id: &str, enabled: bool) -> Result<bool, StoreError> {
+        let result = sqlx::query("UPDATE models SET enabled = ?, updated_at = ? WHERE id = ?")
+            .bind(enabled)
+            .bind(now())
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    // ----- API keys -----
+
+    pub async fn insert_api_key(&self, key: &ApiKey) -> Result<(), StoreError> {
+        let scopes_json = serde_json::to_string(&key.scopes)?;
+        let allowed_models_json = key
+            .allowed_models
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        sqlx::query(
+            "INSERT INTO api_keys
+             (id, name, key_prefix, key_hash, scopes_json, allowed_models_json, rpm_limit, tpm_limit, concurrency_limit, expires_at, enabled, last_used_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&key.id)
+        .bind(&key.name)
+        .bind(&key.key_prefix)
+        .bind(&key.key_hash)
+        .bind(scopes_json)
+        .bind(allowed_models_json)
+        .bind(key.rpm_limit.map(|v| v as i64))
+        .bind(key.tpm_limit.map(|v| v as i64))
+        .bind(key.concurrency_limit.map(|v| v as i64))
+        .bind(key.expires_at)
+        .bind(key.enabled)
+        .bind(key.last_used_at)
+        .bind(key.created_at)
+        .bind(key.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn find_api_key_by_hash(&self, hash: &str) -> Result<Option<ApiKey>, StoreError> {
+        let row = sqlx::query_as::<_, ApiKeyRow>(
+            "SELECT id, name, key_prefix, key_hash, scopes_json, allowed_models_json, rpm_limit, tpm_limit, concurrency_limit, expires_at, enabled, last_used_at, created_at, updated_at
+             FROM api_keys WHERE key_hash = ?",
+        )
+        .bind(hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(ApiKey::try_from).transpose()
+    }
+
+    pub async fn get_api_key(&self, id: &str) -> Result<Option<ApiKey>, StoreError> {
+        let row = sqlx::query_as::<_, ApiKeyRow>(
+            "SELECT id, name, key_prefix, key_hash, scopes_json, allowed_models_json, rpm_limit, tpm_limit, concurrency_limit, expires_at, enabled, last_used_at, created_at, updated_at
+             FROM api_keys WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(ApiKey::try_from).transpose()
+    }
+
+    pub async fn list_api_keys(&self) -> Result<Vec<ApiKey>, StoreError> {
+        let rows = sqlx::query_as::<_, ApiKeyRow>(
+            "SELECT id, name, key_prefix, key_hash, scopes_json, allowed_models_json, rpm_limit, tpm_limit, concurrency_limit, expires_at, enabled, last_used_at, created_at, updated_at
+             FROM api_keys ORDER BY created_at",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(ApiKey::try_from).collect()
+    }
+
+    pub async fn set_api_key_enabled(&self, id: &str, enabled: bool) -> Result<bool, StoreError> {
+        let result = sqlx::query("UPDATE api_keys SET enabled = ?, updated_at = ? WHERE id = ?")
+            .bind(enabled)
+            .bind(now())
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn touch_api_key(&self, id: &str) -> Result<(), StoreError> {
+        let now = now();
+        sqlx::query("UPDATE api_keys SET last_used_at = ?, updated_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    // ----- observability -----
+
+    pub async fn insert_request_log(&self, log: &RequestLog) -> Result<(), StoreError> {
+        let metadata_json = serde_json::to_string(&log.metadata)?;
+        sqlx::query(
+            "INSERT OR REPLACE INTO request_logs
+             (request_id, created_at, method, path, api_key_id, model, resolved_model, provider_id, credential_id, status, error_code, latency_ms, ttft_ms, bytes_in, bytes_out, client_ip, user_agent, metadata_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&log.request_id)
+        .bind(log.created_at)
+        .bind(&log.method)
+        .bind(&log.path)
+        .bind(&log.api_key_id)
+        .bind(&log.model)
+        .bind(&log.resolved_model)
+        .bind(&log.provider_id)
+        .bind(&log.credential_id)
+        .bind(log.status as i64)
+        .bind(&log.error_code)
+        .bind(log.latency_ms)
+        .bind(log.ttft_ms)
+        .bind(log.bytes_in)
+        .bind(log.bytes_out)
+        .bind(&log.client_ip)
+        .bind(&log.user_agent)
+        .bind(metadata_json)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn insert_usage_record(&self, record: &UsageRecord) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT OR REPLACE INTO usage_records
+             (id, request_id, created_at, api_key_id, virtual_model, model_id, provider_id, credential_id, endpoint, stream, status, error_class, input_tokens, output_tokens, cached_input_tokens, reasoning_tokens, cost_micros, currency, latency_ms, ttft_ms, upstream_status, usage_estimated)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&record.id)
+        .bind(&record.request_id)
+        .bind(record.created_at)
+        .bind(&record.api_key_id)
+        .bind(&record.virtual_model)
+        .bind(&record.model_id)
+        .bind(&record.provider_id)
+        .bind(&record.credential_id)
+        .bind(&record.endpoint)
+        .bind(record.stream)
+        .bind(record.status as i64)
+        .bind(&record.error_class)
+        .bind(record.input_tokens)
+        .bind(record.output_tokens)
+        .bind(record.cached_input_tokens)
+        .bind(record.reasoning_tokens)
+        .bind(record.cost_micros)
+        .bind(&record.currency)
+        .bind(record.latency_ms)
+        .bind(record.ttft_ms)
+        .bind(record.upstream_status.map(|v| v as i64))
+        .bind(record.usage_estimated)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn insert_usage_and_log(
+        &self,
+        record: &UsageRecord,
+        log: &RequestLog,
+    ) -> Result<(), StoreError> {
+        let metadata_json = serde_json::to_string(&log.metadata)?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT OR REPLACE INTO usage_records
+             (id, request_id, created_at, api_key_id, virtual_model, model_id, provider_id, credential_id, endpoint, stream, status, error_class, input_tokens, output_tokens, cached_input_tokens, reasoning_tokens, cost_micros, currency, latency_ms, ttft_ms, upstream_status, usage_estimated)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&record.id)
+        .bind(&record.request_id)
+        .bind(record.created_at)
+        .bind(&record.api_key_id)
+        .bind(&record.virtual_model)
+        .bind(&record.model_id)
+        .bind(&record.provider_id)
+        .bind(&record.credential_id)
+        .bind(&record.endpoint)
+        .bind(record.stream)
+        .bind(record.status as i64)
+        .bind(&record.error_class)
+        .bind(record.input_tokens)
+        .bind(record.output_tokens)
+        .bind(record.cached_input_tokens)
+        .bind(record.reasoning_tokens)
+        .bind(record.cost_micros)
+        .bind(&record.currency)
+        .bind(record.latency_ms)
+        .bind(record.ttft_ms)
+        .bind(record.upstream_status.map(|v| v as i64))
+        .bind(record.usage_estimated)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT OR REPLACE INTO request_logs
+             (request_id, created_at, method, path, api_key_id, model, resolved_model, provider_id, credential_id, status, error_code, latency_ms, ttft_ms, bytes_in, bytes_out, client_ip, user_agent, metadata_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&log.request_id)
+        .bind(log.created_at)
+        .bind(&log.method)
+        .bind(&log.path)
+        .bind(&log.api_key_id)
+        .bind(&log.model)
+        .bind(&log.resolved_model)
+        .bind(&log.provider_id)
+        .bind(&log.credential_id)
+        .bind(log.status as i64)
+        .bind(&log.error_code)
+        .bind(log.latency_ms)
+        .bind(log.ttft_ms)
+        .bind(log.bytes_in)
+        .bind(log.bytes_out)
+        .bind(&log.client_ip)
+        .bind(&log.user_agent)
+        .bind(metadata_json)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn usage_summary(&self) -> Result<UsageSummary, StoreError> {
+        let row = sqlx::query_as::<_, UsageSummaryRow>(
+            "SELECT COUNT(*) AS requests,
+                    COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                    COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                    COALESCE(SUM(cost_micros), 0) AS cost_micros,
+                    COALESCE(SUM(CASE WHEN usage_estimated THEN 1 ELSE 0 END), 0) AS estimated_requests
+             FROM usage_records",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(UsageSummary {
+            requests: row.requests,
+            input_tokens: row.input_tokens,
+            output_tokens: row.output_tokens,
+            cost_micros: row.cost_micros,
+            estimated_requests: row.estimated_requests,
+        })
+    }
+
+    pub async fn insert_audit_log(&self, log: &AuditLog) -> Result<(), StoreError> {
+        let before_json = log.before.as_ref().map(serde_json::to_string).transpose()?;
+        let after_json = log.after.as_ref().map(serde_json::to_string).transpose()?;
+        sqlx::query(
+            "INSERT INTO audit_logs (id, created_at, actor, action, resource_type, resource_id, before_json, after_json, ip)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&log.id)
+        .bind(log.created_at)
+        .bind(&log.actor)
+        .bind(&log.action)
+        .bind(&log.resource_type)
+        .bind(&log.resource_id)
+        .bind(before_json)
+        .bind(after_json)
+        .bind(&log.ip)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
+#[derive(FromRow)]
+struct ProviderRow {
+    id: String,
+    name: String,
+    kind: String,
+    display_name: Option<String>,
+    base_url: String,
+    auth_type: String,
+    auth_header: Option<String>,
+    settings_json: String,
+    enabled: bool,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl TryFrom<ProviderRow> for Provider {
+    type Error = StoreError;
+
+    fn try_from(row: ProviderRow) -> Result<Self, Self::Error> {
+        let kind = row
+            .kind
+            .parse::<ProviderKind>()
+            .map_err(StoreError::InvalidData)?;
+        let auth_type = row
+            .auth_type
+            .parse::<AuthType>()
+            .map_err(StoreError::InvalidData)?;
+        let settings = if row.settings_json.trim().is_empty() {
+            ProviderSettings::default()
+        } else {
+            serde_json::from_str(&row.settings_json)?
+        };
+        Ok(Self {
+            id: row.id,
+            name: row.name,
+            kind,
+            display_name: row.display_name,
+            base_url: row.base_url,
+            auth_type,
+            auth_header: row.auth_header,
+            settings,
+            enabled: row.enabled,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct CredentialRow {
+    id: String,
+    provider_id: String,
+    label: String,
+    secret_encrypted: Vec<u8>,
+    metadata_json: String,
+    priority: i64,
+    enabled: bool,
+    expires_at: Option<DateTime<Utc>>,
+    last_used_at: Option<DateTime<Utc>>,
+    last_error: Option<String>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl TryFrom<CredentialRow> for Credential {
+    type Error = StoreError;
+
+    fn try_from(row: CredentialRow) -> Result<Self, Self::Error> {
+        let metadata = if row.metadata_json.trim().is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_str(&row.metadata_json)?
+        };
+        Ok(Self {
+            id: row.id,
+            provider_id: row.provider_id,
+            label: row.label,
+            secret_encrypted: row.secret_encrypted,
+            metadata,
+            priority: row.priority as i32,
+            enabled: row.enabled,
+            expires_at: row.expires_at,
+            last_used_at: row.last_used_at,
+            last_error: row.last_error,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct ModelRow {
+    id: String,
+    provider_id: String,
+    upstream_model_id: String,
+    display_name: Option<String>,
+    capabilities_json: String,
+    context_window: Option<i64>,
+    max_output_tokens: Option<i64>,
+    pricing_json: Option<String>,
+    enabled: bool,
+    source: String,
+    metadata_json: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl TryFrom<ModelRow> for Model {
+    type Error = StoreError;
+
+    fn try_from(row: ModelRow) -> Result<Self, Self::Error> {
+        let capabilities = if row.capabilities_json.trim().is_empty() {
+            Capabilities::default()
+        } else {
+            serde_json::from_str(&row.capabilities_json)?
+        };
+        let pricing = row
+            .pricing_json
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(serde_json::from_str::<Pricing>)
+            .transpose()?;
+        let metadata = if row.metadata_json.trim().is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_str(&row.metadata_json)?
+        };
+        let source = row
+            .source
+            .parse::<ModelSource>()
+            .map_err(StoreError::InvalidData)?;
+        Ok(Self {
+            id: row.id,
+            provider_id: row.provider_id,
+            upstream_model_id: row.upstream_model_id,
+            display_name: row.display_name,
+            capabilities,
+            context_window: row.context_window.map(|v| v as u32),
+            max_output_tokens: row.max_output_tokens.map(|v| v as u32),
+            pricing,
+            enabled: row.enabled,
+            source,
+            metadata,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct ApiKeyRow {
+    id: String,
+    name: String,
+    key_prefix: String,
+    key_hash: String,
+    scopes_json: String,
+    allowed_models_json: Option<String>,
+    rpm_limit: Option<i64>,
+    tpm_limit: Option<i64>,
+    concurrency_limit: Option<i64>,
+    expires_at: Option<DateTime<Utc>>,
+    enabled: bool,
+    last_used_at: Option<DateTime<Utc>>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl TryFrom<ApiKeyRow> for ApiKey {
+    type Error = StoreError;
+
+    fn try_from(row: ApiKeyRow) -> Result<Self, Self::Error> {
+        let scopes: Vec<String> = if row.scopes_json.trim().is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str(&row.scopes_json)?
+        };
+        let allowed_models = row
+            .allowed_models_json
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(serde_json::from_str::<Vec<String>>)
+            .transpose()?;
+        Ok(Self {
+            id: row.id,
+            name: row.name,
+            key_prefix: row.key_prefix,
+            key_hash: row.key_hash,
+            scopes,
+            allowed_models,
+            rpm_limit: row.rpm_limit.map(|v| v as u32),
+            tpm_limit: row.tpm_limit.map(|v| v as u64),
+            concurrency_limit: row.concurrency_limit.map(|v| v as u32),
+            expires_at: row.expires_at,
+            enabled: row.enabled,
+            last_used_at: row.last_used_at,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct UsageSummaryRow {
+    requests: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cost_micros: i64,
+    estimated_requests: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_provider() -> Provider {
+        let ts = now();
+        Provider {
+            id: new_id(),
+            name: "openai-main".to_string(),
+            kind: ProviderKind::OpenAi,
+            display_name: Some("OpenAI".to_string()),
+            base_url: "https://api.openai.com/v1".to_string(),
+            auth_type: AuthType::Bearer,
+            auth_header: None,
+            settings: ProviderSettings::default(),
+            enabled: true,
+            created_at: ts,
+            updated_at: ts,
+        }
+    }
+
+    fn sample_credential(provider_id: &str) -> Credential {
+        let ts = now();
+        Credential {
+            id: new_id(),
+            provider_id: provider_id.to_string(),
+            label: "primary".to_string(),
+            secret_encrypted: vec![9, 8, 7],
+            metadata: json!({}),
+            priority: 1,
+            enabled: true,
+            expires_at: None,
+            last_used_at: None,
+            last_error: None,
+            created_at: ts,
+            updated_at: ts,
+        }
+    }
+
+    fn sample_model(provider_id: &str) -> Model {
+        let ts = now();
+        Model {
+            id: "openai-main/gpt-4.1".to_string(),
+            provider_id: provider_id.to_string(),
+            upstream_model_id: "gpt-4.1".to_string(),
+            display_name: Some("GPT-4.1".to_string()),
+            capabilities: Capabilities::default(),
+            context_window: Some(128_000),
+            max_output_tokens: Some(16_384),
+            pricing: Some(Pricing {
+                currency: "USD".to_string(),
+                input_per_million: 2.0,
+                output_per_million: 8.0,
+                cached_input_per_million: None,
+            }),
+            enabled: true,
+            source: ModelSource::Discovered,
+            metadata: json!({"owned_by": "openai"}),
+            created_at: ts,
+            updated_at: ts,
+        }
+    }
+
+    fn sample_api_key() -> ApiKey {
+        let ts = now();
+        ApiKey {
+            id: new_id(),
+            name: "dev".to_string(),
+            key_prefix: "or_live_abcdef".to_string(),
+            key_hash: "hash-1".to_string(),
+            scopes: vec!["chat".to_string(), "models".to_string()],
+            allowed_models: Some(vec!["openai-main/gpt-4.1".to_string()]),
+            rpm_limit: Some(60),
+            tpm_limit: None,
+            concurrency_limit: Some(4),
+            expires_at: None,
+            enabled: true,
+            last_used_at: None,
+            created_at: ts,
+            updated_at: ts,
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_crud_roundtrip() {
+        let store = Store::in_memory().await.expect("store");
+        let provider = sample_provider();
+        store.insert_provider(&provider).await.expect("insert");
+        let loaded = store
+            .get_provider_by_name("openai-main")
+            .await
+            .expect("get")
+            .expect("exists");
+        assert_eq!(loaded.id, provider.id);
+        assert_eq!(loaded.kind, ProviderKind::OpenAi);
+        assert_eq!(store.list_providers().await.expect("list").len(), 1);
+        assert!(store.delete_provider(&provider.id).await.expect("delete"));
+        assert!(store.list_providers().await.expect("list").is_empty());
+    }
+
+    #[tokio::test]
+    async fn credential_roundtrip_and_status_update() {
+        let store = Store::in_memory().await.expect("store");
+        let provider = sample_provider();
+        store
+            .insert_provider(&provider)
+            .await
+            .expect("insert provider");
+        let credential = sample_credential(&provider.id);
+        store.insert_credential(&credential).await.expect("insert");
+        let loaded = store
+            .list_enabled_credentials(&provider.id)
+            .await
+            .expect("list");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].secret_encrypted, vec![9, 8, 7]);
+
+        store
+            .update_credential_status(&credential.id, Some("rate limited"), false)
+            .await
+            .expect("update");
+        let loaded = store
+            .list_credentials_by_provider(&provider.id)
+            .await
+            .expect("list");
+        assert_eq!(loaded[0].last_error.as_deref(), Some("rate limited"));
+        assert!(loaded[0].last_used_at.is_none());
+
+        store
+            .update_credential_status(&credential.id, None, true)
+            .await
+            .expect("update");
+        let loaded = store
+            .list_credentials_by_provider(&provider.id)
+            .await
+            .expect("list");
+        assert!(loaded[0].last_error.is_none());
+        assert!(loaded[0].last_used_at.is_some());
+
+        // Deleting the provider cascades to credentials.
+        assert!(store.delete_provider(&provider.id).await.expect("delete"));
+        assert!(store
+            .list_credentials_by_provider(&provider.id)
+            .await
+            .expect("list")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn discovered_upsert_does_not_overwrite_manual_model() {
+        let store = Store::in_memory().await.expect("store");
+        let provider = sample_provider();
+        store
+            .insert_provider(&provider)
+            .await
+            .expect("insert provider");
+
+        let discovered = sample_model(&provider.id);
+        store
+            .upsert_discovered_model(&discovered)
+            .await
+            .expect("upsert");
+        let loaded = store
+            .get_model("openai-main/gpt-4.1")
+            .await
+            .expect("get")
+            .expect("exists");
+        assert_eq!(loaded.source, ModelSource::Discovered);
+
+        let mut manual = sample_model(&provider.id);
+        manual.source = ModelSource::Manual;
+        manual.display_name = Some("Manual Name".to_string());
+        manual.upstream_model_id = "manual-model".to_string();
+        manual.id = "openai-main/manual-model".to_string();
+        store.insert_model(&manual).await.expect("insert manual");
+
+        // A second discovery pass with the same upstream id must not overwrite the manual row.
+        let mut rediscovered = manual.clone();
+        rediscovered.source = ModelSource::Discovered;
+        rediscovered.display_name = Some("Discovery Name".to_string());
+        store
+            .upsert_discovered_model(&rediscovered)
+            .await
+            .expect("upsert manual conflict");
+        let loaded = store
+            .get_model("openai-main/manual-model")
+            .await
+            .expect("get")
+            .expect("exists");
+        assert_eq!(loaded.display_name.as_deref(), Some("Manual Name"));
+        assert_eq!(loaded.source, ModelSource::Manual);
+    }
+
+    #[tokio::test]
+    async fn api_key_lookup_and_revoke() {
+        let store = Store::in_memory().await.expect("store");
+        let key = sample_api_key();
+        store.insert_api_key(&key).await.expect("insert");
+        let loaded = store
+            .find_api_key_by_hash("hash-1")
+            .await
+            .expect("find")
+            .expect("exists");
+        assert_eq!(loaded.name, "dev");
+        assert_eq!(loaded.rpm_limit, Some(60));
+        assert_eq!(
+            loaded.allowed_models,
+            Some(vec!["openai-main/gpt-4.1".to_string()])
+        );
+        store.touch_api_key(&key.id).await.expect("touch");
+        let loaded = store
+            .get_api_key(&key.id)
+            .await
+            .expect("get")
+            .expect("exists");
+        assert!(loaded.last_used_at.is_some());
+        assert!(store
+            .set_api_key_enabled(&key.id, false)
+            .await
+            .expect("revoke"));
+        let loaded = store
+            .get_api_key(&key.id)
+            .await
+            .expect("get")
+            .expect("exists");
+        assert!(!loaded.enabled);
+    }
+
+    #[tokio::test]
+    async fn usage_and_log_are_written_together() {
+        let store = Store::in_memory().await.expect("store");
+        let ts = now();
+        let usage = UsageRecord {
+            id: new_id(),
+            request_id: "req-1".to_string(),
+            created_at: ts,
+            api_key_id: None,
+            virtual_model: Some("openai-main/gpt-4.1".to_string()),
+            model_id: Some("openai-main/gpt-4.1".to_string()),
+            provider_id: None,
+            credential_id: None,
+            endpoint: "/v1/chat/completions".to_string(),
+            stream: false,
+            status: 200,
+            error_class: None,
+            input_tokens: 10,
+            output_tokens: 20,
+            cached_input_tokens: 0,
+            reasoning_tokens: 0,
+            cost_micros: Some(500),
+            currency: Some("USD".to_string()),
+            latency_ms: 12,
+            ttft_ms: None,
+            upstream_status: Some(200),
+            usage_estimated: false,
+        };
+        let log = RequestLog {
+            request_id: "req-1".to_string(),
+            created_at: ts,
+            method: "POST".to_string(),
+            path: "/v1/chat/completions".to_string(),
+            api_key_id: None,
+            model: Some("openai-main/gpt-4.1".to_string()),
+            resolved_model: Some("openai-main/gpt-4.1".to_string()),
+            provider_id: None,
+            credential_id: None,
+            status: 200,
+            error_code: None,
+            latency_ms: 12,
+            ttft_ms: None,
+            bytes_in: 100,
+            bytes_out: 200,
+            client_ip: Some("127.0.0.1".to_string()),
+            user_agent: None,
+            metadata: json!({"attempts": 1}),
+        };
+        store
+            .insert_usage_and_log(&usage, &log)
+            .await
+            .expect("insert pair");
+        let summary = store.usage_summary().await.expect("summary");
+        assert_eq!(summary.requests, 1);
+        assert_eq!(summary.input_tokens, 10);
+        assert_eq!(summary.output_tokens, 20);
+        assert_eq!(summary.cost_micros, 500);
+        assert_eq!(summary.estimated_requests, 0);
+    }
+
+    #[tokio::test]
+    async fn settings_roundtrip() {
+        let store = Store::in_memory().await.expect("store");
+        assert!(store.get_setting("missing").await.expect("get").is_none());
+        store
+            .set_setting("admin_token_hash", "abc")
+            .await
+            .expect("set");
+        store
+            .set_setting("admin_token_hash", "def")
+            .await
+            .expect("update");
+        assert_eq!(
+            store.get_setting("admin_token_hash").await.expect("get"),
+            Some("def".to_string())
+        );
+    }
+}

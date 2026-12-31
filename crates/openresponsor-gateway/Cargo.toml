@@ -1,0 +1,33 @@
+[package]
+name = "openresponsor-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HTTP gateway for OpenResponsor (OpenAI-compatible ingress)"
+
+[dependencies]
+async-stream.workspace = true
+axum.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+openresponsor-config.workspace = true
+openresponsor-core.workspace = true
+openresponsor-protocol.workspace = true
+openresponsor-provider.workspace = true
+openresponsor-router.workspace = true
+openresponsor-secrets.workspace = true
+openresponsor-store.workspace = true
+openresponsor-usage.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+openresponsor-testkit.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

@@ -1,0 +1,9 @@
+[package]
+name = "openresponsor-usage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Token usage and cost accounting helpers for OpenResponsor"
+
+[dependencies]
+openresponsor-core.workspace = true

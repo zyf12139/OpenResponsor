@@ -1,0 +1,393 @@
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_stream::stream;
+use axum::body::{Body, Bytes};
+use axum::extract::State;
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::Response;
+use axum::routing::{get, post};
+use axum::Router;
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+#[derive(Debug, Clone)]
+pub struct RecordedRequest {
+    pub method: String,
+    pub path: String,
+    pub authorization: Option<String>,
+    pub api_key_header: Option<String>,
+    pub body: Value,
+}
+
+#[derive(Debug, Clone)]
+struct MockConfig {
+    rate_limited_secrets: Vec<String>,
+    forced_error: Option<(u16, Value)>,
+    stream_chunk_size: usize,
+    stream_delay_ms: u64,
+}
+
+impl Default for MockConfig {
+    fn default() -> Self {
+        Self {
+            rate_limited_secrets: Vec::new(),
+            forced_error: None,
+            stream_chunk_size: 7,
+            stream_delay_ms: 2,
+        }
+    }
+}
+
+struct MockInner {
+    config: Mutex<MockConfig>,
+    requests: Mutex<Vec<RecordedRequest>>,
+}
+
+pub struct MockUpstream {
+    addr: SocketAddr,
+    inner: Arc<MockInner>,
+    shutdown: Option<oneshot::Sender<()>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl MockUpstream {
+    pub async fn start() -> Result<Self, std::io::Error> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let inner = Arc::new(MockInner {
+            config: Mutex::new(MockConfig::default()),
+            requests: Mutex::new(Vec::new()),
+        });
+        let app = Router::new()
+            .route("/v1/models", get(models_handler))
+            .route("/v1/chat/completions", post(chat_handler))
+            .route("/api/tags", get(ollama_tags_handler))
+            .with_state(inner.clone());
+        let (tx, rx) = oneshot::channel::<()>();
+        let join = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        Ok(Self {
+            addr,
+            inner,
+            shutdown: Some(tx),
+            join: Some(join),
+        })
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    pub fn rate_limit_secret(&self, secret: &str) {
+        self.inner
+            .config
+            .lock()
+            .expect("mock config lock")
+            .rate_limited_secrets
+            .push(secret.to_string());
+    }
+
+    pub fn force_error(&self, status: u16, body: Value) {
+        self.inner
+            .config
+            .lock()
+            .expect("mock config lock")
+            .forced_error = Some((status, body));
+    }
+
+    pub fn clear_forced_error(&self) {
+        self.inner
+            .config
+            .lock()
+            .expect("mock config lock")
+            .forced_error = None;
+    }
+
+    pub fn set_stream_timing(&self, chunk_size: usize, delay_ms: u64) {
+        let mut config = self.inner.config.lock().expect("mock config lock");
+        config.stream_chunk_size = chunk_size.max(1);
+        config.stream_delay_ms = delay_ms;
+    }
+
+    pub fn requests(&self) -> Vec<RecordedRequest> {
+        self.inner
+            .requests
+            .lock()
+            .expect("mock requests lock")
+            .clone()
+    }
+
+    pub fn request_count(&self) -> usize {
+        self.inner
+            .requests
+            .lock()
+            .expect("mock requests lock")
+            .len()
+    }
+
+    pub fn clear_requests(&self) {
+        self.inner
+            .requests
+            .lock()
+            .expect("mock requests lock")
+            .clear();
+    }
+
+    pub async fn shutdown(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(join) = self.join.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+        }
+    }
+}
+
+impl Drop for MockUpstream {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(join) = self.join.take() {
+            join.abort();
+        }
+    }
+}
+
+async fn models_handler(State(inner): State<Arc<MockInner>>, headers: HeaderMap) -> Response {
+    inner.requests.lock().expect("lock").push(RecordedRequest {
+        method: "GET".to_string(),
+        path: "/v1/models".to_string(),
+        authorization: header_string(&headers, AUTHORIZATION.as_str()),
+        api_key_header: header_string(&headers, "x-api-key"),
+        body: Value::Null,
+    });
+    json_response(
+        200,
+        json!({
+            "object": "list",
+            "data": [
+                {"id": "mock-model", "object": "model", "created": 0, "owned_by": "mock"},
+                {"id": "mock-model-2", "object": "model", "created": 0, "owned_by": "mock"}
+            ]
+        }),
+    )
+}
+
+async fn ollama_tags_handler(State(inner): State<Arc<MockInner>>, headers: HeaderMap) -> Response {
+    inner.requests.lock().expect("lock").push(RecordedRequest {
+        method: "GET".to_string(),
+        path: "/api/tags".to_string(),
+        authorization: header_string(&headers, AUTHORIZATION.as_str()),
+        api_key_header: header_string(&headers, "x-api-key"),
+        body: Value::Null,
+    });
+    json_response(
+        200,
+        json!({
+            "models": [
+                {"name": "llama3.2:latest", "model": "llama3.2:latest", "size": 1234}
+            ]
+        }),
+    )
+}
+
+async fn chat_handler(
+    State(inner): State<Arc<MockInner>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let body_json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let authorization = header_string(&headers, AUTHORIZATION.as_str());
+    let api_key_header = header_string(&headers, "x-api-key");
+    inner.requests.lock().expect("lock").push(RecordedRequest {
+        method: "POST".to_string(),
+        path: "/v1/chat/completions".to_string(),
+        authorization: authorization.clone(),
+        api_key_header: api_key_header.clone(),
+        body: body_json.clone(),
+    });
+
+    let secret = authorization
+        .as_deref()
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .or(api_key_header.as_deref())
+        .unwrap_or("")
+        .to_string();
+    let config = inner.config.lock().expect("config lock").clone();
+
+    if config
+        .rate_limited_secrets
+        .iter()
+        .any(|limited| limited == &secret)
+    {
+        let mut response = json_response(
+            429,
+            json!({"error": {"message": "rate limited", "type": "rate_limit_error", "code": "rate_limit_exceeded"}}),
+        );
+        response
+            .headers_mut()
+            .insert("retry-after", HeaderValue::from_static("1"));
+        return response;
+    }
+    if let Some((status, body)) = &config.forced_error {
+        return json_response(*status, body.clone());
+    }
+
+    let streaming = body_json
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let model = body_json
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("mock-model")
+        .to_string();
+
+    if streaming {
+        stream_response(&model, &body_json, &config)
+    } else {
+        json_response(
+            200,
+            json!({
+                "id": "chatcmpl-mock",
+                "object": "chat.completion",
+                "created": 0,
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "Hello from mock"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {
+                    "prompt_tokens": 5,
+                    "completion_tokens": 3,
+                    "total_tokens": 8
+                }
+            }),
+        )
+    }
+}
+
+fn stream_response(model: &str, request: &Value, config: &MockConfig) -> Response {
+    let include_usage = request
+        .pointer("/stream_options/include_usage")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut payloads = vec![
+        format!(
+            "data: {}\n\n",
+            json!({
+                "id": "chatcmpl-mock",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": model,
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]
+            })
+        ),
+        format!(
+            "data: {}\n\n",
+            json!({
+                "id": "chatcmpl-mock",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": model,
+                "choices": [{"index": 0, "delta": {"content": "Hello"}, "finish_reason": null}]
+            })
+        ),
+        format!(
+            "data: {}\n\n",
+            json!({
+                "id": "chatcmpl-mock",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": model,
+                "choices": [{"index": 0, "delta": {"content": " world"}, "finish_reason": null}]
+            })
+        ),
+        format!(
+            "data: {}\n\n",
+            json!({
+                "id": "chatcmpl-mock",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": model,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+            })
+        ),
+    ];
+    if include_usage {
+        payloads.push(format!(
+            "data: {}\n\n",
+            json!({
+                "id": "chatcmpl-mock",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": model,
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 5,
+                    "completion_tokens": 2,
+                    "total_tokens": 7,
+                    "prompt_tokens_details": {"cached_tokens": 1}
+                }
+            })
+        ));
+    }
+    payloads.push("data: [DONE]\n\n".to_string());
+
+    let full = payloads.concat().into_bytes();
+    let chunks: Vec<Bytes> = full
+        .chunks(config.stream_chunk_size.max(1))
+        .map(Bytes::copy_from_slice)
+        .collect();
+    let delay = Duration::from_millis(config.stream_delay_ms);
+    let body_stream = stream! {
+        for chunk in chunks {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            yield Ok::<Bytes, std::io::Error>(chunk);
+        }
+    };
+    let mut response = Response::new(Body::from_stream(body_stream));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    response
+}
+
+fn json_response(status: u16, body: Value) -> Response {
+    let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
+    let mut response = Response::new(Body::from(bytes));
+    *response.status_mut() =
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
+}
+
+fn header_string(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(ToString::to_string)
+}

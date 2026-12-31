@@ -1,0 +1,31 @@
+# OpenResponsor bootstrap configuration.
+# Providers, credentials, models and API keys are managed in SQLite via CLI/Admin API/Web UI.
+# Environment variables (OPENRESPONSOR_*) override values in this file.
+
+[server]
+listen = "127.0.0.1:8787"
+allow_remote = false
+shutdown_grace_secs = 30
+request_body_limit_bytes = 10485760
+connect_timeout_secs = 10
+upstream_read_timeout_secs = 120
+upstream_total_timeout_secs = 600
+
+[data]
+dir = ""
+
+[logging]
+level = "info"
+format = "pretty"
+retention_days = 30
+capture_bodies = false
+
+[security]
+master_key_source = "auto"
+allow_anonymous_localhost = false
+
+[web]
+enabled = true
+
+[metrics]
+enabled = false

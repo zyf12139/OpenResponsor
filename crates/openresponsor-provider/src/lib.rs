@@ -1,0 +1,479 @@
+use std::pin::Pin;
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures_util::Stream;
+use openresponsor_core::{classify_http_status, AuthType, ErrorClass, Provider, ProviderKind};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, RETRY_AFTER};
+use reqwest::Client;
+use serde_json::Value;
+use thiserror::Error;
+
+pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
+
+#[derive(Debug, Error)]
+pub enum ProviderError {
+    #[error("HTTP request failed: {0}")]
+    Request(#[from] reqwest::Error),
+    #[error("invalid provider configuration: {0}")]
+    InvalidConfig(String),
+    #[error("upstream returned HTTP {status}: {message}")]
+    Upstream { status: u16, message: String },
+    #[error("invalid upstream response: {0}")]
+    InvalidResponse(String),
+    #[error("operation is not supported: {0}")]
+    Unsupported(String),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct UpstreamTimeouts {
+    pub connect: Duration,
+    pub read: Duration,
+    pub total: Duration,
+}
+
+impl Default for UpstreamTimeouts {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(10),
+            read: Duration::from_secs(120),
+            total: Duration::from_secs(600),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteModel {
+    pub id: String,
+    pub display_name: Option<String>,
+    pub metadata: Value,
+}
+
+pub enum ChatOutcome {
+    Success {
+        status: u16,
+        content_type: Option<String>,
+        body: Bytes,
+    },
+    Stream {
+        status: u16,
+        content_type: Option<String>,
+        stream: ByteStream,
+    },
+    HttpError {
+        status: u16,
+        body: Bytes,
+        class: ErrorClass,
+        retry_after: Option<Duration>,
+    },
+    Transport {
+        class: ErrorClass,
+        message: String,
+    },
+}
+
+#[derive(Clone)]
+pub struct ProviderClient {
+    http: Client,
+    timeouts: UpstreamTimeouts,
+}
+
+impl std::fmt::Debug for ProviderClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderClient")
+            .field("timeouts", &self.timeouts)
+            .finish()
+    }
+}
+
+impl ProviderClient {
+    pub fn new(timeouts: UpstreamTimeouts) -> Result<Self, ProviderError> {
+        let http = Client::builder()
+            .connect_timeout(timeouts.connect)
+            .read_timeout(timeouts.read)
+            .user_agent(concat!("OpenResponsor/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        Ok(Self { http, timeouts })
+    }
+
+    /// List remote models for a provider. Ollama uses its native tags endpoint first.
+    pub async fn list_models(
+        &self,
+        provider: &Provider,
+        secret: Option<&str>,
+    ) -> Result<Vec<RemoteModel>, ProviderError> {
+        if provider.kind == ProviderKind::Ollama {
+            match self.fetch_ollama_models(provider, secret).await {
+                Ok(models) => return Ok(models),
+                Err(ProviderError::Upstream { status: 404, .. })
+                | Err(ProviderError::Request(_)) => {
+                    // Fall back to the OpenAI-compatible /v1/models endpoint.
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        self.fetch_openai_models(provider, secret).await
+    }
+
+    async fn fetch_ollama_models(
+        &self,
+        provider: &Provider,
+        secret: Option<&str>,
+    ) -> Result<Vec<RemoteModel>, ProviderError> {
+        let url = ollama_tags_url(provider);
+        let headers = build_headers(provider, secret)?;
+        let response = self
+            .http
+            .get(url)
+            .headers(headers)
+            .timeout(self.timeouts.total)
+            .send()
+            .await?;
+        let status = response.status();
+        let bytes = response.bytes().await?;
+        if !status.is_success() {
+            return Err(ProviderError::Upstream {
+                status: status.as_u16(),
+                message: summarize_error_body(&bytes),
+            });
+        }
+        let value: Value = serde_json::from_slice(&bytes).map_err(|e| {
+            ProviderError::InvalidResponse(format!("invalid Ollama tags JSON: {e}"))
+        })?;
+        let mut models = Vec::new();
+        if let Some(items) = value.get("models").and_then(Value::as_array) {
+            for item in items {
+                let id = item
+                    .get("name")
+                    .or_else(|| item.get("model"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                if let Some(id) = id {
+                    models.push(RemoteModel {
+                        display_name: Some(id.clone()),
+                        id,
+                        metadata: item.clone(),
+                    });
+                }
+            }
+        }
+        Ok(models)
+    }
+
+    async fn fetch_openai_models(
+        &self,
+        provider: &Provider,
+        secret: Option<&str>,
+    ) -> Result<Vec<RemoteModel>, ProviderError> {
+        let url = models_url(provider);
+        let headers = build_headers(provider, secret)?;
+        let response = self
+            .http
+            .get(url)
+            .headers(headers)
+            .timeout(self.timeouts.total)
+            .send()
+            .await?;
+        let status = response.status();
+        let bytes = response.bytes().await?;
+        if !status.is_success() {
+            return Err(ProviderError::Upstream {
+                status: status.as_u16(),
+                message: summarize_error_body(&bytes),
+            });
+        }
+        let value: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| ProviderError::InvalidResponse(format!("invalid models JSON: {e}")))?;
+        let mut models = Vec::new();
+        if let Some(items) = value.get("data").and_then(Value::as_array) {
+            for item in items {
+                if let Some(id) = item.get("id").and_then(Value::as_str) {
+                    models.push(RemoteModel {
+                        id: id.to_string(),
+                        display_name: Some(id.to_string()),
+                        metadata: item.clone(),
+                    });
+                }
+            }
+        }
+        Ok(models)
+    }
+
+    /// Execute a prepared chat completion request. `prepared_body` must already target the
+    /// upstream model id and include any stream options needed for usage accounting.
+    pub async fn chat(
+        &self,
+        provider: &Provider,
+        secret: Option<&str>,
+        prepared_body: &Value,
+        streaming: bool,
+    ) -> Result<ChatOutcome, ProviderError> {
+        let url = chat_completions_url(provider);
+        let headers = build_headers(provider, secret)?;
+        let mut request = self.http.post(url).headers(headers).json(prepared_body);
+        if !streaming {
+            request = request.timeout(self.timeouts.total);
+        }
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(err) => {
+                let class = if err.is_timeout() {
+                    ErrorClass::Timeout
+                } else {
+                    ErrorClass::Upstream
+                };
+                return Ok(ChatOutcome::Transport {
+                    class,
+                    message: err.to_string(),
+                });
+            }
+        };
+
+        let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(ToString::to_string);
+
+        if response.status().is_success() {
+            if streaming {
+                let stream = response.bytes_stream();
+                return Ok(ChatOutcome::Stream {
+                    status,
+                    content_type,
+                    stream: Box::pin(stream),
+                });
+            }
+            return match response.bytes().await {
+                Ok(body) => Ok(ChatOutcome::Success {
+                    status,
+                    content_type,
+                    body,
+                }),
+                Err(err) => {
+                    let class = if err.is_timeout() {
+                        ErrorClass::Timeout
+                    } else {
+                        ErrorClass::Upstream
+                    };
+                    Ok(ChatOutcome::Transport {
+                        class,
+                        message: err.to_string(),
+                    })
+                }
+            };
+        }
+
+        let retry_after = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(parse_retry_after);
+        let body = match response.bytes().await {
+            Ok(body) => body,
+            Err(err) => {
+                return Ok(ChatOutcome::Transport {
+                    class: ErrorClass::Upstream,
+                    message: err.to_string(),
+                });
+            }
+        };
+        let body_text = String::from_utf8_lossy(&body);
+        let class = classify_http_status(status, &body_text);
+        Ok(ChatOutcome::HttpError {
+            status,
+            body,
+            class,
+            retry_after,
+        })
+    }
+}
+
+pub fn include_stream_usage(provider: &Provider) -> bool {
+    provider.kind != ProviderKind::Ollama
+}
+
+pub fn chat_completions_url(provider: &Provider) -> String {
+    let base = provider.base_url.trim_end_matches('/');
+    if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else {
+        format!("{base}/chat/completions")
+    }
+}
+
+pub fn models_url(provider: &Provider) -> String {
+    let base = provider.base_url.trim_end_matches('/');
+    if base.ends_with("/models") {
+        base.to_string()
+    } else {
+        format!("{base}/models")
+    }
+}
+
+pub fn ollama_tags_url(provider: &Provider) -> String {
+    let base = provider.base_url.trim_end_matches('/');
+    let root = base.strip_suffix("/v1").unwrap_or(base);
+    if root.ends_with("/api/tags") {
+        root.to_string()
+    } else {
+        format!("{root}/api/tags")
+    }
+}
+
+pub fn build_headers(
+    provider: &Provider,
+    secret: Option<&str>,
+) -> Result<HeaderMap, ProviderError> {
+    let mut headers = HeaderMap::new();
+    match provider.auth_type {
+        AuthType::None => {}
+        AuthType::Bearer => {
+            let secret = secret.ok_or_else(|| {
+                ProviderError::InvalidConfig(format!(
+                    "provider '{}' requires a credential for bearer auth",
+                    provider.name
+                ))
+            })?;
+            let value = HeaderValue::from_str(&format!("Bearer {secret}")).map_err(|_| {
+                ProviderError::InvalidConfig(
+                    "credential contains invalid header characters".to_string(),
+                )
+            })?;
+            headers.insert(reqwest::header::AUTHORIZATION, value);
+        }
+        AuthType::Header => {
+            let secret = secret.ok_or_else(|| {
+                ProviderError::InvalidConfig(format!(
+                    "provider '{}' requires a credential for header auth",
+                    provider.name
+                ))
+            })?;
+            let header_name = provider.auth_header.as_deref().unwrap_or("x-api-key");
+            let name = HeaderName::from_bytes(header_name.as_bytes()).map_err(|_| {
+                ProviderError::InvalidConfig(format!("invalid auth header name '{header_name}'"))
+            })?;
+            let value = HeaderValue::from_str(secret).map_err(|_| {
+                ProviderError::InvalidConfig(
+                    "credential contains invalid header characters".to_string(),
+                )
+            })?;
+            headers.insert(name, value);
+        }
+    }
+    for (name, value) in &provider.settings.headers {
+        let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+            ProviderError::InvalidConfig(format!("invalid extra header name '{name}'"))
+        })?;
+        let header_value = HeaderValue::from_str(value).map_err(|_| {
+            ProviderError::InvalidConfig(format!("invalid value for extra header '{name}'"))
+        })?;
+        headers.insert(header_name, header_value);
+    }
+    Ok(headers)
+}
+
+fn parse_retry_after(value: &HeaderValue) -> Option<Duration> {
+    let text = value.to_str().ok()?.trim();
+    let seconds = text.parse::<u64>().ok()?;
+    Some(Duration::from_secs(seconds.min(3600)))
+}
+
+fn summarize_error_body(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let compact = text.trim().replace('\n', " ");
+    compact.chars().take(300).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use openresponsor_core::ProviderSettings;
+    use std::collections::BTreeMap;
+
+    fn provider(kind: ProviderKind, base_url: &str) -> Provider {
+        let ts = Utc::now();
+        Provider {
+            id: "id".to_string(),
+            name: "test".to_string(),
+            kind,
+            display_name: None,
+            base_url: base_url.to_string(),
+            auth_type: AuthType::Bearer,
+            auth_header: None,
+            settings: ProviderSettings::default(),
+            enabled: true,
+            created_at: ts,
+            updated_at: ts,
+        }
+    }
+
+    #[test]
+    fn builds_chat_and_models_urls() {
+        let p = provider(ProviderKind::OpenAi, "https://api.openai.com/v1/");
+        assert_eq!(
+            chat_completions_url(&p),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(models_url(&p), "https://api.openai.com/v1/models");
+
+        let p = provider(ProviderKind::Ollama, "http://localhost:11434/v1");
+        assert_eq!(ollama_tags_url(&p), "http://localhost:11434/api/tags");
+        assert_eq!(
+            chat_completions_url(&p),
+            "http://localhost:11434/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn bearer_header_is_added() {
+        let p = provider(ProviderKind::OpenAi, "https://example.test/v1");
+        let headers = build_headers(&p, Some("sk-test")).expect("headers");
+        assert_eq!(
+            headers.get(reqwest::header::AUTHORIZATION).unwrap(),
+            "Bearer sk-test"
+        );
+    }
+
+    #[test]
+    fn custom_header_auth_and_extra_headers() {
+        let mut p = provider(ProviderKind::OpenAiCompatible, "https://example.test/v1");
+        p.auth_type = AuthType::Header;
+        p.auth_header = Some("api-key".to_string());
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "HTTP-Referer".to_string(),
+            "https://app.example".to_string(),
+        );
+        p.settings.headers = extra;
+        let headers = build_headers(&p, Some("secret")).expect("headers");
+        assert_eq!(headers.get("api-key").unwrap(), "secret");
+        assert_eq!(headers.get("http-referer").unwrap(), "https://app.example");
+    }
+
+    #[test]
+    fn missing_secret_for_bearer_is_config_error() {
+        let p = provider(ProviderKind::OpenAi, "https://example.test/v1");
+        let err = build_headers(&p, None).expect_err("must require secret");
+        assert!(matches!(err, ProviderError::InvalidConfig(_)));
+    }
+
+    #[test]
+    fn no_auth_needs_no_secret() {
+        let mut p = provider(ProviderKind::Ollama, "http://localhost:11434/v1");
+        p.auth_type = AuthType::None;
+        let headers = build_headers(&p, None).expect("headers");
+        assert!(headers.is_empty());
+    }
+
+    #[test]
+    fn retry_after_is_parsed_and_capped() {
+        let value = HeaderValue::from_static("12");
+        assert_eq!(parse_retry_after(&value), Some(Duration::from_secs(12)));
+        let value = HeaderValue::from_static("999999");
+        assert_eq!(parse_retry_after(&value), Some(Duration::from_secs(3600)));
+        let value = HeaderValue::from_static("not-a-number");
+        assert_eq!(parse_retry_after(&value), None);
+    }
+}

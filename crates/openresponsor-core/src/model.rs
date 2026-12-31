@@ -1,0 +1,374 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    OpenAi,
+    OpenAiCompatible,
+    Ollama,
+}
+
+impl ProviderKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::OpenAiCompatible => "openai_compatible",
+            Self::Ollama => "ollama",
+        }
+    }
+}
+
+impl fmt::Display for ProviderKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ProviderKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().replace('-', "_").as_str() {
+            "openai" => Ok(Self::OpenAi),
+            "openai_compatible" | "compatible" => Ok(Self::OpenAiCompatible),
+            "ollama" => Ok(Self::Ollama),
+            other => Err(format!("unknown provider kind: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthType {
+    Bearer,
+    Header,
+    None,
+}
+
+impl AuthType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Bearer => "bearer",
+            Self::Header => "header",
+            Self::None => "none",
+        }
+    }
+}
+
+impl fmt::Display for AuthType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AuthType {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "bearer" => Ok(Self::Bearer),
+            "header" => Ok(Self::Header),
+            "none" => Ok(Self::None),
+            other => Err(format!("unknown auth type: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MasterKeySource {
+    /// Environment variable, then OS keychain, then local file.
+    #[default]
+    Auto,
+    Keychain,
+    Env,
+    File,
+}
+
+impl MasterKeySource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Keychain => "keychain",
+            Self::Env => "env",
+            Self::File => "file",
+        }
+    }
+}
+
+impl fmt::Display for MasterKeySource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MasterKeySource {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "keychain" => Ok(Self::Keychain),
+            "env" => Ok(Self::Env),
+            "file" => Ok(Self::File),
+            other => Err(format!("unknown master key source: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProviderSettings {
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Provider {
+    pub id: String,
+    pub name: String,
+    pub kind: ProviderKind,
+    pub display_name: Option<String>,
+    pub base_url: String,
+    pub auth_type: AuthType,
+    pub auth_header: Option<String>,
+    pub settings: ProviderSettings,
+    pub enabled: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Credential {
+    pub id: String,
+    pub provider_id: String,
+    pub label: String,
+    /// AEAD-encrypted secret. Never log or expose this value.
+    pub secret_encrypted: Vec<u8>,
+    pub metadata: Value,
+    pub priority: i32,
+    pub enabled: bool,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for Credential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Credential")
+            .field("id", &self.id)
+            .field("provider_id", &self.provider_id)
+            .field("label", &self.label)
+            .field("secret_encrypted", &"<redacted>")
+            .field("priority", &self.priority)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Capabilities {
+    pub chat: bool,
+    pub streaming: bool,
+    pub tools: bool,
+    pub vision: bool,
+    pub structured_output: bool,
+    pub reasoning: bool,
+    pub embeddings: bool,
+}
+
+impl Default for Capabilities {
+    fn default() -> Self {
+        Self {
+            chat: true,
+            streaming: true,
+            tools: false,
+            vision: false,
+            structured_output: false,
+            reasoning: false,
+            embeddings: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSource {
+    Manual,
+    Discovered,
+    Builtin,
+}
+
+impl ModelSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Discovered => "discovered",
+            Self::Builtin => "builtin",
+        }
+    }
+}
+
+impl FromStr for ModelSource {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "manual" => Ok(Self::Manual),
+            "discovered" => Ok(Self::Discovered),
+            "builtin" => Ok(Self::Builtin),
+            other => Err(format!("unknown model source: {other}")),
+        }
+    }
+}
+
+fn default_currency() -> String {
+    "USD".to_string()
+}
+
+/// Prices are expressed in currency units per one million tokens.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pricing {
+    #[serde(default = "default_currency")]
+    pub currency: String,
+    pub input_per_million: f64,
+    pub output_per_million: f64,
+    #[serde(default)]
+    pub cached_input_per_million: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Model {
+    /// Canonical id: `<provider-name>/<upstream-model-id>`.
+    pub id: String,
+    pub provider_id: String,
+    pub upstream_model_id: String,
+    pub display_name: Option<String>,
+    pub capabilities: Capabilities,
+    pub context_window: Option<u32>,
+    pub max_output_tokens: Option<u32>,
+    pub pricing: Option<Pricing>,
+    pub enabled: bool,
+    pub source: ModelSource,
+    pub metadata: Value,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiKey {
+    pub id: String,
+    pub name: String,
+    pub key_prefix: String,
+    pub key_hash: String,
+    pub scopes: Vec<String>,
+    pub allowed_models: Option<Vec<String>>,
+    pub rpm_limit: Option<u32>,
+    pub tpm_limit: Option<u64>,
+    pub concurrency_limit: Option<u32>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub enabled: bool,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    #[serde(default)]
+    pub cached_input_tokens: i64,
+    #[serde(default)]
+    pub reasoning_tokens: i64,
+    #[serde(default)]
+    pub estimated: bool,
+}
+
+impl TokenUsage {
+    pub fn total(&self) -> i64 {
+        self.input_tokens + self.output_tokens
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.input_tokens == 0 && self.output_tokens == 0
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageRecord {
+    pub id: String,
+    pub request_id: String,
+    pub created_at: DateTime<Utc>,
+    pub api_key_id: Option<String>,
+    pub virtual_model: Option<String>,
+    pub model_id: Option<String>,
+    pub provider_id: Option<String>,
+    pub credential_id: Option<String>,
+    pub endpoint: String,
+    pub stream: bool,
+    pub status: i32,
+    pub error_class: Option<String>,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cached_input_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub cost_micros: Option<i64>,
+    pub currency: Option<String>,
+    pub latency_ms: i64,
+    pub ttft_ms: Option<i64>,
+    pub upstream_status: Option<i32>,
+    pub usage_estimated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestLog {
+    pub request_id: String,
+    pub created_at: DateTime<Utc>,
+    pub method: String,
+    pub path: String,
+    pub api_key_id: Option<String>,
+    pub model: Option<String>,
+    pub resolved_model: Option<String>,
+    pub provider_id: Option<String>,
+    pub credential_id: Option<String>,
+    pub status: i32,
+    pub error_code: Option<String>,
+    pub latency_ms: i64,
+    pub ttft_ms: Option<i64>,
+    pub bytes_in: i64,
+    pub bytes_out: i64,
+    pub client_ip: Option<String>,
+    pub user_agent: Option<String>,
+    pub metadata: Value,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageSummary {
+    pub requests: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cost_micros: i64,
+    pub estimated_requests: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditLog {
+    pub id: String,
+    pub created_at: DateTime<Utc>,
+    pub actor: String,
+    pub action: String,
+    pub resource_type: String,
+    pub resource_id: Option<String>,
+    pub before: Option<Value>,
+    pub after: Option<Value>,
+    pub ip: Option<String>,
+}

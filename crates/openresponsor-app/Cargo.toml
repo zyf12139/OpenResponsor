@@ -1,0 +1,22 @@
+[package]
+name = "openresponsor-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Application services (init, doctor, providers, models, keys) for OpenResponsor"
+
+[dependencies]
+chrono.workspace = true
+openresponsor-config.workspace = true
+openresponsor-core.workspace = true
+openresponsor-provider.workspace = true
+openresponsor-secrets.workspace = true
+openresponsor-store.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+openresponsor-testkit.workspace = true
+tempfile.workspace = true

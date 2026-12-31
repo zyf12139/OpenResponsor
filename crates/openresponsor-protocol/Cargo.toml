@@ -1,0 +1,12 @@
+[package]
+name = "openresponsor-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Wire protocol helpers (SSE, OpenAI-compatible JSON) for OpenResponsor"
+
+[dependencies]
+openresponsor-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

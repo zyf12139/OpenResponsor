@@ -1,0 +1,13 @@
+[package]
+name = "openresponsor-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Credential ordering and health tracking for OpenResponsor"
+
+[dependencies]
+chrono.workspace = true
+openresponsor-core.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

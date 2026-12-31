@@ -1,0 +1,16 @@
+[package]
+name = "openresponsor-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SQLite persistence layer and migrations for OpenResponsor"
+
+[dependencies]
+chrono.workspace = true
+openresponsor-core.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
