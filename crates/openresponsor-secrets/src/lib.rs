@@ -14,7 +14,9 @@ use zeroize::Zeroize;
 
 pub const MASTER_KEY_ENV: &str = "OPENRESPONSOR_MASTER_KEY";
 pub const MASTER_KEY_FILE: &str = "master.key";
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 const KEYCHAIN_SERVICE: &str = "openresponsor";
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 const KEYCHAIN_USER: &str = "master-key";
 const BLOB_VERSION: u8 = 1;
 const AAD: &[u8] = b"openresponsor:credential:v1";
