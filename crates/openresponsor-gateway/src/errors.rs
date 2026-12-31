@@ -1,0 +1,104 @@
+use axum::response::Response;
+use openresponsor_core::ErrorClass;
+use openresponsor_protocol::{anthropic, openai};
+use serde_json::Value;
+
+use crate::json_response;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IngressProtocol {
+    OpenAiChat,
+    AnthropicMessages,
+}
+
+impl IngressProtocol {
+    pub(crate) fn endpoint(&self) -> &'static str {
+        match self {
+            Self::OpenAiChat => "/v1/chat/completions",
+            Self::AnthropicMessages => "/v1/messages",
+        }
+    }
+
+    pub(crate) fn is_anthropic(&self) -> bool {
+        matches!(self, Self::AnthropicMessages)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ApiFailure {
+    pub status: u16,
+    pub body: Value,
+    pub error_code: String,
+    pub class: ErrorClass,
+}
+
+pub(crate) fn class_from_status(status: u16) -> ErrorClass {
+    match status {
+        401 | 403 => ErrorClass::Auth,
+        429 => ErrorClass::RateLimit,
+        400 | 409 | 422 => ErrorClass::BadRequest,
+        404 => ErrorClass::NotFound,
+        408 | 504 => ErrorClass::Timeout,
+        500 => ErrorClass::Internal,
+        502 | 503 | 529 => ErrorClass::Upstream,
+        _ => ErrorClass::Other,
+    }
+}
+
+impl ApiFailure {
+    pub fn from_class(
+        protocol: IngressProtocol,
+        class: ErrorClass,
+        message: impl AsRef<str>,
+    ) -> Self {
+        let (status, body) = match protocol {
+            IngressProtocol::OpenAiChat => openai::error_response(class, message),
+            IngressProtocol::AnthropicMessages => anthropic::error_response(class, message),
+        };
+        let error_code = match protocol {
+            IngressProtocol::OpenAiChat => body
+                .pointer("/error/code")
+                .and_then(Value::as_str)
+                .unwrap_or("error")
+                .to_string(),
+            IngressProtocol::AnthropicMessages => body
+                .pointer("/error/type")
+                .and_then(Value::as_str)
+                .unwrap_or("api_error")
+                .to_string(),
+        };
+        Self {
+            status,
+            body,
+            error_code,
+            class,
+        }
+    }
+
+    pub fn custom(
+        protocol: IngressProtocol,
+        status: u16,
+        error_type: &str,
+        code: &str,
+        message: impl AsRef<str>,
+    ) -> Self {
+        let body = match protocol {
+            IngressProtocol::OpenAiChat => openai::error_body(message, error_type, Some(code)),
+            IngressProtocol::AnthropicMessages => anthropic::error_body(message, error_type),
+        };
+        Self {
+            status,
+            body,
+            error_code: code.to_string(),
+            class: class_from_status(status),
+        }
+    }
+
+    pub fn internal(protocol: IngressProtocol, message: impl AsRef<str>) -> Self {
+        Self::from_class(protocol, ErrorClass::Internal, message)
+    }
+
+    pub fn into_response(self) -> Response {
+        json_response(self.status, &self.body)
+    }
+}

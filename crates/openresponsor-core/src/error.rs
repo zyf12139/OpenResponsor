@@ -67,6 +67,7 @@ pub fn classify_http_status(status: u16, body: &str) -> ErrorClass {
                 || lower.contains("context length")
                 || lower.contains("maximum context")
                 || lower.contains("too many tokens")
+                || lower.contains("prompt is too long")
             {
                 ErrorClass::ContextLength
             } else {

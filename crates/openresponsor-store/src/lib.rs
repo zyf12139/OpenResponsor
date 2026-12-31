@@ -384,6 +384,209 @@ impl Store {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Update editable metadata/capabilities of an existing model (including manual overrides).
+    pub async fn update_model(&self, model: &Model) -> Result<bool, StoreError> {
+        let capabilities_json = serde_json::to_string(&model.capabilities)?;
+        let pricing_json = model
+            .pricing
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let metadata_json = serde_json::to_string(&model.metadata)?;
+        let result = sqlx::query(
+            "UPDATE models SET display_name = ?, capabilities_json = ?, context_window = ?, max_output_tokens = ?, pricing_json = ?, enabled = ?, metadata_json = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&model.display_name)
+        .bind(capabilities_json)
+        .bind(model.context_window.map(|v| v as i64))
+        .bind(model.max_output_tokens.map(|v| v as i64))
+        .bind(pricing_json)
+        .bind(model.enabled)
+        .bind(metadata_json)
+        .bind(now())
+        .bind(&model.id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    // ----- virtual models and route targets -----
+
+    pub async fn insert_virtual_model(&self, model: &VirtualModel) -> Result<(), StoreError> {
+        let metadata_json = serde_json::to_string(&model.metadata)?;
+        sqlx::query(
+            "INSERT INTO virtual_models
+             (id, display_name, description, strategy, enabled, metadata_json, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&model.id)
+        .bind(&model.display_name)
+        .bind(&model.description)
+        .bind(model.strategy.as_str())
+        .bind(model.enabled)
+        .bind(metadata_json)
+        .bind(model.created_at)
+        .bind(model.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_virtual_models(&self) -> Result<Vec<VirtualModel>, StoreError> {
+        let rows = sqlx::query_as::<_, VirtualModelRow>(
+            "SELECT id, display_name, description, strategy, enabled, metadata_json, created_at, updated_at
+             FROM virtual_models ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(VirtualModel::try_from).collect()
+    }
+
+    pub async fn get_virtual_model(&self, id: &str) -> Result<Option<VirtualModel>, StoreError> {
+        let row = sqlx::query_as::<_, VirtualModelRow>(
+            "SELECT id, display_name, description, strategy, enabled, metadata_json, created_at, updated_at
+             FROM virtual_models WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(VirtualModel::try_from).transpose()
+    }
+
+    pub async fn delete_virtual_model(&self, id: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query("DELETE FROM virtual_models WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn set_virtual_model_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+    ) -> Result<bool, StoreError> {
+        let result =
+            sqlx::query("UPDATE virtual_models SET enabled = ?, updated_at = ? WHERE id = ?")
+                .bind(enabled)
+                .bind(now())
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn insert_route_target(&self, target: &RouteTarget) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO route_targets
+             (id, virtual_model_id, model_id, priority, weight, enabled, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&target.id)
+        .bind(&target.virtual_model_id)
+        .bind(&target.model_id)
+        .bind(target.priority)
+        .bind(target.weight as i64)
+        .bind(target.enabled)
+        .bind(target.created_at)
+        .bind(target.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_route_targets(
+        &self,
+        virtual_model_id: &str,
+    ) -> Result<Vec<RouteTarget>, StoreError> {
+        let rows = sqlx::query_as::<_, RouteTargetRow>(
+            "SELECT id, virtual_model_id, model_id, priority, weight, enabled, created_at, updated_at
+             FROM route_targets WHERE virtual_model_id = ? ORDER BY priority ASC, created_at ASC, id ASC",
+        )
+        .bind(virtual_model_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(RouteTarget::try_from).collect()
+    }
+
+    pub async fn list_all_route_targets(&self) -> Result<Vec<RouteTarget>, StoreError> {
+        let rows = sqlx::query_as::<_, RouteTargetRow>(
+            "SELECT id, virtual_model_id, model_id, priority, weight, enabled, created_at, updated_at
+             FROM route_targets ORDER BY virtual_model_id ASC, priority ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(RouteTarget::try_from).collect()
+    }
+
+    pub async fn get_route_target(&self, id: &str) -> Result<Option<RouteTarget>, StoreError> {
+        let row = sqlx::query_as::<_, RouteTargetRow>(
+            "SELECT id, virtual_model_id, model_id, priority, weight, enabled, created_at, updated_at
+             FROM route_targets WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(RouteTarget::try_from).transpose()
+    }
+
+    pub async fn delete_route_target(&self, id: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query("DELETE FROM route_targets WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn delete_route_target_by_model(
+        &self,
+        virtual_model_id: &str,
+        model_id: &str,
+    ) -> Result<bool, StoreError> {
+        let result =
+            sqlx::query("DELETE FROM route_targets WHERE virtual_model_id = ? AND model_id = ?")
+                .bind(virtual_model_id)
+                .bind(model_id)
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn set_route_target_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+    ) -> Result<bool, StoreError> {
+        let result =
+            sqlx::query("UPDATE route_targets SET enabled = ?, updated_at = ? WHERE id = ?")
+                .bind(enabled)
+                .bind(now())
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn update_route_target(
+        &self,
+        id: &str,
+        priority: i32,
+        weight: u32,
+        enabled: bool,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE route_targets SET priority = ?, weight = ?, enabled = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(priority)
+        .bind(weight as i64)
+        .bind(enabled)
+        .bind(now())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     // ----- API keys -----
 
     pub async fn insert_api_key(&self, key: &ApiKey) -> Result<(), StoreError> {
@@ -792,6 +995,79 @@ impl TryFrom<ModelRow> for Model {
 }
 
 #[derive(FromRow)]
+struct VirtualModelRow {
+    id: String,
+    display_name: Option<String>,
+    description: Option<String>,
+    strategy: String,
+    enabled: bool,
+    metadata_json: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl TryFrom<VirtualModelRow> for VirtualModel {
+    type Error = StoreError;
+
+    fn try_from(row: VirtualModelRow) -> Result<Self, Self::Error> {
+        let strategy = row
+            .strategy
+            .parse::<RoutingStrategy>()
+            .map_err(StoreError::InvalidData)?;
+        let metadata = if row.metadata_json.trim().is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_str(&row.metadata_json)?
+        };
+        Ok(Self {
+            id: row.id,
+            display_name: row.display_name,
+            description: row.description,
+            strategy,
+            enabled: row.enabled,
+            metadata,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct RouteTargetRow {
+    id: String,
+    virtual_model_id: String,
+    model_id: String,
+    priority: i64,
+    weight: i64,
+    enabled: bool,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl TryFrom<RouteTargetRow> for RouteTarget {
+    type Error = StoreError;
+
+    fn try_from(row: RouteTargetRow) -> Result<Self, Self::Error> {
+        if row.weight < 0 {
+            return Err(StoreError::InvalidData(format!(
+                "route target '{}' has negative weight {}",
+                row.id, row.weight
+            )));
+        }
+        Ok(Self {
+            id: row.id,
+            virtual_model_id: row.virtual_model_id,
+            model_id: row.model_id,
+            priority: row.priority as i32,
+            weight: row.weight as u32,
+            enabled: row.enabled,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        })
+    }
+}
+
+#[derive(FromRow)]
 struct ApiKeyRow {
     id: String,
     name: String,
@@ -1157,5 +1433,145 @@ mod tests {
             store.get_setting("admin_token_hash").await.expect("get"),
             Some("def".to_string())
         );
+    }
+
+    fn sample_virtual_model(id: &str, strategy: RoutingStrategy) -> VirtualModel {
+        let ts = now();
+        VirtualModel {
+            id: id.to_string(),
+            display_name: Some(id.to_string()),
+            description: None,
+            strategy,
+            enabled: true,
+            metadata: json!({}),
+            created_at: ts,
+            updated_at: ts,
+        }
+    }
+
+    fn sample_target(
+        virtual_model_id: &str,
+        model_id: &str,
+        priority: i32,
+        weight: u32,
+    ) -> RouteTarget {
+        let ts = now();
+        RouteTarget {
+            id: new_id(),
+            virtual_model_id: virtual_model_id.to_string(),
+            model_id: model_id.to_string(),
+            priority,
+            weight,
+            enabled: true,
+            created_at: ts,
+            updated_at: ts,
+        }
+    }
+
+    #[tokio::test]
+    async fn virtual_models_and_targets_roundtrip() {
+        let store = Store::in_memory().await.expect("store");
+        let provider = sample_provider();
+        store.insert_provider(&provider).await.expect("provider");
+        store
+            .insert_model(&sample_model(&provider.id))
+            .await
+            .expect("model");
+
+        let virtual_model = sample_virtual_model("coding", RoutingStrategy::Weighted);
+        store
+            .insert_virtual_model(&virtual_model)
+            .await
+            .expect("insert virtual");
+        let loaded = store
+            .get_virtual_model("coding")
+            .await
+            .expect("get")
+            .expect("exists");
+        assert_eq!(loaded.strategy, RoutingStrategy::Weighted);
+        assert!(loaded.enabled);
+        assert_eq!(store.list_virtual_models().await.expect("list").len(), 1);
+
+        let low = sample_target("coding", "openai-main/gpt-4.1", 5, 1);
+        let high = sample_target("coding", "openai-main/gpt-4.1", 1, 3);
+        // Unique (virtual_model_id, model_id) constraint rejects the duplicate target.
+        store.insert_route_target(&low).await.expect("target low");
+        assert!(store.insert_route_target(&high).await.is_err());
+
+        let targets = store.list_route_targets("coding").await.expect("targets");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].priority, 5);
+
+        assert!(store
+            .update_route_target(&low.id, 1, 4, false)
+            .await
+            .expect("update"));
+        let updated = store
+            .get_route_target(&low.id)
+            .await
+            .expect("get")
+            .expect("exists");
+        assert_eq!(updated.priority, 1);
+        assert_eq!(updated.weight, 4);
+        assert!(!updated.enabled);
+
+        assert!(store
+            .delete_route_target_by_model("coding", "openai-main/gpt-4.1")
+            .await
+            .expect("delete target"));
+        assert!(store
+            .list_route_targets("coding")
+            .await
+            .expect("targets")
+            .is_empty());
+
+        // Deleting the virtual model cascades to remaining targets.
+        store
+            .insert_route_target(&sample_target("coding", "openai-main/gpt-4.1", 1, 1))
+            .await
+            .expect("target again");
+        assert!(store
+            .delete_virtual_model("coding")
+            .await
+            .expect("delete vm"));
+        assert!(store
+            .get_virtual_model("coding")
+            .await
+            .expect("get")
+            .is_none());
+        assert!(store
+            .list_all_route_targets()
+            .await
+            .expect("all targets")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn update_model_persists_capabilities_and_pricing() {
+        let store = Store::in_memory().await.expect("store");
+        let provider = sample_provider();
+        store.insert_provider(&provider).await.expect("provider");
+        let mut model = sample_model(&provider.id);
+        store.insert_model(&model).await.expect("model");
+        model.capabilities.vision = false;
+        model.capabilities.tools = false;
+        model.enabled = false;
+        model.source = ModelSource::Manual;
+        model.pricing = None;
+        assert!(store.update_model(&model).await.expect("update"));
+
+        let loaded = store
+            .get_model("openai-main/gpt-4.1")
+            .await
+            .expect("get")
+            .expect("exists");
+        assert!(!loaded.capabilities.vision);
+        assert!(!loaded.capabilities.tools);
+        assert!(loaded.capabilities.streaming);
+        assert!(!loaded.enabled);
+        assert!(loaded.pricing.is_none());
+        let mut missing = sample_model(&provider.id);
+        missing.id = "openai-main/missing".to_string();
+        assert!(!store.update_model(&missing).await.expect("update missing"));
     }
 }

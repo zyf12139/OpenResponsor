@@ -213,10 +213,24 @@ impl UsageAccumulator {
         let Ok(chunk) = serde_json::from_str::<Value>(data) else {
             return;
         };
-        if let Some(usage) = extract_usage_from_chunk(&chunk) {
+        self.consume_chunk(&chunk);
+    }
+
+    /// Record usage or delta text from an already parsed streaming chunk.
+    pub fn consume_chunk(&mut self, chunk: &Value) {
+        if let Some(usage) = extract_usage_from_chunk(chunk) {
             self.usage = Some(usage);
         }
-        self.output_chars += extract_delta_text(&chunk).chars().count();
+        self.output_chars += extract_delta_text(chunk).chars().count();
+    }
+
+    pub fn mark_done(&mut self) {
+        self.saw_done = true;
+    }
+
+    /// Current usage (upstream usage if seen, otherwise an estimate).
+    pub fn current_usage(&self) -> TokenUsage {
+        self.clone().finalize()
     }
 
     pub fn finalize(self) -> TokenUsage {

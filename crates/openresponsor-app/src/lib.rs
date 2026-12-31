@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use openresponsor_config::{BootstrapConfig, ConfigError, LoadedConfig};
 use openresponsor_core::{
     new_id, now, ApiKey, AuthType, Capabilities, Credential, MasterKeySource, Model, ModelSource,
-    Pricing, Provider, ProviderKind, ProviderSettings, UsageSummary,
+    Pricing, Provider, ProviderKind, ProviderSettings, RouteTarget, RoutingStrategy, UsageSummary,
+    VirtualModel,
 };
 use openresponsor_provider::{ProviderClient, ProviderError, UpstreamTimeouts};
 use openresponsor_secrets::{
@@ -269,6 +270,10 @@ impl App {
         }
 
         let ts = now();
+        let auth_header = input.auth_header.or_else(|| {
+            (input.kind.is_anthropic() && input.auth_type == AuthType::Header)
+                .then(|| "x-api-key".to_string())
+        });
         let provider = Provider {
             id: new_id(),
             name: name.clone(),
@@ -276,7 +281,7 @@ impl App {
             display_name: input.display_name.or(Some(name.clone())),
             base_url,
             auth_type: input.auth_type,
-            auth_header: input.auth_header,
+            auth_header,
             settings: ProviderSettings {
                 headers: input.headers,
             },
@@ -416,31 +421,12 @@ impl App {
             input.input_price_per_million,
             input.output_price_per_million,
         ) {
-            (Some(input_price), Some(output_price)) => {
-                if !input_price.is_finite()
-                    || !output_price.is_finite()
-                    || input_price < 0.0
-                    || output_price < 0.0
-                {
-                    return Err(AppError::InvalidInput(
-                        "prices must be finite and non-negative".to_string(),
-                    ));
-                }
-                let cached = input.cached_input_price_per_million;
-                if let Some(cached) = cached {
-                    if !cached.is_finite() || cached < 0.0 {
-                        return Err(AppError::InvalidInput(
-                            "cached input price must be finite and non-negative".to_string(),
-                        ));
-                    }
-                }
-                Some(Pricing {
-                    currency: input.currency.unwrap_or_else(|| "USD".to_string()),
-                    input_per_million: input_price,
-                    output_per_million: output_price,
-                    cached_input_per_million: cached,
-                })
-            }
+            (Some(input_price), Some(output_price)) => Some(build_pricing(
+                input_price,
+                output_price,
+                input.cached_input_price_per_million,
+                input.currency,
+            )?),
             (None, None) => None,
             _ => {
                 return Err(AppError::InvalidInput(
@@ -634,6 +620,234 @@ impl App {
     pub async fn usage_summary(&self) -> Result<UsageSummary, AppError> {
         Ok(self.store.usage_summary().await?)
     }
+
+    // ----- virtual models and routing -----
+
+    pub async fn add_virtual_model(
+        &self,
+        input: AddVirtualModelInput,
+    ) -> Result<VirtualModel, AppError> {
+        let name = input.name.trim().to_string();
+        validate_virtual_model_name(&name)?;
+        if self.store.get_virtual_model(&name).await?.is_some() {
+            return Err(AppError::AlreadyExists(format!(
+                "virtual model '{name}' already exists"
+            )));
+        }
+        if self.store.get_model(&name).await?.is_some() {
+            return Err(AppError::AlreadyExists(format!(
+                "a canonical model with id '{name}' already exists"
+            )));
+        }
+        let ts = now();
+        let virtual_model = VirtualModel {
+            id: name.clone(),
+            display_name: input.display_name.or(Some(name)),
+            description: input.description,
+            strategy: input.strategy,
+            enabled: true,
+            metadata: Value::Object(Default::default()),
+            created_at: ts,
+            updated_at: ts,
+        };
+        self.store.insert_virtual_model(&virtual_model).await?;
+        Ok(virtual_model)
+    }
+
+    pub async fn list_virtual_models(&self) -> Result<Vec<VirtualModel>, AppError> {
+        Ok(self.store.list_virtual_models().await?)
+    }
+
+    pub async fn get_virtual_model(&self, name: &str) -> Result<VirtualModel, AppError> {
+        self.store
+            .get_virtual_model(name)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("virtual model '{name}'")))
+    }
+
+    pub async fn remove_virtual_model(&self, name: &str) -> Result<(), AppError> {
+        if !self.store.delete_virtual_model(name).await? {
+            return Err(AppError::NotFound(format!("virtual model '{name}'")));
+        }
+        Ok(())
+    }
+
+    pub async fn add_route_target(
+        &self,
+        input: AddRouteTargetInput,
+    ) -> Result<RouteTarget, AppError> {
+        let virtual_model = self.get_virtual_model(&input.virtual_model).await?;
+        let model = self
+            .store
+            .get_model(&input.model_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("model '{}'", input.model_id)))?;
+        if input.weight == 0 {
+            return Err(AppError::InvalidInput(
+                "route target weight must be greater than 0".to_string(),
+            ));
+        }
+        let existing = self.store.list_route_targets(&virtual_model.id).await?;
+        if existing.iter().any(|target| target.model_id == model.id) {
+            return Err(AppError::AlreadyExists(format!(
+                "model '{}' is already a target of virtual model '{}'",
+                model.id, virtual_model.id
+            )));
+        }
+        let ts = now();
+        let target = RouteTarget {
+            id: new_id(),
+            virtual_model_id: virtual_model.id,
+            model_id: model.id,
+            priority: input.priority,
+            weight: input.weight,
+            enabled: true,
+            created_at: ts,
+            updated_at: ts,
+        };
+        self.store.insert_route_target(&target).await?;
+        Ok(target)
+    }
+
+    pub async fn list_route_targets(
+        &self,
+        virtual_model: &str,
+    ) -> Result<Vec<RouteTarget>, AppError> {
+        let virtual_model = self.get_virtual_model(virtual_model).await?;
+        Ok(self.store.list_route_targets(&virtual_model.id).await?)
+    }
+
+    pub async fn remove_route_target(
+        &self,
+        virtual_model: &str,
+        model_id: &str,
+    ) -> Result<(), AppError> {
+        let virtual_model = self.get_virtual_model(virtual_model).await?;
+        if !self
+            .store
+            .delete_route_target_by_model(&virtual_model.id, model_id)
+            .await?
+        {
+            return Err(AppError::NotFound(format!(
+                "route target '{model_id}' on virtual model '{}'",
+                virtual_model.id
+            )));
+        }
+        Ok(())
+    }
+
+    pub async fn update_route_target(
+        &self,
+        target_id: &str,
+        priority: Option<i32>,
+        weight: Option<u32>,
+        enabled: Option<bool>,
+    ) -> Result<RouteTarget, AppError> {
+        let target = self
+            .store
+            .get_route_target(target_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("route target '{target_id}'")))?;
+        let weight = weight.unwrap_or(target.weight);
+        if weight == 0 {
+            return Err(AppError::InvalidInput(
+                "route target weight must be greater than 0".to_string(),
+            ));
+        }
+        let priority = priority.unwrap_or(target.priority);
+        let enabled = enabled.unwrap_or(target.enabled);
+        self.store
+            .update_route_target(&target.id, priority, weight, enabled)
+            .await?;
+        self.store
+            .get_route_target(&target.id)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("route target '{target_id}'")))
+    }
+
+    // ----- model updates -----
+
+    pub async fn update_model(&self, input: UpdateModelInput) -> Result<Model, AppError> {
+        let mut model = self
+            .store
+            .get_model(&input.model_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("model '{}'", input.model_id)))?;
+
+        if let Some(display_name) = input.display_name {
+            model.display_name = Some(display_name);
+        }
+        if let Some(enabled) = input.enabled {
+            model.enabled = enabled;
+        }
+        if let Some(tools) = input.tools {
+            model.capabilities.tools = tools;
+        }
+        if let Some(vision) = input.vision {
+            model.capabilities.vision = vision;
+        }
+        if let Some(streaming) = input.streaming {
+            model.capabilities.streaming = streaming;
+        }
+        if let Some(context_window) = input.context_window {
+            if context_window == 0 {
+                return Err(AppError::InvalidInput(
+                    "context window must be greater than 0".to_string(),
+                ));
+            }
+            model.context_window = Some(context_window);
+        }
+        if let Some(max_output_tokens) = input.max_output_tokens {
+            if max_output_tokens == 0 {
+                return Err(AppError::InvalidInput(
+                    "max output tokens must be greater than 0".to_string(),
+                ));
+            }
+            model.max_output_tokens = Some(max_output_tokens);
+        }
+        match (
+            input.input_price_per_million,
+            input.output_price_per_million,
+        ) {
+            (Some(input_price), Some(output_price)) => {
+                model.pricing = Some(build_pricing(
+                    input_price,
+                    output_price,
+                    input.cached_input_price_per_million,
+                    input.currency,
+                )?);
+            }
+            (None, None) => {
+                if let Some(cached) = input.cached_input_price_per_million {
+                    if !cached.is_finite() || cached < 0.0 {
+                        return Err(AppError::InvalidInput(
+                            "cached input price must be finite and non-negative".to_string(),
+                        ));
+                    }
+                    let Some(existing) = model.pricing.as_mut() else {
+                        return Err(AppError::InvalidInput(
+                            "set input and output prices together with cached input price"
+                                .to_string(),
+                        ));
+                    };
+                    existing.cached_input_per_million = Some(cached);
+                }
+            }
+            _ => {
+                return Err(AppError::InvalidInput(
+                    "input and output prices must be provided together".to_string(),
+                ));
+            }
+        }
+        model.source = ModelSource::Manual;
+        if !self.store.update_model(&model).await? {
+            return Err(AppError::NotFound(format!("model '{}'", input.model_id)));
+        }
+        self.store
+            .get_model(&input.model_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("model '{}'", input.model_id)))
+    }
 }
 
 pub struct AddProviderInput {
@@ -685,6 +899,93 @@ pub struct CreatedKey {
     pub plaintext: String,
 }
 
+pub struct AddVirtualModelInput {
+    pub name: String,
+    pub display_name: Option<String>,
+    pub description: Option<String>,
+    pub strategy: RoutingStrategy,
+}
+
+pub struct AddRouteTargetInput {
+    pub virtual_model: String,
+    pub model_id: String,
+    pub priority: i32,
+    pub weight: u32,
+}
+
+pub struct UpdateModelInput {
+    pub model_id: String,
+    pub display_name: Option<String>,
+    pub enabled: Option<bool>,
+    pub tools: Option<bool>,
+    pub vision: Option<bool>,
+    pub streaming: Option<bool>,
+    pub context_window: Option<u32>,
+    pub max_output_tokens: Option<u32>,
+    pub input_price_per_million: Option<f64>,
+    pub output_price_per_million: Option<f64>,
+    pub cached_input_price_per_million: Option<f64>,
+    pub currency: Option<String>,
+}
+
+fn build_pricing(
+    input_price: f64,
+    output_price: f64,
+    cached: Option<f64>,
+    currency: Option<String>,
+) -> Result<Pricing, AppError> {
+    if !input_price.is_finite()
+        || !output_price.is_finite()
+        || input_price < 0.0
+        || output_price < 0.0
+    {
+        return Err(AppError::InvalidInput(
+            "prices must be finite and non-negative".to_string(),
+        ));
+    }
+    if let Some(cached) = cached {
+        if !cached.is_finite() || cached < 0.0 {
+            return Err(AppError::InvalidInput(
+                "cached input price must be finite and non-negative".to_string(),
+            ));
+        }
+    }
+    Ok(Pricing {
+        currency: currency.unwrap_or_else(|| "USD".to_string()),
+        input_per_million: input_price,
+        output_per_million: output_price,
+        cached_input_per_million: cached,
+    })
+}
+
+fn validate_virtual_model_name(name: &str) -> Result<(), AppError> {
+    if name.is_empty() || name.len() > 64 {
+        return Err(AppError::InvalidInput(
+            "virtual model name must be 1-64 characters".to_string(),
+        ));
+    }
+    if name.contains('/') {
+        return Err(AppError::InvalidInput(
+            "virtual model name must not contain '/'".to_string(),
+        ));
+    }
+    let valid = name
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_' || c == '.')
+        && name
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphanumeric())
+            .unwrap_or(false);
+    if !valid {
+        return Err(AppError::InvalidInput(
+            "virtual model name must use lowercase letters, digits, '-', '_' or '.' and start alphanumeric"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_provider_name(name: &str) -> Result<(), AppError> {
     if name.is_empty() || name.len() > 48 {
         return Err(AppError::InvalidInput(
@@ -729,6 +1030,7 @@ fn normalize_base_url(input: &str) -> Result<String, AppError> {
 pub fn default_auth_type(kind: ProviderKind) -> AuthType {
     match kind {
         ProviderKind::Ollama => AuthType::None,
+        ProviderKind::Anthropic => AuthType::Header,
         ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => AuthType::Bearer,
     }
 }
@@ -965,5 +1267,230 @@ mod tests {
         let tested = app.test_provider("mock").await.expect("test provider");
         assert!(!tested.is_empty());
         mock.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn virtual_models_and_model_updates_workflow() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let loaded = loaded_with_file_key(dir.path());
+        init(loaded.clone()).await.expect("init");
+        let app = App::open(loaded).await.expect("open");
+
+        let provider = app
+            .add_provider(
+                AddProviderInput {
+                    name: "anthropic-main".to_string(),
+                    kind: ProviderKind::Anthropic,
+                    display_name: None,
+                    base_url: "https://api.anthropic.com/v1".to_string(),
+                    auth_type: default_auth_type(ProviderKind::Anthropic),
+                    auth_header: None,
+                    headers: BTreeMap::new(),
+                },
+                Some(SecretInput {
+                    label: "work".to_string(),
+                    secret: "sk-ant-test".to_string(),
+                    priority: 1,
+                }),
+            )
+            .await
+            .expect("add anthropic provider");
+        assert_eq!(provider.auth_type, AuthType::Header);
+        assert_eq!(provider.auth_header.as_deref(), Some("x-api-key"));
+
+        app.add_provider(
+            AddProviderInput {
+                name: "openai-main".to_string(),
+                kind: ProviderKind::OpenAi,
+                display_name: None,
+                base_url: "https://api.openai.com/v1".to_string(),
+                auth_type: AuthType::Bearer,
+                auth_header: None,
+                headers: BTreeMap::new(),
+            },
+            Some(SecretInput {
+                label: "work".to_string(),
+                secret: "sk-test".to_string(),
+                priority: 1,
+            }),
+        )
+        .await
+        .expect("add openai provider");
+
+        for (provider_name, upstream_id) in [
+            ("anthropic-main", "claude-sonnet-4-5"),
+            ("openai-main", "gpt-4.1"),
+        ] {
+            app.add_model(AddModelInput {
+                provider_name: provider_name.to_string(),
+                upstream_model_id: upstream_id.to_string(),
+                display_name: None,
+                context_window: None,
+                max_output_tokens: None,
+                input_price_per_million: None,
+                output_price_per_million: None,
+                cached_input_price_per_million: None,
+                currency: None,
+            })
+            .await
+            .expect("add model");
+        }
+
+        let virtual_model = app
+            .add_virtual_model(AddVirtualModelInput {
+                name: "coding".to_string(),
+                display_name: Some("Coding".to_string()),
+                description: None,
+                strategy: RoutingStrategy::Failover,
+            })
+            .await
+            .expect("add virtual");
+        assert_eq!(virtual_model.id, "coding");
+
+        let duplicate = app
+            .add_virtual_model(AddVirtualModelInput {
+                name: "coding".to_string(),
+                display_name: None,
+                description: None,
+                strategy: RoutingStrategy::Failover,
+            })
+            .await;
+        assert!(matches!(duplicate, Err(AppError::AlreadyExists(_))));
+
+        let invalid = app
+            .add_virtual_model(AddVirtualModelInput {
+                name: "Bad/Name".to_string(),
+                display_name: None,
+                description: None,
+                strategy: RoutingStrategy::Failover,
+            })
+            .await;
+        assert!(matches!(invalid, Err(AppError::InvalidInput(_))));
+
+        let _primary = app
+            .add_route_target(AddRouteTargetInput {
+                virtual_model: "coding".to_string(),
+                model_id: "anthropic-main/claude-sonnet-4-5".to_string(),
+                priority: 1,
+                weight: 1,
+            })
+            .await
+            .expect("primary target");
+        let secondary = app
+            .add_route_target(AddRouteTargetInput {
+                virtual_model: "coding".to_string(),
+                model_id: "openai-main/gpt-4.1".to_string(),
+                priority: 2,
+                weight: 2,
+            })
+            .await
+            .expect("secondary target");
+
+        let duplicate_target = app
+            .add_route_target(AddRouteTargetInput {
+                virtual_model: "coding".to_string(),
+                model_id: "openai-main/gpt-4.1".to_string(),
+                priority: 1,
+                weight: 1,
+            })
+            .await;
+        assert!(matches!(duplicate_target, Err(AppError::AlreadyExists(_))));
+
+        let missing_model = app
+            .add_route_target(AddRouteTargetInput {
+                virtual_model: "coding".to_string(),
+                model_id: "openai-main/missing".to_string(),
+                priority: 1,
+                weight: 1,
+            })
+            .await;
+        assert!(matches!(missing_model, Err(AppError::NotFound(_))));
+
+        let zero_weight = app
+            .add_route_target(AddRouteTargetInput {
+                virtual_model: "coding".to_string(),
+                model_id: "openai-main/gpt-4.1".to_string(),
+                priority: 1,
+                weight: 0,
+            })
+            .await;
+        assert!(matches!(
+            zero_weight,
+            Err(AppError::AlreadyExists(_) | AppError::InvalidInput(_))
+        ));
+
+        let targets = app.list_route_targets("coding").await.expect("targets");
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].model_id, "anthropic-main/claude-sonnet-4-5");
+
+        let updated = app
+            .update_route_target(&secondary.id, Some(1), Some(5), None)
+            .await
+            .expect("update target");
+        assert_eq!(updated.weight, 5);
+        assert_eq!(updated.priority, 1);
+
+        app.remove_route_target("coding", "openai-main/gpt-4.1")
+            .await
+            .expect("remove target");
+        assert_eq!(
+            app.list_route_targets("coding")
+                .await
+                .expect("targets")
+                .len(),
+            1
+        );
+        app.remove_route_target("coding", "openai-main/gpt-4.1")
+            .await
+            .expect_err("already removed");
+
+        let model = app
+            .update_model(UpdateModelInput {
+                model_id: "openai-main/gpt-4.1".to_string(),
+                display_name: Some("GPT-4.1".to_string()),
+                enabled: Some(true),
+                tools: Some(false),
+                vision: Some(false),
+                streaming: Some(true),
+                context_window: Some(128_000),
+                max_output_tokens: Some(16_384),
+                input_price_per_million: Some(2.0),
+                output_price_per_million: Some(8.0),
+                cached_input_price_per_million: Some(0.5),
+                currency: Some("USD".to_string()),
+            })
+            .await
+            .expect("update model");
+        assert!(!model.capabilities.tools);
+        assert!(!model.capabilities.vision);
+        assert_eq!(model.context_window, Some(128_000));
+        assert_eq!(model.source, ModelSource::Manual);
+        let pricing = model.pricing.expect("pricing");
+        assert_eq!(pricing.input_per_million, 2.0);
+        assert_eq!(pricing.cached_input_per_million, Some(0.5));
+
+        let bad_pricing = app
+            .update_model(UpdateModelInput {
+                model_id: "openai-main/gpt-4.1".to_string(),
+                display_name: None,
+                enabled: None,
+                tools: None,
+                vision: None,
+                streaming: None,
+                context_window: None,
+                max_output_tokens: None,
+                input_price_per_million: Some(-1.0),
+                output_price_per_million: Some(1.0),
+                cached_input_price_per_million: None,
+                currency: None,
+            })
+            .await;
+        assert!(matches!(bad_pricing, Err(AppError::InvalidInput(_))));
+
+        app.remove_virtual_model("coding").await.expect("remove vm");
+        assert!(app.list_virtual_models().await.expect("list").is_empty());
+        app.remove_virtual_model("coding")
+            .await
+            .expect_err("already removed");
     }
 }

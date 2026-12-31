@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,6 +29,7 @@ pub struct RecordedRequest {
 struct MockConfig {
     rate_limited_secrets: Vec<String>,
     forced_error: Option<(u16, Value)>,
+    model_errors: HashMap<String, (u16, Value)>,
     stream_chunk_size: usize,
     stream_delay_ms: u64,
 }
@@ -37,6 +39,7 @@ impl Default for MockConfig {
         Self {
             rate_limited_secrets: Vec::new(),
             forced_error: None,
+            model_errors: HashMap::new(),
             stream_chunk_size: 7,
             stream_delay_ms: 2,
         }
@@ -66,6 +69,7 @@ impl MockUpstream {
         let app = Router::new()
             .route("/v1/models", get(models_handler))
             .route("/v1/chat/completions", post(chat_handler))
+            .route("/v1/messages", post(anthropic_handler))
             .route("/api/tags", get(ollama_tags_handler))
             .with_state(inner.clone());
         let (tx, rx) = oneshot::channel::<()>();
@@ -115,6 +119,25 @@ impl MockUpstream {
             .lock()
             .expect("mock config lock")
             .forced_error = None;
+    }
+
+    /// Fail requests targeting a specific upstream model id with the given HTTP status/body.
+    pub fn force_error_for_model(&self, model: &str, status: u16, body: Value) {
+        self.inner
+            .config
+            .lock()
+            .expect("mock config lock")
+            .model_errors
+            .insert(model.to_string(), (status, body));
+    }
+
+    pub fn clear_model_errors(&self) {
+        self.inner
+            .config
+            .lock()
+            .expect("mock config lock")
+            .model_errors
+            .clear();
     }
 
     pub fn set_stream_timing(&self, chunk_size: usize, delay_ms: u64) {
@@ -248,15 +271,18 @@ async fn chat_handler(
         return json_response(*status, body.clone());
     }
 
-    let streaming = body_json
-        .get("stream")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let model = body_json
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or("mock-model")
         .to_string();
+    if let Some((status, body)) = config.model_errors.get(&model) {
+        return json_response(*status, body.clone());
+    }
+    let streaming = body_json
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     if streaming {
         stream_response(&model, &body_json, &config)
@@ -281,6 +307,153 @@ async fn chat_handler(
             }),
         )
     }
+}
+
+async fn anthropic_handler(
+    State(inner): State<Arc<MockInner>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let body_json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let authorization = header_string(&headers, AUTHORIZATION.as_str());
+    let api_key_header = header_string(&headers, "x-api-key");
+    inner.requests.lock().expect("lock").push(RecordedRequest {
+        method: "POST".to_string(),
+        path: "/v1/messages".to_string(),
+        authorization: authorization.clone(),
+        api_key_header: api_key_header.clone(),
+        body: body_json.clone(),
+    });
+
+    let secret = api_key_header
+        .clone()
+        .or_else(|| {
+            authorization
+                .as_deref()
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .map(ToString::to_string)
+        })
+        .unwrap_or_default();
+    let config = inner.config.lock().expect("config lock").clone();
+
+    if config
+        .rate_limited_secrets
+        .iter()
+        .any(|limited| limited == &secret)
+    {
+        let mut response = json_response(
+            429,
+            json!({"type": "error", "error": {"type": "rate_limit_error", "message": "rate limited"}}),
+        );
+        response
+            .headers_mut()
+            .insert("retry-after", HeaderValue::from_static("1"));
+        return response;
+    }
+    if let Some((status, body)) = &config.forced_error {
+        return json_response(*status, body.clone());
+    }
+    let model = body_json
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("claude-mock")
+        .to_string();
+    if let Some((status, body)) = config.model_errors.get(&model) {
+        return json_response(*status, body.clone());
+    }
+    let streaming = body_json
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if streaming {
+        anthropic_stream_response(&model, &config)
+    } else {
+        json_response(
+            200,
+            json!({
+                "id": "msg_mock",
+                "type": "message",
+                "role": "assistant",
+                "model": model,
+                "content": [{"type": "text", "text": "Hello from anthropic"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": null,
+                "usage": {
+                    "input_tokens": 7,
+                    "cache_read_input_tokens": 2,
+                    "output_tokens": 5
+                }
+            }),
+        )
+    }
+}
+
+fn anthropic_stream_response(model: &str, config: &MockConfig) -> Response {
+    let frames = [
+        (
+            "message_start",
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_mock",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [],
+                    "model": model,
+                    "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": {"input_tokens": 7, "cache_read_input_tokens": 2, "output_tokens": 0}
+                }
+            }),
+        ),
+        (
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        ),
+        ("ping", json!({"type": "ping"})),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hello"}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": " from anthropic"}}),
+        ),
+        (
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 0}),
+        ),
+        (
+            "message_delta",
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"output_tokens": 5}}),
+        ),
+        ("message_stop", json!({"type": "message_stop"})),
+    ];
+    let full: Vec<u8> = frames
+        .into_iter()
+        .flat_map(|(event, value)| format!("event: {event}\ndata: {value}\n\n").into_bytes())
+        .collect();
+    let chunks: Vec<Bytes> = full
+        .chunks(config.stream_chunk_size.max(1))
+        .map(Bytes::copy_from_slice)
+        .collect();
+    let delay = Duration::from_millis(config.stream_delay_ms);
+    let body_stream = stream! {
+        for chunk in chunks {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            yield Ok::<Bytes, std::io::Error>(chunk);
+        }
+    };
+    let mut response = Response::new(Body::from_stream(body_stream));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    response
 }
 
 fn stream_response(model: &str, request: &Value, config: &MockConfig) -> Response {

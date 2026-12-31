@@ -4,7 +4,7 @@ use std::time::Duration;
 use openresponsor_config::BootstrapConfig;
 use openresponsor_core::{
     new_id, now, ApiKey, AuthType, Capabilities, Credential, Model, ModelSource, Pricing, Provider,
-    ProviderKind, ProviderSettings,
+    ProviderKind, ProviderSettings, RouteTarget, RoutingStrategy, VirtualModel,
 };
 use openresponsor_gateway::{serve, GatewayState};
 use openresponsor_secrets::{generate_api_key, Vault};
@@ -142,6 +142,131 @@ impl Harness {
         };
         self.store.insert_model(&model).await.expect("insert model");
         (provider, model)
+    }
+
+    async fn add_model(
+        &self,
+        provider: &Provider,
+        upstream_id: &str,
+        pricing: Option<Pricing>,
+    ) -> Model {
+        let ts = now();
+        let model = Model {
+            id: format!("{}/{}", provider.name, upstream_id),
+            provider_id: provider.id.clone(),
+            upstream_model_id: upstream_id.to_string(),
+            display_name: Some(upstream_id.to_string()),
+            capabilities: Capabilities::default(),
+            context_window: None,
+            max_output_tokens: None,
+            pricing,
+            enabled: true,
+            source: ModelSource::Manual,
+            metadata: json!({}),
+            created_at: ts,
+            updated_at: ts,
+        };
+        self.store.insert_model(&model).await.expect("insert model");
+        model
+    }
+
+    async fn seed_anthropic_provider(
+        &self,
+        secrets: &[&str],
+        pricing: Option<Pricing>,
+    ) -> (Provider, Model) {
+        let ts = now();
+        let provider = Provider {
+            id: new_id(),
+            name: "claude".to_string(),
+            kind: ProviderKind::Anthropic,
+            display_name: Some("Mock Anthropic".to_string()),
+            base_url: format!("{}/v1", self.mock.base_url()),
+            auth_type: AuthType::Header,
+            auth_header: Some("x-api-key".to_string()),
+            settings: ProviderSettings::default(),
+            enabled: true,
+            created_at: ts,
+            updated_at: ts,
+        };
+        self.store
+            .insert_provider(&provider)
+            .await
+            .expect("insert anthropic provider");
+        for (index, secret) in secrets.iter().enumerate() {
+            let credential = Credential {
+                id: new_id(),
+                provider_id: provider.id.clone(),
+                label: format!("claude-cred-{index}"),
+                secret_encrypted: self.vault.encrypt(secret).expect("encrypt credential"),
+                metadata: json!({}),
+                priority: (index + 1) as i32,
+                enabled: true,
+                expires_at: None,
+                last_used_at: None,
+                last_error: None,
+                created_at: ts,
+                updated_at: ts,
+            };
+            self.store
+                .insert_credential(&credential)
+                .await
+                .expect("insert credential");
+        }
+        let model = self.add_model(&provider, "claude-mock", pricing).await;
+        (provider, model)
+    }
+
+    async fn add_virtual(
+        &self,
+        name: &str,
+        strategy: RoutingStrategy,
+        targets: &[(&str, i32, u32)],
+    ) {
+        let ts = now();
+        let virtual_model = VirtualModel {
+            id: name.to_string(),
+            display_name: Some(name.to_string()),
+            description: None,
+            strategy,
+            enabled: true,
+            metadata: json!({}),
+            created_at: ts,
+            updated_at: ts,
+        };
+        self.store
+            .insert_virtual_model(&virtual_model)
+            .await
+            .expect("insert virtual model");
+        for (model_id, priority, weight) in targets {
+            let target = RouteTarget {
+                id: new_id(),
+                virtual_model_id: name.to_string(),
+                model_id: model_id.to_string(),
+                priority: *priority,
+                weight: *weight,
+                enabled: true,
+                created_at: ts,
+                updated_at: ts,
+            };
+            self.store
+                .insert_route_target(&target)
+                .await
+                .expect("insert route target");
+        }
+    }
+
+    async fn usage_meta(
+        &self,
+        request_id: &str,
+    ) -> Option<(String, Option<String>, Option<String>)> {
+        sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+            "SELECT endpoint, model_id, virtual_model FROM usage_records WHERE request_id = ?",
+        )
+        .bind(request_id)
+        .fetch_optional(self.store.pool())
+        .await
+        .expect("query usage meta")
     }
 
     async fn create_key(&self, allowed_models: Option<Vec<&str>>) -> (String, ApiKey) {
@@ -768,6 +893,637 @@ async fn client_disconnect_is_recorded_as_cancelled() {
     let usage = recorded.expect("cancelled stream should be recorded");
     assert_eq!(usage.0, 499);
     assert_eq!(usage.1.as_deref(), Some("cancelled"));
+
+    harness.shutdown().await;
+}
+
+async fn post_anthropic(
+    client: &reqwest::Client,
+    base_url: &str,
+    key: &str,
+    body: &Value,
+) -> reqwest::Response {
+    client
+        .post(format!("{base_url}/v1/messages"))
+        .header("x-api-key", key)
+        .json(body)
+        .send()
+        .await
+        .expect("send anthropic request")
+}
+
+#[tokio::test]
+async fn anthropic_ingress_to_openai_upstream_non_stream_and_stream() {
+    let harness = Harness::start().await;
+    harness
+        .seed_openai_provider(&["sk-good"], Some(pricing(2.0, 8.0)))
+        .await;
+    let (key, _) = harness.create_key(None).await;
+    let client = harness.client();
+
+    // Anthropic errors use the Anthropic envelope.
+    let unauthorized = client
+        .post(format!("{}/v1/messages", harness.base_url))
+        .json(&json!({"model": "mock/mock-model", "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .expect("unauthorized anthropic");
+    assert_eq!(unauthorized.status(), 401);
+    let body: Value = unauthorized.json().await.expect("json");
+    assert_eq!(body["type"], "error");
+    assert_eq!(body["error"]["type"], "authentication_error");
+
+    let response = post_anthropic(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": "mock/mock-model",
+            "max_tokens": 128,
+            "system": "Be brief",
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        header_value(&response, "x-openresponsor-model"),
+        "mock/mock-model"
+    );
+    let request_id = header_value(&response, "x-request-id");
+    let body: Value = response.json().await.expect("anthropic message");
+    assert_eq!(body["type"], "message");
+    assert_eq!(body["role"], "assistant");
+    assert_eq!(body["content"][0]["type"], "text");
+    assert_eq!(body["content"][0]["text"], "Hello from mock");
+    assert_eq!(body["stop_reason"], "end_turn");
+    assert_eq!(body["usage"]["input_tokens"], 5);
+    assert_eq!(body["usage"]["output_tokens"], 3);
+
+    let requests = harness.mock.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v1/chat/completions");
+    assert_eq!(requests[0].authorization.as_deref(), Some("Bearer sk-good"));
+    assert_eq!(requests[0].body["model"], "mock-model");
+    assert_eq!(requests[0].body["max_tokens"], 128);
+    assert_eq!(requests[0].body["messages"][0]["role"], "system");
+    assert_eq!(requests[0].body["messages"][0]["content"], "Be brief");
+    assert_eq!(requests[0].body["messages"][1]["role"], "user");
+
+    let usage = harness.usage_row(&request_id).await.expect("usage");
+    assert_eq!(usage.0, 200);
+    assert_eq!(usage.2, 5);
+    assert_eq!(usage.3, 3);
+    assert_eq!(usage.5, Some(34));
+    assert!(!usage.7);
+    let (endpoint, model_id, virtual_model) =
+        harness.usage_meta(&request_id).await.expect("usage meta");
+    assert_eq!(endpoint, "/v1/messages");
+    assert_eq!(model_id.as_deref(), Some("mock/mock-model"));
+    assert_eq!(virtual_model.as_deref(), Some("mock/mock-model"));
+
+    // Streaming translation: OpenAI SSE upstream -> Anthropic SSE downstream.
+    harness.mock.clear_requests();
+    let response = post_anthropic(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": "mock/mock-model",
+            "max_tokens": 64,
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    assert!(header_value(&response, "content-type").contains("text/event-stream"));
+    let request_id = header_value(&response, "x-request-id");
+    let text = response.text().await.expect("anthropic stream body");
+    assert!(text.contains("event: message_start"));
+    assert!(text.contains("\"type\":\"text_delta\""));
+    assert!(text.contains("\"text\":\"Hello\""));
+    assert!(text.contains("\"text\":\" world\""));
+    assert!(text.contains("\"stop_reason\":\"end_turn\""));
+    assert!(text.contains("event: message_stop"));
+
+    let requests = harness.mock.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["stream"], true);
+    assert_eq!(requests[0].body["stream_options"]["include_usage"], true);
+
+    let usage = harness.usage_row(&request_id).await.expect("stream usage");
+    assert_eq!(usage.0, 200);
+    assert_eq!(usage.2, 5);
+    assert_eq!(usage.3, 2);
+    assert_eq!(usage.4, 1);
+    assert_eq!(usage.5, Some(26));
+    assert!(!usage.7);
+    assert!(usage.8.is_some());
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn openai_ingress_to_anthropic_upstream_non_stream_and_stream() {
+    let harness = Harness::start().await;
+    harness
+        .seed_anthropic_provider(&["sk-ant-good"], Some(pricing(3.0, 15.0)))
+        .await;
+    let (key, _) = harness.create_key(None).await;
+    let client = harness.client();
+
+    let response = post_chat(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": "claude/claude-mock",
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let request_id = header_value(&response, "x-request-id");
+    let body: Value = response.json().await.expect("openai completion");
+    assert_eq!(body["object"], "chat.completion");
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        "Hello from anthropic"
+    );
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+    assert_eq!(body["usage"]["prompt_tokens"], 9);
+    assert_eq!(body["usage"]["completion_tokens"], 5);
+    assert_eq!(body["usage"]["total_tokens"], 14);
+    assert_eq!(body["usage"]["prompt_tokens_details"]["cached_tokens"], 2);
+
+    let requests = harness.mock.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v1/messages");
+    assert_eq!(requests[0].api_key_header.as_deref(), Some("sk-ant-good"));
+    assert!(requests[0].authorization.is_none());
+    assert_eq!(requests[0].body["model"], "claude-mock");
+    assert_eq!(requests[0].body["max_tokens"], 4096);
+    assert_eq!(requests[0].body["messages"][0]["role"], "user");
+    assert_eq!(
+        requests[0].body["messages"][0]["content"][0]["type"],
+        "text"
+    );
+
+    let usage = harness.usage_row(&request_id).await.expect("usage");
+    assert_eq!(usage.0, 200);
+    assert_eq!(usage.2, 9);
+    assert_eq!(usage.3, 5);
+    assert_eq!(usage.4, 2);
+    assert_eq!(usage.5, Some(102));
+    assert_eq!(usage.6.as_deref(), Some("USD"));
+    assert!(!usage.7);
+
+    // Streaming translation: Anthropic SSE upstream -> OpenAI SSE downstream.
+    harness.mock.clear_requests();
+    let response = post_chat(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": "claude/claude-mock",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    assert!(header_value(&response, "content-type").contains("text/event-stream"));
+    let request_id = header_value(&response, "x-request-id");
+    let text = response.text().await.expect("openai stream body");
+    assert!(text.contains("\"content\":\"Hello\""));
+    assert!(text.contains("\"content\":\" from anthropic\""));
+    assert!(text.contains("\"finish_reason\":\"stop\""));
+    assert!(text.contains("\"prompt_tokens\":9"));
+    assert!(text.trim_end().ends_with("data: [DONE]"));
+
+    let requests = harness.mock.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v1/messages");
+    assert_eq!(requests[0].body["stream"], true);
+    assert!(requests[0].body.get("stream_options").is_none());
+
+    let usage = harness.usage_row(&request_id).await.expect("stream usage");
+    assert_eq!(usage.0, 200);
+    assert_eq!(usage.2, 9);
+    assert_eq!(usage.3, 5);
+    assert_eq!(usage.4, 2);
+    assert_eq!(usage.5, Some(102));
+    assert!(!usage.7);
+    assert!(usage.8.is_some());
+    let (endpoint, model_id, _) = harness.usage_meta(&request_id).await.expect("usage meta");
+    assert_eq!(endpoint, "/v1/chat/completions");
+    assert_eq!(model_id.as_deref(), Some("claude/claude-mock"));
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn anthropic_passthrough_records_usage() {
+    let harness = Harness::start().await;
+    harness
+        .seed_anthropic_provider(&["sk-ant-good"], Some(pricing(3.0, 15.0)))
+        .await;
+    let (key, _) = harness.create_key(None).await;
+    let client = harness.client();
+
+    let response = post_anthropic(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": "claude/claude-mock",
+            "max_tokens": 100,
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let request_id = header_value(&response, "x-request-id");
+    let body: Value = response.json().await.expect("anthropic response");
+    assert_eq!(body["content"][0]["text"], "Hello from anthropic");
+    assert_eq!(body["usage"]["input_tokens"], 7);
+    assert_eq!(body["usage"]["cache_read_input_tokens"], 2);
+
+    let requests = harness.mock.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v1/messages");
+    assert_eq!(requests[0].body["model"], "claude-mock");
+    assert_eq!(requests[0].body["max_tokens"], 100);
+
+    let usage = harness.usage_row(&request_id).await.expect("usage");
+    assert_eq!(usage.2, 9);
+    assert_eq!(usage.3, 5);
+    assert_eq!(usage.4, 2);
+    assert_eq!(usage.5, Some(102));
+
+    harness.mock.clear_requests();
+    let response = post_anthropic(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": "claude/claude-mock",
+            "max_tokens": 100,
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let request_id = header_value(&response, "x-request-id");
+    let text = response.text().await.expect("anthropic passthrough stream");
+    assert!(text.contains("event: message_start"));
+    assert!(text.contains("\"text\":\"Hello\""));
+    assert!(text.contains("event: message_stop"));
+
+    let usage = harness.usage_row(&request_id).await.expect("stream usage");
+    assert_eq!(usage.0, 200);
+    assert_eq!(usage.2, 9);
+    assert_eq!(usage.3, 5);
+    assert_eq!(usage.4, 2);
+    assert_eq!(usage.5, Some(102));
+    assert!(!usage.7);
+    let (endpoint, _, _) = harness.usage_meta(&request_id).await.expect("meta");
+    assert_eq!(endpoint, "/v1/messages");
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn virtual_model_failover_and_models_listing() {
+    let harness = Harness::start().await;
+    let (provider, _) = harness.seed_openai_provider(&["sk-good"], None).await;
+    harness
+        .add_model(&provider, "primary-model", Some(pricing(5.0, 10.0)))
+        .await;
+    let secondary = harness
+        .add_model(&provider, "mock-model-secondary", Some(pricing(1.0, 2.0)))
+        .await;
+    harness
+        .add_virtual(
+            "coding",
+            RoutingStrategy::Failover,
+            &[
+                ("mock/primary-model", 1, 1),
+                ("mock/mock-model-secondary", 2, 1),
+            ],
+        )
+        .await;
+    harness.mock.force_error_for_model(
+        "primary-model",
+        500,
+        json!({"error": {"message": "primary exploded", "type": "server_error", "code": "upstream_error"}}),
+    );
+    let (key, _) = harness.create_key(None).await;
+    let client = harness.client();
+
+    let response = client
+        .get(format!("{}/v1/models", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .send()
+        .await
+        .expect("models");
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.expect("models json");
+    let entries = body["data"].as_array().expect("data");
+    let virtual_entry = entries
+        .iter()
+        .find(|entry| entry["id"] == "coding")
+        .expect("virtual model listed");
+    assert_eq!(virtual_entry["is_virtual"], true);
+    assert_eq!(virtual_entry["strategy"], "failover");
+    assert_eq!(
+        virtual_entry["targets"].as_array().expect("targets").len(),
+        2
+    );
+    assert!(entries.iter().any(|entry| entry["id"] == "mock/mock-model"));
+
+    harness.mock.clear_requests();
+    let response = post_chat(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": "coding",
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let request_id = header_value(&response, "x-request-id");
+    assert_eq!(
+        header_value(&response, "x-openresponsor-model"),
+        secondary.id
+    );
+    let body: Value = response.json().await.expect("chat json");
+    assert_eq!(body["choices"][0]["message"]["content"], "Hello from mock");
+
+    let requests = harness.mock.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].body["model"], "primary-model");
+    assert_eq!(requests[1].body["model"], "mock-model-secondary");
+
+    let (endpoint, model_id, virtual_model) =
+        harness.usage_meta(&request_id).await.expect("usage meta");
+    assert_eq!(endpoint, "/v1/chat/completions");
+    assert_eq!(model_id.as_deref(), Some(secondary.id.as_str()));
+    assert_eq!(virtual_model.as_deref(), Some("coding"));
+    let usage = harness.usage_row(&request_id).await.expect("usage");
+    assert_eq!(usage.0, 200);
+    // OpenAI mock usage: 5 prompt, 3 completion at 1/2 USD per million => 11 micros.
+    assert_eq!(usage.5, Some(11));
+
+    let log = harness
+        .request_log_row(&request_id)
+        .await
+        .expect("request log");
+    assert_eq!(log.0, 200);
+    assert_eq!(log.1.as_deref(), Some("coding"));
+    assert_eq!(log.2.as_deref(), Some(secondary.id.as_str()));
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn virtual_model_round_robin_rotates_targets() {
+    let harness = Harness::start().await;
+    let (provider, _) = harness.seed_openai_provider(&["sk-good"], None).await;
+    harness.add_model(&provider, "second-model", None).await;
+    harness
+        .add_virtual(
+            "rr-group",
+            RoutingStrategy::RoundRobin,
+            &[("mock/mock-model", 1, 1), ("mock/second-model", 1, 1)],
+        )
+        .await;
+    let (key, _) = harness.create_key(None).await;
+    let client = harness.client();
+
+    for _ in 0..4 {
+        let response = post_chat(
+            &client,
+            &harness.base_url,
+            &key,
+            &json!({
+                "model": "rr-group",
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+    }
+
+    let models: Vec<String> = harness
+        .mock
+        .requests()
+        .iter()
+        .map(|request| {
+            request.body["model"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        models,
+        vec!["mock-model", "second-model", "mock-model", "second-model"]
+    );
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn circuit_breaker_skips_repeatedly_failing_target() {
+    let harness = Harness::start().await;
+    let (provider, _) = harness.seed_openai_provider(&["sk-good"], None).await;
+    harness.add_model(&provider, "primary-model", None).await;
+    harness
+        .add_virtual(
+            "failover-group",
+            RoutingStrategy::Failover,
+            &[("mock/primary-model", 1, 1), ("mock/mock-model", 2, 1)],
+        )
+        .await;
+    harness.mock.force_error_for_model(
+        "primary-model",
+        500,
+        json!({"error": {"message": "down", "type": "server_error", "code": "upstream_error"}}),
+    );
+    let (key, _) = harness.create_key(None).await;
+    let client = harness.client();
+
+    // Failure threshold is 3 consecutive failures per target.
+    for _ in 0..3 {
+        let response = post_chat(
+            &client,
+            &harness.base_url,
+            &key,
+            &json!({
+                "model": "failover-group",
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+    }
+    let requests = harness.mock.requests();
+    assert_eq!(requests.len(), 6);
+    let primary_hits = requests
+        .iter()
+        .filter(|request| request.body["model"] == "primary-model")
+        .count();
+    assert_eq!(primary_hits, 3);
+
+    // The circuit is now open: the fourth request goes straight to the secondary target.
+    harness.mock.clear_requests();
+    let response = post_chat(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": "failover-group",
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let requests = harness.mock.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["model"], "mock-model");
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn capability_filtering_skips_or_rejects_incapable_models() {
+    let harness = Harness::start().await;
+    let (provider, mut model) = harness.seed_openai_provider(&["sk-good"], None).await;
+    let mut stored = harness
+        .store
+        .get_model(&model.id)
+        .await
+        .expect("get")
+        .expect("exists");
+    stored.capabilities.tools = false;
+    stored.capabilities.vision = false;
+    stored.capabilities.streaming = false;
+    harness
+        .store
+        .update_model(&stored)
+        .await
+        .expect("update model");
+    model = stored;
+    assert!(!model.capabilities.tools);
+    harness.add_model(&provider, "capable-model", None).await;
+    harness
+        .add_virtual(
+            "smart-group",
+            RoutingStrategy::Failover,
+            &[("mock/mock-model", 1, 1), ("mock/capable-model", 2, 1)],
+        )
+        .await;
+    let (key, _) = harness.create_key(None).await;
+    let client = harness.client();
+
+    let tools_body = json!({
+        "model": "mock/mock-model",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+    });
+    let response = post_chat(&client, &harness.base_url, &key, &tools_body).await;
+    assert_eq!(response.status(), 400);
+    let body: Value = response.json().await.expect("error json");
+    assert_eq!(body["error"]["code"], "capability_not_supported");
+    assert_eq!(harness.mock.request_count(), 0);
+
+    let stream_body = json!({
+        "model": "mock/mock-model",
+        "stream": true,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let response = post_chat(&client, &harness.base_url, &key, &stream_body).await;
+    assert_eq!(response.status(), 400);
+    assert_eq!(harness.mock.request_count(), 0);
+
+    let vision_body = json!({
+        "model": "mock/mock-model",
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "see"},
+            {"type": "image_url", "image_url": {"url": "https://example.test/image.png"}}
+        ]}]
+    });
+    let response = post_chat(&client, &harness.base_url, &key, &vision_body).await;
+    assert_eq!(response.status(), 400);
+    assert_eq!(harness.mock.request_count(), 0);
+
+    // A virtual model with tools skips the incapable primary and uses the capable target.
+    let virtual_body = json!({
+        "model": "smart-group",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+    });
+    let response = post_chat(&client, &harness.base_url, &key, &virtual_body).await;
+    assert_eq!(response.status(), 200);
+    let requests = harness.mock.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["model"], "capable-model");
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn virtual_model_failover_across_protocols() {
+    let harness = Harness::start().await;
+    harness.seed_openai_provider(&["sk-openai"], None).await;
+    harness
+        .seed_anthropic_provider(&["sk-ant"], Some(pricing(3.0, 15.0)))
+        .await;
+    harness.mock.force_error_for_model(
+        "claude-mock",
+        500,
+        json!({"type": "error", "error": {"type": "api_error", "message": "overloaded"}}),
+    );
+    harness
+        .add_virtual(
+            "mixed",
+            RoutingStrategy::Failover,
+            &[("claude/claude-mock", 1, 1), ("mock/mock-model", 2, 1)],
+        )
+        .await;
+    let (key, _) = harness.create_key(None).await;
+    let client = harness.client();
+
+    let response = post_chat(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": "mixed",
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let request_id = header_value(&response, "x-request-id");
+    let body: Value = response.json().await.expect("chat json");
+    assert_eq!(body["choices"][0]["message"]["content"], "Hello from mock");
+
+    let requests = harness.mock.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].path, "/v1/messages");
+    assert_eq!(requests[0].body["model"], "claude-mock");
+    assert_eq!(requests[1].path, "/v1/chat/completions");
+    assert_eq!(requests[1].body["model"], "mock-model");
+
+    let (_, model_id, virtual_model) = harness.usage_meta(&request_id).await.expect("meta");
+    assert_eq!(model_id.as_deref(), Some("mock/mock-model"));
+    assert_eq!(virtual_model.as_deref(), Some("mixed"));
 
     harness.shutdown().await;
 }

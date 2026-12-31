@@ -11,6 +11,7 @@ use serde_json::Value;
 pub enum ProviderKind {
     OpenAi,
     OpenAiCompatible,
+    Anthropic,
     Ollama,
 }
 
@@ -19,8 +20,14 @@ impl ProviderKind {
         match self {
             Self::OpenAi => "openai",
             Self::OpenAiCompatible => "openai_compatible",
+            Self::Anthropic => "anthropic",
             Self::Ollama => "ollama",
         }
+    }
+
+    /// Whether this provider speaks the Anthropic Messages wire protocol.
+    pub fn is_anthropic(&self) -> bool {
+        matches!(self, Self::Anthropic)
     }
 }
 
@@ -37,6 +44,7 @@ impl FromStr for ProviderKind {
         match value.to_ascii_lowercase().replace('-', "_").as_str() {
             "openai" => Ok(Self::OpenAi),
             "openai_compatible" | "compatible" => Ok(Self::OpenAiCompatible),
+            "anthropic" => Ok(Self::Anthropic),
             "ollama" => Ok(Self::Ollama),
             other => Err(format!("unknown provider kind: {other}")),
         }
@@ -187,16 +195,84 @@ pub struct Capabilities {
 
 impl Default for Capabilities {
     fn default() -> Self {
+        // Default to permissive chat capabilities so freshly discovered models are usable
+        // until an administrator narrows them explicitly.
         Self {
             chat: true,
             streaming: true,
-            tools: false,
-            vision: false,
-            structured_output: false,
+            tools: true,
+            vision: true,
+            structured_output: true,
             reasoning: false,
             embeddings: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingStrategy {
+    #[default]
+    Failover,
+    Weighted,
+    RoundRobin,
+}
+
+impl RoutingStrategy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Failover => "failover",
+            Self::Weighted => "weighted",
+            Self::RoundRobin => "round_robin",
+        }
+    }
+}
+
+impl fmt::Display for RoutingStrategy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RoutingStrategy {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().replace('-', "_").as_str() {
+            "failover" | "priority" => Ok(Self::Failover),
+            "weighted" => Ok(Self::Weighted),
+            "round_robin" | "roundrobin" => Ok(Self::RoundRobin),
+            other => Err(format!("unknown routing strategy: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VirtualModel {
+    /// Public model name exposed to clients (e.g. `coding`).
+    pub id: String,
+    pub display_name: Option<String>,
+    pub description: Option<String>,
+    pub strategy: RoutingStrategy,
+    pub enabled: bool,
+    pub metadata: Value,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteTarget {
+    pub id: String,
+    pub virtual_model_id: String,
+    /// Canonical model id (`<provider>/<upstream-model-id>`).
+    pub model_id: String,
+    /// Lower values are tried first under the `failover` strategy.
+    pub priority: i32,
+    /// Relative selection weight within the same priority (failover) or overall (weighted).
+    pub weight: u32,
+    pub enabled: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

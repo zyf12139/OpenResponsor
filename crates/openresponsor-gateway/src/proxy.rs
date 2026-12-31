@@ -1,0 +1,1426 @@
+use std::collections::HashMap;
+use std::time::Instant;
+
+use axum::body::to_bytes;
+use axum::extract::{Request, State};
+use axum::http::header::{CONTENT_TYPE, USER_AGENT};
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::Response;
+use openresponsor_core::{
+    new_id, now, AuthType, Credential, ErrorClass, Model, Provider, RequestLog, RouteTarget,
+    TokenUsage, UsageRecord,
+};
+use openresponsor_protocol::{
+    anthropic, convert, openai, AnthropicPassthroughTracker, AnthropicToOpenAiStream,
+    OpenAiPassthroughTracker, OpenAiToAnthropicStream, SseTranslator,
+};
+use openresponsor_provider::{include_stream_usage, ChatOutcome};
+use openresponsor_router::RouteCandidate;
+use openresponsor_usage::compute_cost;
+use serde_json::{json, Value};
+use tracing::{debug, error, warn};
+use uuid::Uuid;
+
+use crate::auth::{allowed_matches_name, authenticate, is_model_allowed, peer_ip, AuthContext};
+use crate::errors::{ApiFailure, IngressProtocol};
+use crate::streaming::{stream_response, StreamResponseParams};
+use crate::{GatewayState, RequestId};
+
+// ---------------------------------------------------------------------------
+// Request/response logging helpers (also used by streaming.rs)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub(crate) struct LogContext {
+    pub request_id: String,
+    pub api_key_id: Option<String>,
+    pub requested_model: Option<String>,
+    pub resolved_model: Option<String>,
+    pub model_id: Option<String>,
+    pub provider_id: Option<String>,
+    pub provider_name: Option<String>,
+    pub credential_id: Option<String>,
+    pub endpoint: &'static str,
+    pub stream: bool,
+    pub client_ip: Option<String>,
+    pub user_agent: Option<String>,
+    pub bytes_in: i64,
+    pub started: Instant,
+}
+
+pub(crate) fn make_usage_record(
+    ctx: &LogContext,
+    usage: &TokenUsage,
+    cost: Option<(i64, String)>,
+    status: i32,
+    error_class: Option<String>,
+    upstream_status: Option<i32>,
+    ttft_ms: Option<i64>,
+) -> UsageRecord {
+    let (cost_micros, currency) = match cost {
+        Some((micros, currency)) => (Some(micros), Some(currency)),
+        None => (None, None),
+    };
+    let latency_ms = ctx.started.elapsed().as_millis() as i64;
+    UsageRecord {
+        id: new_id(),
+        request_id: ctx.request_id.clone(),
+        created_at: now(),
+        api_key_id: ctx.api_key_id.clone(),
+        virtual_model: ctx.requested_model.clone(),
+        model_id: ctx.model_id.clone(),
+        provider_id: ctx.provider_id.clone(),
+        credential_id: ctx.credential_id.clone(),
+        endpoint: ctx.endpoint.to_string(),
+        stream: ctx.stream,
+        status,
+        error_class,
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cached_input_tokens: usage.cached_input_tokens,
+        reasoning_tokens: usage.reasoning_tokens,
+        cost_micros,
+        currency,
+        latency_ms,
+        ttft_ms,
+        upstream_status,
+        usage_estimated: usage.estimated,
+    }
+}
+
+pub(crate) fn make_request_log(
+    ctx: &LogContext,
+    status: i32,
+    error_code: Option<String>,
+    bytes_out: i64,
+    ttft_ms: Option<i64>,
+    metadata: Value,
+) -> RequestLog {
+    let latency_ms = ctx.started.elapsed().as_millis() as i64;
+    RequestLog {
+        request_id: ctx.request_id.clone(),
+        created_at: now(),
+        method: "POST".to_string(),
+        path: ctx.endpoint.to_string(),
+        api_key_id: ctx.api_key_id.clone(),
+        model: ctx.requested_model.clone(),
+        resolved_model: ctx.resolved_model.clone(),
+        provider_id: ctx.provider_id.clone(),
+        credential_id: ctx.credential_id.clone(),
+        status,
+        error_code,
+        latency_ms,
+        ttft_ms,
+        bytes_in: ctx.bytes_in,
+        bytes_out,
+        client_ip: ctx.client_ip.clone(),
+        user_agent: ctx.user_agent.clone(),
+        metadata,
+    }
+}
+
+fn apply_trace_headers(response: &mut Response, model_id: &str, provider_name: &str) {
+    if let Ok(value) = HeaderValue::from_str(model_id) {
+        response
+            .headers_mut()
+            .insert("x-openresponsor-model", value);
+    }
+    if let Ok(value) = HeaderValue::from_str(provider_name) {
+        response
+            .headers_mut()
+            .insert("x-openresponsor-provider", value);
+    }
+}
+
+async fn record_failure(
+    state: &GatewayState,
+    ctx: &LogContext,
+    status: u16,
+    class: ErrorClass,
+    error_code: &str,
+    upstream_status: Option<i32>,
+) {
+    let usage = TokenUsage::default();
+    let usage_record = make_usage_record(
+        ctx,
+        &usage,
+        None,
+        status as i32,
+        Some(class.as_str().to_string()),
+        upstream_status,
+        None,
+    );
+    let log = make_request_log(
+        ctx,
+        status as i32,
+        Some(error_code.to_string()),
+        0,
+        None,
+        json!({}),
+    );
+    if let Err(err) = state
+        .inner
+        .store
+        .insert_usage_and_log(&usage_record, &log)
+        .await
+    {
+        warn!(request_id = %ctx.request_id, "failed to persist failed request: {err}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// /v1/models
+// ---------------------------------------------------------------------------
+
+pub(crate) async fn list_models(State(state): State<GatewayState>, request: Request) -> Response {
+    let (parts, _body) = request.into_parts();
+    let client_ip = peer_ip(&parts.extensions);
+    let auth = match authenticate(
+        &state,
+        &parts.headers,
+        client_ip.as_deref(),
+        "models",
+        IngressProtocol::OpenAiChat,
+    )
+    .await
+    {
+        Ok(auth) => auth,
+        Err(failure) => return failure.into_response(),
+    };
+
+    let providers = match state.inner.store.list_providers().await {
+        Ok(providers) => providers,
+        Err(err) => {
+            error!("failed to list providers: {err}");
+            return ApiFailure::internal(IngressProtocol::OpenAiChat, "Failed to load providers.")
+                .into_response();
+        }
+    };
+    let provider_map: HashMap<String, Provider> = providers
+        .into_iter()
+        .map(|provider| (provider.id.clone(), provider))
+        .collect();
+
+    let models = match state.inner.store.list_models(None).await {
+        Ok(models) => models,
+        Err(err) => {
+            error!("failed to list models: {err}");
+            return ApiFailure::internal(IngressProtocol::OpenAiChat, "Failed to load models.")
+                .into_response();
+        }
+    };
+    let model_map: HashMap<String, Model> = models
+        .iter()
+        .map(|model| (model.id.clone(), model.clone()))
+        .collect();
+
+    let mut data = Vec::new();
+    for model in &models {
+        if !model.enabled {
+            continue;
+        }
+        let Some(provider) = provider_map.get(&model.provider_id) else {
+            continue;
+        };
+        if !provider.enabled {
+            continue;
+        }
+        if !is_model_allowed(auth.allowed_models.as_deref(), &model.id, &provider.name) {
+            continue;
+        }
+        data.push(model_json(model, provider));
+    }
+
+    if let (Ok(virtual_models), Ok(targets)) = (
+        state.inner.store.list_virtual_models().await,
+        state.inner.store.list_all_route_targets().await,
+    ) {
+        let mut targets_by_virtual: HashMap<String, Vec<RouteTarget>> = HashMap::new();
+        for target in targets.into_iter().filter(|target| target.enabled) {
+            if let Some(model) = model_map.get(&target.model_id) {
+                if let Some(provider) = provider_map.get(&model.provider_id) {
+                    if model.enabled && provider.enabled {
+                        targets_by_virtual
+                            .entry(target.virtual_model_id.clone())
+                            .or_default()
+                            .push(target);
+                    }
+                }
+            }
+        }
+        for virtual_model in virtual_models.into_iter().filter(|vm| vm.enabled) {
+            let Some(vm_targets) = targets_by_virtual.get(&virtual_model.id) else {
+                continue;
+            };
+            if vm_targets.is_empty() {
+                continue;
+            }
+            let allowed = allowed_matches_name(auth.allowed_models.as_deref(), &virtual_model.id)
+                || vm_targets.iter().any(|target| {
+                    model_map
+                        .get(&target.model_id)
+                        .and_then(|model| provider_map.get(&model.provider_id))
+                        .map(|provider| {
+                            is_model_allowed(
+                                auth.allowed_models.as_deref(),
+                                &target.model_id,
+                                &provider.name,
+                            )
+                        })
+                        .unwrap_or(false)
+                });
+            if !allowed {
+                continue;
+            }
+            let target_list: Vec<Value> = vm_targets
+                .iter()
+                .map(|target| {
+                    json!({
+                        "model": target.model_id,
+                        "priority": target.priority,
+                        "weight": target.weight,
+                    })
+                })
+                .collect();
+            let mut entry = json!({
+                "id": virtual_model.id,
+                "object": "model",
+                "created": virtual_model.created_at.timestamp(),
+                "owned_by": "openresponsor",
+                "is_virtual": true,
+                "strategy": virtual_model.strategy.as_str(),
+                "targets": target_list,
+            });
+            if let Some(display_name) = &virtual_model.display_name {
+                entry["display_name"] = json!(display_name);
+            }
+            if let Some(description) = &virtual_model.description {
+                entry["description"] = json!(description);
+            }
+            data.push(entry);
+        }
+    }
+
+    crate::json_response(200, &json!({ "object": "list", "data": data }))
+}
+
+fn model_json(model: &Model, provider: &Provider) -> Value {
+    json!({
+        "id": model.id,
+        "object": "model",
+        "created": model.created_at.timestamp(),
+        "owned_by": provider.name,
+        "context_window": model.context_window,
+        "capabilities": model.capabilities,
+        "source": model.source,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Chat proxy (OpenAI + Anthropic ingress)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpstreamProtocol {
+    OpenAiChat,
+    AnthropicMessages,
+}
+
+impl UpstreamProtocol {
+    fn for_provider(provider: &Provider) -> Self {
+        if provider.kind.is_anthropic() {
+            Self::AnthropicMessages
+        } else {
+            Self::OpenAiChat
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Requirements {
+    streaming: bool,
+    tools: bool,
+    vision: bool,
+}
+
+struct Candidate {
+    model: Model,
+    provider: Provider,
+    /// Circuit-breaker key: route target id for virtual models, model id for direct requests.
+    route_id: String,
+}
+
+struct Resolution {
+    candidates: Vec<Candidate>,
+    #[allow(dead_code)]
+    is_virtual: bool,
+}
+
+fn message_has_image(message: &Value) -> bool {
+    match message.get("content") {
+        Some(Value::Array(parts)) => parts.iter().any(|part| {
+            matches!(
+                part.get("type").and_then(Value::as_str),
+                Some("image_url") | Some("image") | Some("input_image")
+            )
+        }),
+        _ => false,
+    }
+}
+
+fn detect_requirements(body: &Value) -> Requirements {
+    let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let tools = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|tools| !tools.is_empty())
+        .unwrap_or(false);
+    let vision = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(|messages| messages.iter().any(message_has_image))
+        .unwrap_or(false);
+    Requirements {
+        streaming,
+        tools,
+        vision,
+    }
+}
+
+fn capability_violation(model: &Model, requirements: &Requirements) -> Option<&'static str> {
+    if requirements.streaming && !model.capabilities.streaming {
+        return Some("streaming");
+    }
+    if requirements.tools && !model.capabilities.tools {
+        return Some("tools");
+    }
+    if requirements.vision && !model.capabilities.vision {
+        return Some("vision");
+    }
+    None
+}
+
+async fn resolve_candidates(
+    state: &GatewayState,
+    protocol: IngressProtocol,
+    requested: &str,
+    requirements: &Requirements,
+    auth: &AuthContext,
+) -> Result<Resolution, ApiFailure> {
+    if let Some(virtual_model) = state
+        .inner
+        .store
+        .get_virtual_model(requested)
+        .await
+        .map_err(|err| {
+            error!("failed to load virtual model {requested}: {err}");
+            ApiFailure::internal(protocol, "Failed to load the requested model.")
+        })?
+    {
+        if !virtual_model.enabled {
+            return Err(ApiFailure::from_class(
+                protocol,
+                ErrorClass::NotFound,
+                format!("The requested model '{requested}' is disabled."),
+            ));
+        }
+        let targets = state
+            .inner
+            .store
+            .list_route_targets(&virtual_model.id)
+            .await
+            .map_err(|err| {
+                error!("failed to load route targets: {err}");
+                ApiFailure::internal(protocol, "Failed to load route targets.")
+            })?;
+        let mut enabled_targets: Vec<(RouteTarget, Model, Provider)> = Vec::new();
+        for target in targets.into_iter().filter(|target| target.enabled) {
+            let Some(model) = state
+                .inner
+                .store
+                .get_model(&target.model_id)
+                .await
+                .map_err(|err| {
+                    error!("failed to load model {}: {err}", target.model_id);
+                    ApiFailure::internal(protocol, "Failed to load a route target model.")
+                })?
+            else {
+                continue;
+            };
+            if !model.enabled {
+                continue;
+            }
+            let Some(provider) = state
+                .inner
+                .store
+                .get_provider_by_id(&model.provider_id)
+                .await
+                .map_err(|err| {
+                    error!("failed to load provider: {err}");
+                    ApiFailure::internal(protocol, "Failed to load a route target provider.")
+                })?
+            else {
+                continue;
+            };
+            if !provider.enabled {
+                continue;
+            }
+            enabled_targets.push((target, model, provider));
+        }
+        if enabled_targets.is_empty() {
+            return Err(ApiFailure::custom(
+                protocol,
+                503,
+                "server_error",
+                "no_available_target",
+                "Virtual model has no enabled route targets.",
+            ));
+        }
+        let requested_allowed = allowed_matches_name(auth.allowed_models.as_deref(), requested);
+        let allowed: Vec<_> = enabled_targets
+            .into_iter()
+            .filter(|(_, model, provider)| {
+                requested_allowed
+                    || is_model_allowed(auth.allowed_models.as_deref(), &model.id, &provider.name)
+            })
+            .collect();
+        if allowed.is_empty() {
+            return Err(ApiFailure::custom(
+                protocol,
+                403,
+                "permission_error",
+                "model_not_allowed",
+                format!("This API key is not allowed to use model '{requested}'."),
+            ));
+        }
+        let capable: Vec<_> = allowed
+            .into_iter()
+            .filter(|(_, model, _)| capability_violation(model, requirements).is_none())
+            .collect();
+        if capable.is_empty() {
+            return Err(ApiFailure::custom(
+                protocol,
+                400,
+                "invalid_request_error",
+                "capability_not_supported",
+                format!(
+                    "No route target for virtual model '{requested}' supports the requested capabilities."
+                ),
+            ));
+        }
+        let mut by_target: HashMap<String, (Model, Provider)> = HashMap::new();
+        let mut routing_candidates = Vec::new();
+        for (target, model, provider) in capable {
+            routing_candidates.push(RouteCandidate {
+                id: target.id.clone(),
+                priority: target.priority,
+                weight: target.weight,
+            });
+            by_target.insert(target.id, (model, provider));
+        }
+        let ordered = state.inner.routing.order_candidates(
+            &virtual_model.id,
+            virtual_model.strategy,
+            routing_candidates,
+            now(),
+        );
+        let candidates = ordered
+            .into_iter()
+            .filter_map(|routing_candidate| {
+                by_target
+                    .remove(&routing_candidate.id)
+                    .map(|(model, provider)| Candidate {
+                        model,
+                        provider,
+                        route_id: routing_candidate.id,
+                    })
+            })
+            .collect();
+        return Ok(Resolution {
+            candidates,
+            is_virtual: true,
+        });
+    }
+
+    let Some(model) = state
+        .inner
+        .store
+        .get_model(requested)
+        .await
+        .map_err(|err| {
+            error!("failed to load model {requested}: {err}");
+            ApiFailure::internal(protocol, "Failed to load the requested model.")
+        })?
+    else {
+        return Err(ApiFailure::from_class(
+            protocol,
+            ErrorClass::NotFound,
+            format!("The requested model '{requested}' does not exist."),
+        ));
+    };
+    if !model.enabled {
+        return Err(ApiFailure::from_class(
+            protocol,
+            ErrorClass::NotFound,
+            format!("The requested model '{requested}' is disabled."),
+        ));
+    }
+    let provider = state
+        .inner
+        .store
+        .get_provider_by_id(&model.provider_id)
+        .await
+        .map_err(|err| {
+            error!("failed to load provider: {err}");
+            ApiFailure::internal(protocol, "Failed to load the provider.")
+        })?
+        .ok_or_else(|| {
+            ApiFailure::internal(protocol, "Provider for the requested model was not found.")
+        })?;
+    if !provider.enabled {
+        return Err(ApiFailure::custom(
+            protocol,
+            503,
+            "server_error",
+            "provider_disabled",
+            "The provider for the requested model is disabled.",
+        ));
+    }
+    if !is_model_allowed(auth.allowed_models.as_deref(), &model.id, &provider.name) {
+        return Err(ApiFailure::custom(
+            protocol,
+            403,
+            "permission_error",
+            "model_not_allowed",
+            format!("This API key is not allowed to use model '{}'.", model.id),
+        ));
+    }
+    if let Some(capability) = capability_violation(&model, requirements) {
+        return Err(ApiFailure::custom(
+            protocol,
+            400,
+            "invalid_request_error",
+            "capability_not_supported",
+            format!(
+                "Model '{}' does not support {capability} requests.",
+                model.id
+            ),
+        ));
+    }
+    let route_id = model.id.clone();
+    Ok(Resolution {
+        candidates: vec![Candidate {
+            model,
+            provider,
+            route_id,
+        }],
+        is_virtual: false,
+    })
+}
+
+fn prepare_upstream_request(
+    ingress: IngressProtocol,
+    upstream: UpstreamProtocol,
+    raw: &Value,
+    candidate: &Candidate,
+    streaming: bool,
+) -> Result<Value, String> {
+    match (ingress, upstream) {
+        (IngressProtocol::OpenAiChat, UpstreamProtocol::OpenAiChat) => {
+            Ok(openai::prepare_chat_request(
+                raw,
+                &candidate.model.upstream_model_id,
+                streaming,
+                include_stream_usage(&candidate.provider) && streaming,
+            ))
+        }
+        (IngressProtocol::OpenAiChat, UpstreamProtocol::AnthropicMessages) => {
+            convert::openai_to_anthropic_request(raw, &candidate.model.upstream_model_id)
+                .map_err(|err| err.to_string())
+        }
+        (IngressProtocol::AnthropicMessages, UpstreamProtocol::AnthropicMessages) => {
+            let mut body = raw.clone();
+            let Some(object) = body.as_object_mut() else {
+                return Err("request body must be an object".to_string());
+            };
+            object.insert(
+                "model".to_string(),
+                Value::String(candidate.model.upstream_model_id.clone()),
+            );
+            if streaming {
+                object.insert("stream".to_string(), Value::Bool(true));
+            }
+            if !object.contains_key("max_tokens") {
+                object.insert("max_tokens".to_string(), json!(4096));
+            }
+            Ok(body)
+        }
+        (IngressProtocol::AnthropicMessages, UpstreamProtocol::OpenAiChat) => {
+            let mut body =
+                convert::anthropic_to_openai_request(raw, &candidate.model.upstream_model_id)
+                    .map_err(|err| err.to_string())?;
+            if streaming {
+                if let Some(object) = body.as_object_mut() {
+                    object.insert("stream".to_string(), json!(true));
+                    if include_stream_usage(&candidate.provider) {
+                        match object
+                            .entry("stream_options".to_string())
+                            .or_insert_with(|| json!({}))
+                        {
+                            Value::Object(options) => {
+                                options.insert("include_usage".to_string(), json!(true));
+                            }
+                            other => *other = json!({"include_usage": true}),
+                        }
+                    }
+                }
+            }
+            Ok(body)
+        }
+    }
+}
+
+fn estimate_input_tokens_for(upstream: UpstreamProtocol, prepared: &Value) -> i64 {
+    match upstream {
+        UpstreamProtocol::OpenAiChat => openai::estimate_input_tokens(prepared),
+        UpstreamProtocol::AnthropicMessages => anthropic::estimate_input_tokens(prepared),
+    }
+}
+
+fn class_error_code(class: ErrorClass) -> &'static str {
+    match class {
+        ErrorClass::Auth => "invalid_api_key",
+        ErrorClass::RateLimit => "rate_limit_exceeded",
+        ErrorClass::Timeout => "upstream_timeout",
+        ErrorClass::BadRequest => "invalid_request",
+        ErrorClass::NotFound => "model_not_found",
+        ErrorClass::ContextLength => "context_length_exceeded",
+        ErrorClass::Upstream => "upstream_error",
+        ErrorClass::Cancelled => "client_cancelled",
+        ErrorClass::Internal => "internal_error",
+        ErrorClass::Other => "error",
+    }
+}
+
+pub(crate) async fn chat_completions(
+    State(state): State<GatewayState>,
+    request: Request,
+) -> Response {
+    handle_proxy(state, IngressProtocol::OpenAiChat, request).await
+}
+
+pub(crate) async fn anthropic_messages(
+    State(state): State<GatewayState>,
+    request: Request,
+) -> Response {
+    handle_proxy(state, IngressProtocol::AnthropicMessages, request).await
+}
+
+async fn handle_proxy(
+    state: GatewayState,
+    protocol: IngressProtocol,
+    request: Request,
+) -> Response {
+    let started = Instant::now();
+    let request_id = request
+        .extensions()
+        .get::<RequestId>()
+        .map(|id| id.0.clone())
+        .unwrap_or_else(|| Uuid::now_v7().to_string());
+    let (parts, body) = request.into_parts();
+    let client_ip = peer_ip(&parts.extensions);
+    let user_agent = parts
+        .headers
+        .get(USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .map(ToString::to_string);
+
+    let auth = match authenticate(
+        &state,
+        &parts.headers,
+        client_ip.as_deref(),
+        "chat",
+        protocol,
+    )
+    .await
+    {
+        Ok(auth) => auth,
+        Err(failure) => {
+            debug!(request_id = %request_id, code = %failure.error_code, "authentication failed");
+            return failure.into_response();
+        }
+    };
+
+    let mut ctx = LogContext {
+        request_id: request_id.clone(),
+        api_key_id: auth.api_key_id.clone(),
+        requested_model: None,
+        resolved_model: None,
+        model_id: None,
+        provider_id: None,
+        provider_name: None,
+        credential_id: None,
+        endpoint: protocol.endpoint(),
+        stream: false,
+        client_ip,
+        user_agent,
+        bytes_in: 0,
+        started,
+    };
+
+    let limit = state.inner.config.server.request_body_limit_bytes;
+    let bytes = match to_bytes(body, limit).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            let failure = ApiFailure::from_class(
+                protocol,
+                ErrorClass::BadRequest,
+                format!("Request body is invalid or exceeds the {limit} byte limit."),
+            );
+            record_failure(
+                &state,
+                &ctx,
+                failure.status,
+                failure.class,
+                &failure.error_code,
+                None,
+            )
+            .await;
+            return failure.into_response();
+        }
+    };
+    ctx.bytes_in = bytes.len() as i64;
+
+    let body_json: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(err) => {
+            let failure = ApiFailure::from_class(
+                protocol,
+                ErrorClass::BadRequest,
+                format!("Invalid JSON request body: {err}."),
+            );
+            record_failure(
+                &state,
+                &ctx,
+                failure.status,
+                failure.class,
+                &failure.error_code,
+                None,
+            )
+            .await;
+            return failure.into_response();
+        }
+    };
+
+    let streaming = body_json
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    ctx.stream = streaming;
+
+    let Some(requested_model) = body_json
+        .get("model")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+    else {
+        let failure = ApiFailure::from_class(
+            protocol,
+            ErrorClass::BadRequest,
+            "Request body must include a string 'model' field.",
+        );
+        record_failure(
+            &state,
+            &ctx,
+            failure.status,
+            failure.class,
+            &failure.error_code,
+            None,
+        )
+        .await;
+        return failure.into_response();
+    };
+    if requested_model.trim().is_empty() {
+        let failure = ApiFailure::from_class(
+            protocol,
+            ErrorClass::BadRequest,
+            "Request body 'model' field must not be empty.",
+        );
+        record_failure(
+            &state,
+            &ctx,
+            failure.status,
+            failure.class,
+            &failure.error_code,
+            None,
+        )
+        .await;
+        return failure.into_response();
+    }
+    ctx.requested_model = Some(requested_model.clone());
+
+    if !body_json
+        .get("messages")
+        .map(Value::is_array)
+        .unwrap_or(false)
+    {
+        let failure = ApiFailure::from_class(
+            protocol,
+            ErrorClass::BadRequest,
+            "Request body must include a 'messages' array.",
+        );
+        record_failure(
+            &state,
+            &ctx,
+            failure.status,
+            failure.class,
+            &failure.error_code,
+            None,
+        )
+        .await;
+        return failure.into_response();
+    }
+
+    let requirements = detect_requirements(&body_json);
+    let resolution =
+        match resolve_candidates(&state, protocol, &requested_model, &requirements, &auth).await {
+            Ok(resolution) => resolution,
+            Err(failure) => {
+                record_failure(
+                    &state,
+                    &ctx,
+                    failure.status,
+                    failure.class,
+                    &failure.error_code,
+                    None,
+                )
+                .await;
+                return failure.into_response();
+            }
+        };
+
+    let total_candidates = resolution.candidates.len();
+    let mut total_attempts = 0usize;
+    let mut last_failure: Option<(ErrorClass, String, Option<i32>)> = None;
+    let mut decrypt_failures = 0usize;
+
+    for candidate in resolution.candidates {
+        ctx.resolved_model = Some(candidate.model.id.clone());
+        ctx.model_id = Some(candidate.model.id.clone());
+        ctx.provider_id = Some(candidate.provider.id.clone());
+        ctx.provider_name = Some(candidate.provider.name.clone());
+        ctx.credential_id = None;
+
+        let upstream_protocol = UpstreamProtocol::for_provider(&candidate.provider);
+
+        let credentials = match state
+            .inner
+            .store
+            .list_enabled_credentials(&candidate.provider.id)
+            .await
+        {
+            Ok(credentials) => credentials,
+            Err(err) => {
+                error!("failed to load credentials: {err}");
+                let failure =
+                    ApiFailure::internal(protocol, "Failed to load provider credentials.");
+                record_failure(
+                    &state,
+                    &ctx,
+                    failure.status,
+                    failure.class,
+                    &failure.error_code,
+                    None,
+                )
+                .await;
+                return failure.into_response();
+            }
+        };
+        let attempts: Vec<Option<Credential>> = if candidate.provider.auth_type == AuthType::None {
+            vec![None]
+        } else {
+            let ordered = state.inner.health.order_credentials(&credentials, now());
+            if ordered.is_empty() {
+                let failure = ApiFailure::custom(
+                    protocol,
+                    503,
+                    "server_error",
+                    "no_available_credential",
+                    "No enabled credential is configured for this provider.",
+                );
+                record_failure(
+                    &state,
+                    &ctx,
+                    failure.status,
+                    failure.class,
+                    &failure.error_code,
+                    None,
+                )
+                .await;
+                return failure.into_response();
+            }
+            ordered.into_iter().map(Some).collect()
+        };
+
+        let prepared = match prepare_upstream_request(
+            protocol,
+            upstream_protocol,
+            &body_json,
+            &candidate,
+            streaming,
+        ) {
+            Ok(prepared) => prepared,
+            Err(message) => {
+                let failure = ApiFailure::custom(
+                    protocol,
+                    400,
+                    "invalid_request_error",
+                    "invalid_request",
+                    message,
+                );
+                record_failure(
+                    &state,
+                    &ctx,
+                    failure.status,
+                    failure.class,
+                    &failure.error_code,
+                    None,
+                )
+                .await;
+                return failure.into_response();
+            }
+        };
+        let input_estimate = estimate_input_tokens_for(upstream_protocol, &prepared);
+
+        for credential_option in attempts {
+            total_attempts += 1;
+            ctx.credential_id = credential_option
+                .as_ref()
+                .map(|credential| credential.id.clone());
+            let secret = match &credential_option {
+                Some(credential) => match state.inner.vault.decrypt(&credential.secret_encrypted) {
+                    Ok(secret) => Some(secret),
+                    Err(err) => {
+                        error!(credential_id = %credential.id, "failed to decrypt credential: {err}");
+                        decrypt_failures += 1;
+                        let _ = state
+                            .inner
+                            .store
+                            .update_credential_status(
+                                &credential.id,
+                                Some("failed to decrypt credential"),
+                                false,
+                            )
+                            .await;
+                        continue;
+                    }
+                },
+                None => None,
+            };
+
+            let outcome = match upstream_protocol {
+                UpstreamProtocol::OpenAiChat => {
+                    state
+                        .inner
+                        .provider
+                        .chat(&candidate.provider, secret.as_deref(), &prepared, streaming)
+                        .await
+                }
+                UpstreamProtocol::AnthropicMessages => {
+                    state
+                        .inner
+                        .provider
+                        .messages(&candidate.provider, secret.as_deref(), &prepared, streaming)
+                        .await
+                }
+            };
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    error!(request_id = %request_id, "failed to build upstream request: {err}");
+                    let failure =
+                        ApiFailure::internal(protocol, "Failed to build the upstream request.");
+                    record_failure(
+                        &state,
+                        &ctx,
+                        failure.status,
+                        failure.class,
+                        &failure.error_code,
+                        None,
+                    )
+                    .await;
+                    return failure.into_response();
+                }
+            };
+
+            match outcome {
+                ChatOutcome::Success {
+                    status,
+                    content_type,
+                    body,
+                } => {
+                    state.inner.routing.record_success(&candidate.route_id);
+                    if let Some(credential) = &credential_option {
+                        state.inner.health.record_success(&credential.id);
+                        let _ = state
+                            .inner
+                            .store
+                            .update_credential_status(&credential.id, None, true)
+                            .await;
+                    }
+
+                    let parsed_upstream: Option<Value> = serde_json::from_slice(&body).ok();
+                    let usage = match (upstream_protocol, &parsed_upstream) {
+                        (UpstreamProtocol::OpenAiChat, Some(value)) => {
+                            openai::estimate_non_stream_usage(&prepared, value)
+                        }
+                        (UpstreamProtocol::AnthropicMessages, Some(value)) => {
+                            anthropic::estimate_non_stream_usage(&prepared, value)
+                        }
+                        (UpstreamProtocol::OpenAiChat, None) => TokenUsage {
+                            input_tokens: input_estimate,
+                            output_tokens: 0,
+                            cached_input_tokens: 0,
+                            reasoning_tokens: 0,
+                            estimated: true,
+                        },
+                        (UpstreamProtocol::AnthropicMessages, None) => TokenUsage {
+                            input_tokens: input_estimate,
+                            output_tokens: 0,
+                            cached_input_tokens: 0,
+                            reasoning_tokens: 0,
+                            estimated: true,
+                        },
+                    };
+
+                    let output_body = if protocol.is_anthropic()
+                        == (upstream_protocol == UpstreamProtocol::AnthropicMessages)
+                    {
+                        body.to_vec()
+                    } else {
+                        let Some(upstream_json) = &parsed_upstream else {
+                            let failure = ApiFailure::from_class(
+                                protocol,
+                                ErrorClass::Upstream,
+                                "Upstream returned an invalid JSON response.",
+                            );
+                            record_failure(
+                                &state,
+                                &ctx,
+                                failure.status,
+                                failure.class,
+                                &failure.error_code,
+                                Some(status as i32),
+                            )
+                            .await;
+                            return failure.into_response();
+                        };
+                        let converted = match (protocol, upstream_protocol) {
+                            (IngressProtocol::OpenAiChat, UpstreamProtocol::AnthropicMessages) => {
+                                convert::anthropic_response_to_openai(
+                                    upstream_json,
+                                    &candidate.model.id,
+                                )
+                            }
+                            (IngressProtocol::AnthropicMessages, UpstreamProtocol::OpenAiChat) => {
+                                convert::openai_response_to_anthropic(
+                                    upstream_json,
+                                    &candidate.model.id,
+                                )
+                            }
+                            _ => unreachable!("same-protocol requests pass through"),
+                        };
+                        serde_json::to_vec(&converted).unwrap_or_else(|_| b"{}".to_vec())
+                    };
+
+                    let cost = compute_cost(candidate.model.pricing.as_ref(), &usage);
+                    let usage_record = make_usage_record(
+                        &ctx,
+                        &usage,
+                        cost,
+                        status as i32,
+                        None,
+                        Some(status as i32),
+                        None,
+                    );
+                    let log = make_request_log(
+                        &ctx,
+                        status as i32,
+                        None,
+                        output_body.len() as i64,
+                        None,
+                        json!({
+                            "attempts": total_attempts,
+                            "candidates": total_candidates,
+                        }),
+                    );
+                    if let Err(err) = state
+                        .inner
+                        .store
+                        .insert_usage_and_log(&usage_record, &log)
+                        .await
+                    {
+                        warn!(request_id = %request_id, "failed to persist usage: {err}");
+                    }
+
+                    let mut response = Response::new(axum::body::Body::from(output_body));
+                    *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+                    response.headers_mut().insert(
+                        CONTENT_TYPE,
+                        HeaderValue::from_str(
+                            content_type.as_deref().unwrap_or("application/json"),
+                        )
+                        .unwrap_or(HeaderValue::from_static("application/json")),
+                    );
+                    apply_trace_headers(
+                        &mut response,
+                        &candidate.model.id,
+                        &candidate.provider.name,
+                    );
+                    return response;
+                }
+                ChatOutcome::Stream {
+                    status,
+                    content_type,
+                    stream,
+                } => {
+                    state.inner.routing.record_success(&candidate.route_id);
+                    if let Some(credential) = &credential_option {
+                        state.inner.health.record_success(&credential.id);
+                        let _ = state
+                            .inner
+                            .store
+                            .update_credential_status(&credential.id, None, true)
+                            .await;
+                    }
+
+                    let (translator, passthrough): (Box<dyn SseTranslator>, bool) =
+                        match (protocol, upstream_protocol) {
+                            (IngressProtocol::OpenAiChat, UpstreamProtocol::OpenAiChat) => (
+                                Box::new(OpenAiPassthroughTracker::new(input_estimate)),
+                                true,
+                            ),
+                            (
+                                IngressProtocol::AnthropicMessages,
+                                UpstreamProtocol::AnthropicMessages,
+                            ) => (
+                                Box::new(AnthropicPassthroughTracker::new(input_estimate)),
+                                true,
+                            ),
+                            (IngressProtocol::OpenAiChat, UpstreamProtocol::AnthropicMessages) => (
+                                Box::new(AnthropicToOpenAiStream::new(
+                                    input_estimate,
+                                    &candidate.model.id,
+                                )),
+                                false,
+                            ),
+                            (IngressProtocol::AnthropicMessages, UpstreamProtocol::OpenAiChat) => (
+                                Box::new(OpenAiToAnthropicStream::new(
+                                    input_estimate,
+                                    &candidate.model.id,
+                                )),
+                                false,
+                            ),
+                        };
+                    return stream_response(
+                        state.clone(),
+                        ctx.clone(),
+                        StreamResponseParams {
+                            pricing: candidate.model.pricing.clone(),
+                            upstream_status: status,
+                            content_type,
+                            upstream: stream,
+                            translator,
+                            passthrough,
+                        },
+                    );
+                }
+                ChatOutcome::HttpError {
+                    status,
+                    body,
+                    class,
+                    retry_after,
+                } => {
+                    let body_text: String =
+                        String::from_utf8_lossy(&body).chars().take(300).collect();
+                    let message = format!("upstream HTTP {status}: {}", body_text.trim());
+                    if class.retryable_with_another_credential() {
+                        if let Some(credential) = &credential_option {
+                            state.inner.health.record_failure(
+                                &credential.id,
+                                class,
+                                retry_after,
+                                now(),
+                            );
+                            let _ = state
+                                .inner
+                                .store
+                                .update_credential_status(&credential.id, Some(&message), false)
+                                .await;
+                        }
+                        state
+                            .inner
+                            .routing
+                            .record_failure(&candidate.route_id, now());
+                        last_failure = Some((class, message, Some(status as i32)));
+                        continue;
+                    }
+
+                    // Non-retryable client errors.
+                    state.inner.routing.record_success(&candidate.route_id);
+                    if protocol.is_anthropic()
+                        == (upstream_protocol == UpstreamProtocol::AnthropicMessages)
+                    {
+                        // Same protocol: pass the upstream error through unchanged.
+                        let usage = TokenUsage::default();
+                        let usage_record = make_usage_record(
+                            &ctx,
+                            &usage,
+                            None,
+                            status as i32,
+                            Some(class.as_str().to_string()),
+                            Some(status as i32),
+                            None,
+                        );
+                        let log = make_request_log(
+                            &ctx,
+                            status as i32,
+                            Some(class_error_code(class).to_string()),
+                            body.len() as i64,
+                            None,
+                            json!({
+                                "attempts": total_attempts,
+                                "candidates": total_candidates,
+                            }),
+                        );
+                        if let Err(err) = state
+                            .inner
+                            .store
+                            .insert_usage_and_log(&usage_record, &log)
+                            .await
+                        {
+                            warn!(request_id = %request_id, "failed to persist upstream error: {err}");
+                        }
+                        let is_json = serde_json::from_slice::<Value>(&body).is_ok();
+                        let mut response = Response::new(axum::body::Body::from(body));
+                        *response.status_mut() =
+                            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
+                        response.headers_mut().insert(
+                            CONTENT_TYPE,
+                            HeaderValue::from_static(if is_json {
+                                "application/json"
+                            } else {
+                                "text/plain"
+                            }),
+                        );
+                        apply_trace_headers(
+                            &mut response,
+                            &candidate.model.id,
+                            &candidate.provider.name,
+                        );
+                        return response;
+                    }
+
+                    let failure = ApiFailure::from_class(
+                        protocol,
+                        class,
+                        format!("Upstream request failed: {}", body_text.trim()),
+                    );
+                    record_failure(
+                        &state,
+                        &ctx,
+                        failure.status,
+                        class,
+                        &failure.error_code,
+                        Some(status as i32),
+                    )
+                    .await;
+                    let mut response = failure.into_response();
+                    apply_trace_headers(
+                        &mut response,
+                        &candidate.model.id,
+                        &candidate.provider.name,
+                    );
+                    return response;
+                }
+                ChatOutcome::Transport { class, message } => {
+                    if let Some(credential) = &credential_option {
+                        state
+                            .inner
+                            .health
+                            .record_failure(&credential.id, class, None, now());
+                        let _ = state
+                            .inner
+                            .store
+                            .update_credential_status(&credential.id, Some(&message), false)
+                            .await;
+                    }
+                    state
+                        .inner
+                        .routing
+                        .record_failure(&candidate.route_id, now());
+                    last_failure = Some((class, message, None));
+                    continue;
+                }
+            }
+        }
+    }
+
+    let Some((class, message, upstream_status)) = last_failure else {
+        let failure = if decrypt_failures > 0 {
+            ApiFailure::internal(
+                protocol,
+                "No usable provider credential could be decrypted.",
+            )
+        } else {
+            ApiFailure::custom(
+                protocol,
+                503,
+                "server_error",
+                "no_available_target",
+                "No route target could be attempted.",
+            )
+        };
+        record_failure(
+            &state,
+            &ctx,
+            failure.status,
+            failure.class,
+            &failure.error_code,
+            None,
+        )
+        .await;
+        return failure.into_response();
+    };
+
+    let failure = if class == ErrorClass::Auth {
+        ApiFailure::custom(
+            protocol,
+            502,
+            "server_error",
+            "upstream_auth_failed",
+            format!("Provider rejected all configured credentials: {message}"),
+        )
+    } else {
+        ApiFailure::from_class(
+            protocol,
+            class,
+            format!("Upstream request failed after {total_attempts} attempt(s): {message}"),
+        )
+    };
+    record_failure(
+        &state,
+        &ctx,
+        failure.status,
+        class,
+        &failure.error_code,
+        upstream_status,
+    )
+    .await;
+    let mut response = failure.into_response();
+    if let Some(model_id) = &ctx.resolved_model {
+        if let Some(provider_name) = &ctx.provider_name {
+            apply_trace_headers(&mut response, model_id, provider_name);
+        }
+    }
+    response
+}

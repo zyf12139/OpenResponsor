@@ -4,10 +4,11 @@ use std::path::PathBuf;
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 use openresponsor_app::{
-    default_auth_type, AddModelInput, AddProviderInput, App, CreateKeyInput, SecretInput,
+    default_auth_type, AddModelInput, AddProviderInput, AddRouteTargetInput, AddVirtualModelInput,
+    App, CreateKeyInput, SecretInput, UpdateModelInput,
 };
 use openresponsor_config::{LoadedConfig, LogFormat};
-use openresponsor_core::{ApiKey, AuthType, Model, ProviderKind};
+use openresponsor_core::{ApiKey, AuthType, Model, ProviderKind, RouteTarget, RoutingStrategy};
 use serde::Serialize;
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -50,6 +51,11 @@ enum Command {
     Model {
         #[command(subcommand)]
         command: ModelCommand,
+    },
+    /// Manage virtual models (aliases / failover groups) and their route targets
+    VirtualModel {
+        #[command(subcommand)]
+        command: VirtualModelCommand,
     },
     /// Manage client API keys
     Key {
@@ -150,6 +156,89 @@ enum ModelCommand {
         #[arg(long, default_value = "USD")]
         currency: String,
     },
+    /// Update a model's capabilities, metadata, pricing, or enabled state
+    Update {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        display_name: Option<String>,
+        #[arg(long)]
+        enabled: Option<bool>,
+        #[arg(long)]
+        tools: Option<bool>,
+        #[arg(long)]
+        vision: Option<bool>,
+        #[arg(long)]
+        streaming: Option<bool>,
+        #[arg(long)]
+        context_window: Option<u32>,
+        #[arg(long)]
+        max_output_tokens: Option<u32>,
+        #[arg(long)]
+        input_price: Option<f64>,
+        #[arg(long)]
+        output_price: Option<f64>,
+        #[arg(long)]
+        cached_input_price: Option<f64>,
+        #[arg(long)]
+        currency: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum VirtualModelCommand {
+    /// Create a virtual model exposed to clients (e.g. `coding`)
+    Add {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        display_name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        /// failover | weighted | round_robin
+        #[arg(long, default_value = "failover")]
+        strategy: String,
+    },
+    /// List virtual models
+    List,
+    /// Remove a virtual model and its route targets
+    Remove { name: String },
+    /// Add a canonical model as a route target
+    TargetAdd {
+        #[arg(long = "virtual")]
+        virtual_model: String,
+        #[arg(long)]
+        model: String,
+        /// Lower values are tried first under failover
+        #[arg(long, default_value_t = 1)]
+        priority: i32,
+        /// Relative selection weight (failover group or weighted strategy)
+        #[arg(long, default_value_t = 1)]
+        weight: u32,
+    },
+    /// List route targets of a virtual model
+    Targets {
+        #[arg(long = "virtual")]
+        virtual_model: String,
+    },
+    /// Remove a route target by model id
+    TargetRemove {
+        #[arg(long = "virtual")]
+        virtual_model: String,
+        #[arg(long)]
+        model: String,
+    },
+    /// Update an existing route target by target id
+    TargetUpdate {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        priority: Option<i32>,
+        #[arg(long)]
+        weight: Option<u32>,
+        #[arg(long)]
+        enabled: Option<bool>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -210,6 +299,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Command::Serve => cmd_serve(loaded).await,
         Command::Provider { command } => cmd_provider(loaded, command, json).await,
         Command::Model { command } => cmd_model(loaded, command, json).await,
+        Command::VirtualModel { command } => cmd_virtual_model(loaded, command, json).await,
         Command::Key { command } => cmd_key(loaded, command, json).await,
         Command::Usage { command } => cmd_usage(loaded, command, json).await,
     }
@@ -324,6 +414,11 @@ async fn cmd_provider(loaded: LoadedConfig, command: ProviderCommand, json: bool
             if auth_header.is_some() && auth_type != AuthType::Header {
                 bail!("--auth-header requires --auth-type header");
             }
+            let auth_header = if auth_type == AuthType::Header {
+                Some(auth_header.unwrap_or_else(|| "x-api-key".to_string()))
+            } else {
+                auth_header
+            };
             let mut parsed_headers = BTreeMap::new();
             for raw in headers {
                 let Some((key, value)) = raw.split_once('=') else {
@@ -528,7 +623,184 @@ async fn cmd_model(loaded: LoadedConfig, command: ModelCommand, json: bool) -> R
             }
             Ok(0)
         }
+        ModelCommand::Update {
+            id,
+            display_name,
+            enabled,
+            tools,
+            vision,
+            streaming,
+            context_window,
+            max_output_tokens,
+            input_price,
+            output_price,
+            cached_input_price,
+            currency,
+        } => {
+            let model = app
+                .update_model(UpdateModelInput {
+                    model_id: id,
+                    display_name,
+                    enabled,
+                    tools,
+                    vision,
+                    streaming,
+                    context_window,
+                    max_output_tokens,
+                    input_price_per_million: input_price,
+                    output_price_per_million: output_price,
+                    cached_input_price_per_million: cached_input_price,
+                    currency,
+                })
+                .await?;
+            if json {
+                print_json(&model)?;
+            } else {
+                println!(
+                    "Model '{}' updated (tools={}, vision={}, streaming={}, enabled={}).",
+                    model.id,
+                    model.capabilities.tools,
+                    model.capabilities.vision,
+                    model.capabilities.streaming,
+                    model.enabled
+                );
+            }
+            Ok(0)
+        }
     }
+}
+
+async fn cmd_virtual_model(
+    loaded: LoadedConfig,
+    command: VirtualModelCommand,
+    json: bool,
+) -> Result<i32> {
+    let app = App::open(loaded).await?;
+    match command {
+        VirtualModelCommand::Add {
+            name,
+            display_name,
+            description,
+            strategy,
+        } => {
+            let strategy = strategy
+                .parse::<RoutingStrategy>()
+                .map_err(|err| anyhow!("invalid strategy: {err}"))?;
+            let virtual_model = app
+                .add_virtual_model(AddVirtualModelInput {
+                    name,
+                    display_name,
+                    description,
+                    strategy,
+                })
+                .await?;
+            if json {
+                print_json(&virtual_model)?;
+            } else {
+                println!(
+                    "Virtual model '{}' created (strategy {}, enabled {}).",
+                    virtual_model.id, virtual_model.strategy, virtual_model.enabled
+                );
+            }
+        }
+        VirtualModelCommand::List => {
+            let models = app.list_virtual_models().await?;
+            if json {
+                print_json(&models)?;
+            } else if models.is_empty() {
+                println!("No virtual models configured.");
+            } else {
+                println!(
+                    "{:<24} {:<14} {:<8} DISPLAY NAME",
+                    "NAME", "STRATEGY", "ENABLED"
+                );
+                for model in models {
+                    println!(
+                        "{:<24} {:<14} {:<8} {}",
+                        model.id,
+                        model.strategy.as_str(),
+                        model.enabled,
+                        model.display_name.as_deref().unwrap_or("-")
+                    );
+                }
+            }
+        }
+        VirtualModelCommand::Remove { name } => {
+            app.remove_virtual_model(&name).await?;
+            if json {
+                print_json(&json!({ "removed": name }))?;
+            } else {
+                println!("Removed virtual model '{name}'.");
+            }
+        }
+        VirtualModelCommand::TargetAdd {
+            virtual_model,
+            model,
+            priority,
+            weight,
+        } => {
+            let target = app
+                .add_route_target(AddRouteTargetInput {
+                    virtual_model,
+                    model_id: model,
+                    priority,
+                    weight,
+                })
+                .await?;
+            if json {
+                print_json(&target)?;
+            } else {
+                println!(
+                    "Target '{}' added to virtual model '{}' (id {}, priority {}, weight {}).",
+                    target.model_id,
+                    target.virtual_model_id,
+                    target.id,
+                    target.priority,
+                    target.weight
+                );
+            }
+        }
+        VirtualModelCommand::Targets { virtual_model } => {
+            let targets = app.list_route_targets(&virtual_model).await?;
+            if json {
+                print_json(&targets)?;
+            } else if targets.is_empty() {
+                println!("Virtual model '{virtual_model}' has no route targets.");
+            } else {
+                print_route_targets_table(&targets);
+            }
+        }
+        VirtualModelCommand::TargetRemove {
+            virtual_model,
+            model,
+        } => {
+            app.remove_route_target(&virtual_model, &model).await?;
+            if json {
+                print_json(&json!({ "removed": model, "virtual_model": virtual_model }))?;
+            } else {
+                println!("Removed target '{model}' from virtual model '{virtual_model}'.");
+            }
+        }
+        VirtualModelCommand::TargetUpdate {
+            id,
+            priority,
+            weight,
+            enabled,
+        } => {
+            let target = app
+                .update_route_target(&id, priority, weight, enabled)
+                .await?;
+            if json {
+                print_json(&target)?;
+            } else {
+                println!(
+                    "Route target '{}' updated (priority {}, weight {}, enabled {}).",
+                    target.id, target.priority, target.weight, target.enabled
+                );
+            }
+        }
+    }
+    Ok(0)
 }
 
 async fn cmd_key(loaded: LoadedConfig, command: KeyCommand, json: bool) -> Result<i32> {
@@ -654,6 +926,19 @@ fn print_models_table(models: &[Model]) {
             context,
             price,
             model.enabled
+        );
+    }
+}
+
+fn print_route_targets_table(targets: &[RouteTarget]) {
+    println!(
+        "{:<38} {:<34} {:<9} {:<7} ENABLED",
+        "TARGET ID", "MODEL", "PRIORITY", "WEIGHT"
+    );
+    for target in targets {
+        println!(
+            "{:<38} {:<34} {:<9} {:<7} {}",
+            target.id, target.model_id, target.priority, target.weight, target.enabled
         );
     }
 }

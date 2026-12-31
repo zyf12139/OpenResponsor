@@ -209,6 +209,31 @@ impl ProviderClient {
         streaming: bool,
     ) -> Result<ChatOutcome, ProviderError> {
         let url = chat_completions_url(provider);
+        self.send_chat_like(provider, secret, &url, prepared_body, streaming)
+            .await
+    }
+
+    /// Execute a prepared Anthropic Messages request (`POST /v1/messages`).
+    pub async fn messages(
+        &self,
+        provider: &Provider,
+        secret: Option<&str>,
+        prepared_body: &Value,
+        streaming: bool,
+    ) -> Result<ChatOutcome, ProviderError> {
+        let url = messages_url(provider);
+        self.send_chat_like(provider, secret, &url, prepared_body, streaming)
+            .await
+    }
+
+    async fn send_chat_like(
+        &self,
+        provider: &Provider,
+        secret: Option<&str>,
+        url: &str,
+        prepared_body: &Value,
+        streaming: bool,
+    ) -> Result<ChatOutcome, ProviderError> {
         let headers = build_headers(provider, secret)?;
         let mut request = self.http.post(url).headers(headers).json(prepared_body);
         if !streaming {
@@ -290,7 +315,7 @@ impl ProviderClient {
 }
 
 pub fn include_stream_usage(provider: &Provider) -> bool {
-    provider.kind != ProviderKind::Ollama
+    provider.kind != ProviderKind::Ollama && !provider.kind.is_anthropic()
 }
 
 pub fn chat_completions_url(provider: &Provider) -> String {
@@ -299,6 +324,15 @@ pub fn chat_completions_url(provider: &Provider) -> String {
         base.to_string()
     } else {
         format!("{base}/chat/completions")
+    }
+}
+
+pub fn messages_url(provider: &Provider) -> String {
+    let base = provider.base_url.trim_end_matches('/');
+    if base.ends_with("/messages") {
+        base.to_string()
+    } else {
+        format!("{base}/messages")
     }
 }
 
@@ -360,6 +394,12 @@ pub fn build_headers(
             })?;
             headers.insert(name, value);
         }
+    }
+    if provider.kind.is_anthropic() {
+        headers.insert(
+            HeaderName::from_static("anthropic-version"),
+            HeaderValue::from_static("2023-06-01"),
+        );
     }
     for (name, value) in &provider.settings.headers {
         let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
@@ -424,6 +464,20 @@ mod tests {
             chat_completions_url(&p),
             "http://localhost:11434/v1/chat/completions"
         );
+
+        let p = provider(ProviderKind::Anthropic, "https://api.anthropic.com/v1/");
+        assert_eq!(messages_url(&p), "https://api.anthropic.com/v1/messages");
+        assert_eq!(models_url(&p), "https://api.anthropic.com/v1/models");
+    }
+
+    #[test]
+    fn anthropic_headers_include_version_and_api_key() {
+        let mut p = provider(ProviderKind::Anthropic, "https://api.anthropic.com/v1");
+        p.auth_type = AuthType::Header;
+        p.auth_header = Some("x-api-key".to_string());
+        let headers = build_headers(&p, Some("sk-ant-test")).expect("headers");
+        assert_eq!(headers.get("x-api-key").unwrap(), "sk-ant-test");
+        assert_eq!(headers.get("anthropic-version").unwrap(), "2023-06-01");
     }
 
     #[test]
