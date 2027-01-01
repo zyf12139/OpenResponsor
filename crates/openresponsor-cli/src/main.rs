@@ -220,6 +220,8 @@ enum ModelCommand {
         #[arg(long)]
         images: Option<bool>,
         #[arg(long)]
+        audio: Option<bool>,
+        #[arg(long)]
         context_window: Option<u32>,
         #[arg(long)]
         max_output_tokens: Option<u32>,
@@ -766,6 +768,7 @@ async fn cmd_model(loaded: LoadedConfig, command: ModelCommand, json: bool) -> R
             vision,
             streaming,
             images,
+            audio,
             context_window,
             max_output_tokens,
             input_price,
@@ -782,6 +785,7 @@ async fn cmd_model(loaded: LoadedConfig, command: ModelCommand, json: bool) -> R
                     vision,
                     streaming,
                     images,
+                    audio,
                     context_window,
                     max_output_tokens,
                     input_price_per_million: input_price,
@@ -794,12 +798,13 @@ async fn cmd_model(loaded: LoadedConfig, command: ModelCommand, json: bool) -> R
                 print_json(&model)?;
             } else {
                 println!(
-                    "Model '{}' updated (tools={}, vision={}, streaming={}, images={}, enabled={}).",
+                    "Model '{}' updated (tools={}, vision={}, streaming={}, images={}, audio={}, enabled={}).",
                     model.id,
                     model.capabilities.tools,
                     model.capabilities.vision,
                     model.capabilities.streaming,
                     model.capabilities.images,
+                    model.capabilities.audio,
                     model.enabled
                 );
             }

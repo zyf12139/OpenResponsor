@@ -11,6 +11,7 @@ pub(crate) enum IngressProtocol {
     OpenAiResponses,
     OpenAiEmbeddings,
     OpenAiImages,
+    OpenAiAudioTranscriptions,
     AnthropicMessages,
 }
 
@@ -21,6 +22,7 @@ impl IngressProtocol {
             Self::OpenAiResponses => "/v1/responses",
             Self::OpenAiEmbeddings => "/v1/embeddings",
             Self::OpenAiImages => "/v1/images/generations",
+            Self::OpenAiAudioTranscriptions => "/v1/audio/transcriptions",
             Self::AnthropicMessages => "/v1/messages",
         }
     }
@@ -58,14 +60,16 @@ impl ApiFailure {
             IngressProtocol::OpenAiChat
             | IngressProtocol::OpenAiResponses
             | IngressProtocol::OpenAiEmbeddings
-            | IngressProtocol::OpenAiImages => openai::error_response(class, message),
+            | IngressProtocol::OpenAiImages
+            | IngressProtocol::OpenAiAudioTranscriptions => openai::error_response(class, message),
             IngressProtocol::AnthropicMessages => anthropic::error_response(class, message),
         };
         let error_code = match protocol {
             IngressProtocol::OpenAiChat
             | IngressProtocol::OpenAiResponses
             | IngressProtocol::OpenAiEmbeddings
-            | IngressProtocol::OpenAiImages => body
+            | IngressProtocol::OpenAiImages
+            | IngressProtocol::OpenAiAudioTranscriptions => body
                 .pointer("/error/code")
                 .and_then(Value::as_str)
                 .unwrap_or("error")
@@ -101,7 +105,10 @@ impl ApiFailure {
             IngressProtocol::OpenAiChat
             | IngressProtocol::OpenAiResponses
             | IngressProtocol::OpenAiEmbeddings
-            | IngressProtocol::OpenAiImages => openai::error_body(message, error_type, Some(code)),
+            | IngressProtocol::OpenAiImages
+            | IngressProtocol::OpenAiAudioTranscriptions => {
+                openai::error_body(message, error_type, Some(code))
+            }
             IngressProtocol::AnthropicMessages => anthropic::error_body(message, error_type),
         };
         Self {

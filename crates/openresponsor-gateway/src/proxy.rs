@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use axum::body::to_bytes;
-use axum::extract::{Request, State};
+use axum::extract::{FromRequest, Multipart, Request, State};
 use axum::http::header::{CONTENT_TYPE, USER_AGENT};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::Response;
@@ -12,12 +12,12 @@ use openresponsor_core::{
     TokenUsage, UsageRecord,
 };
 use openresponsor_protocol::{
-    anthropic, convert, embeddings, images, openai, AnthropicPassthroughTracker,
+    anthropic, audio, convert, embeddings, images, openai, AnthropicPassthroughTracker,
     AnthropicToOpenAiStream, OpenAiPassthroughTracker, OpenAiToAnthropicStream, ResponsesStream,
     SseTranslator,
 };
 use openresponsor_provider::{
-    include_stream_usage, ChatOutcome, EmbeddingOutcome, ImageOutcome, ProviderError,
+    include_stream_usage, AudioOutcome, ChatOutcome, EmbeddingOutcome, ImageOutcome, ProviderError,
 };
 use openresponsor_router::RouteCandidate;
 use openresponsor_usage::compute_cost;
@@ -349,6 +349,7 @@ struct Requirements {
     vision: bool,
     embeddings: bool,
     images: bool,
+    audio: bool,
 }
 
 struct Candidate {
@@ -395,6 +396,7 @@ fn detect_requirements(body: &Value) -> Requirements {
         vision,
         embeddings: false,
         images: false,
+        audio: false,
     }
 }
 
@@ -416,6 +418,9 @@ fn capability_violation(model: &Model, requirements: &Requirements) -> Option<&'
     }
     if requirements.images && !model.capabilities.images {
         return Some("images");
+    }
+    if requirements.audio && !model.capabilities.audio {
+        return Some("audio transcription");
     }
     None
 }
@@ -646,9 +651,12 @@ fn prepare_upstream_request(
     streaming: bool,
 ) -> Result<Value, String> {
     match (ingress, upstream) {
-        (IngressProtocol::OpenAiEmbeddings | IngressProtocol::OpenAiImages, _) => {
-            Err("Specialized requests use their dedicated upstream path.".to_string())
-        }
+        (
+            IngressProtocol::OpenAiEmbeddings
+            | IngressProtocol::OpenAiImages
+            | IngressProtocol::OpenAiAudioTranscriptions,
+            _,
+        ) => Err("Specialized requests use their dedicated upstream path.".to_string()),
         (
             IngressProtocol::OpenAiChat | IngressProtocol::OpenAiResponses,
             UpstreamProtocol::OpenAiChat,
@@ -931,6 +939,13 @@ pub(crate) async fn image_generations(
     request: Request,
 ) -> Response {
     handle_images(state, request).await
+}
+
+pub(crate) async fn audio_transcriptions(
+    State(state): State<GatewayState>,
+    request: Request,
+) -> Response {
+    handle_audio_transcriptions(state, request).await
 }
 
 async fn handle_proxy(
@@ -1581,6 +1596,9 @@ async fn handle_proxy(
                             }
                             (IngressProtocol::OpenAiImages, _) => {
                                 unreachable!("image generation requests do not stream")
+                            }
+                            (IngressProtocol::OpenAiAudioTranscriptions, _) => {
+                                unreachable!("audio transcription requests do not stream")
                             }
                         };
                     return stream_response(
@@ -3009,6 +3027,818 @@ async fn handle_images(state: GatewayState, request: Request) -> Response {
         )
         .await;
         return failure.into_response();
+    };
+
+    let failure = if class == ErrorClass::Auth {
+        ApiFailure::custom(
+            protocol,
+            502,
+            "server_error",
+            "upstream_auth_failed",
+            format!("Provider rejected all configured credentials: {message}"),
+        )
+    } else {
+        ApiFailure::from_class(
+            protocol,
+            class,
+            format!("Upstream request failed after {total_attempts} attempt(s): {message}"),
+        )
+    };
+    record_failure(
+        &state,
+        &ctx,
+        failure.status,
+        class,
+        &failure.error_code,
+        upstream_status,
+    )
+    .await;
+    let mut response = failure.into_response();
+    if let Some(model_id) = &ctx.resolved_model {
+        if let Some(provider_name) = &ctx.provider_name {
+            apply_trace_headers(&mut response, model_id, provider_name);
+        }
+    }
+    response
+}
+
+async fn audio_failure(state: &GatewayState, ctx: &LogContext, failure: ApiFailure) -> Response {
+    record_failure(
+        state,
+        ctx,
+        failure.status,
+        failure.class,
+        &failure.error_code,
+        None,
+    )
+    .await;
+    failure.into_response()
+}
+
+async fn handle_audio_transcriptions(state: GatewayState, request: Request) -> Response {
+    let started = Instant::now();
+    let request_id = request
+        .extensions()
+        .get::<RequestId>()
+        .map(|id| id.0.clone())
+        .unwrap_or_else(|| Uuid::now_v7().to_string());
+    let (parts, body) = request.into_parts();
+    let client_ip = peer_ip(&parts.extensions);
+    let user_agent = parts
+        .headers
+        .get(USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .map(ToString::to_string);
+    let content_length = parts
+        .headers
+        .get("content-length")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0);
+    let protocol = IngressProtocol::OpenAiAudioTranscriptions;
+
+    let auth = match authenticate(
+        &state,
+        &parts.headers,
+        client_ip.as_deref(),
+        "chat",
+        protocol,
+    )
+    .await
+    {
+        Ok(auth) => auth,
+        Err(failure) => {
+            debug!(request_id = %request_id, code = %failure.error_code, "authentication failed");
+            return failure.into_response();
+        }
+    };
+
+    let mut ctx = LogContext {
+        request_id: request_id.clone(),
+        api_key_id: auth.api_key_id.clone(),
+        requested_model: None,
+        resolved_model: None,
+        model_id: None,
+        provider_id: None,
+        provider_name: None,
+        credential_id: None,
+        endpoint: protocol.endpoint(),
+        stream: false,
+        client_ip,
+        user_agent,
+        bytes_in: content_length,
+        started,
+    };
+    let _concurrency_permit = match enforce_key_limits(&state, protocol, &auth, &ctx).await {
+        Ok(permit) => permit,
+        Err(failure) => return failure.into_response(),
+    };
+
+    let mut multipart =
+        match Multipart::from_request(Request::from_parts(parts, body), &state).await {
+            Ok(multipart) => multipart,
+            Err(err) => {
+                return audio_failure(
+                    &state,
+                    &ctx,
+                    ApiFailure::custom(
+                        protocol,
+                        400,
+                        "invalid_request_error",
+                        "invalid_multipart",
+                        format!("Invalid multipart form data: {err}."),
+                    ),
+                )
+                .await;
+            }
+        };
+
+    let mut fields = serde_json::Map::new();
+    let mut repeated_granularities = Vec::new();
+    let mut file: Option<(String, Option<String>, bytes::Bytes)> = None;
+    while let Some(field) = match multipart.next_field().await {
+        Ok(field) => field,
+        Err(err) => {
+            return audio_failure(
+                &state,
+                &ctx,
+                ApiFailure::custom(
+                    protocol,
+                    400,
+                    "invalid_request_error",
+                    "invalid_multipart",
+                    format!("Invalid multipart form data: {err}."),
+                ),
+            )
+            .await;
+        }
+    } {
+        let Some(name) = field.name().map(ToString::to_string) else {
+            return audio_failure(
+                &state,
+                &ctx,
+                ApiFailure::custom(
+                    protocol,
+                    400,
+                    "invalid_request_error",
+                    "invalid_multipart",
+                    "Multipart fields must have names.",
+                ),
+            )
+            .await;
+        };
+        match name.as_str() {
+            "file" => {
+                if file.is_some() {
+                    return audio_failure(
+                        &state,
+                        &ctx,
+                        ApiFailure::custom(
+                            protocol,
+                            400,
+                            "invalid_request_error",
+                            "invalid_multipart",
+                            "The multipart form must contain only one 'file' field.",
+                        ),
+                    )
+                    .await;
+                }
+                let filename = field
+                    .file_name()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "audio.bin".to_string());
+                let content_type = field.content_type().map(ToString::to_string);
+                let bytes = match field.bytes().await {
+                    Ok(bytes) if !bytes.is_empty() => bytes,
+                    Ok(_) => {
+                        return audio_failure(
+                            &state,
+                            &ctx,
+                            ApiFailure::custom(
+                                protocol,
+                                400,
+                                "invalid_request_error",
+                                "invalid_file",
+                                "The uploaded audio file must not be empty.",
+                            ),
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        return audio_failure(
+                            &state,
+                            &ctx,
+                            ApiFailure::custom(
+                                protocol,
+                                400,
+                                "invalid_request_error",
+                                "invalid_file",
+                                format!("Failed to read the uploaded audio file: {err}."),
+                            ),
+                        )
+                        .await;
+                    }
+                };
+                file = Some((filename, content_type, bytes));
+            }
+            "timestamp_granularities[]" => {
+                if fields.contains_key("timestamp_granularities") {
+                    return audio_failure(
+                        &state,
+                        &ctx,
+                        ApiFailure::custom(
+                            protocol,
+                            400,
+                            "invalid_request_error",
+                            "invalid_multipart",
+                            "Use either 'timestamp_granularities' or 'timestamp_granularities[]', not both.",
+                        ),
+                    )
+                    .await;
+                }
+                let value = match field.text().await {
+                    Ok(value) if !value.trim().is_empty() => value,
+                    Ok(_) => {
+                        return audio_failure(
+                            &state,
+                            &ctx,
+                            ApiFailure::custom(
+                                protocol,
+                                400,
+                                "invalid_request_error",
+                                "invalid_multipart",
+                                "Timestamp granularity fields must not be empty.",
+                            ),
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        return audio_failure(
+                            &state,
+                            &ctx,
+                            ApiFailure::custom(
+                                protocol,
+                                400,
+                                "invalid_request_error",
+                                "invalid_multipart",
+                                format!("Invalid timestamp granularity field: {err}."),
+                            ),
+                        )
+                        .await;
+                    }
+                };
+                repeated_granularities.push(Value::String(value));
+            }
+            "timestamp_granularities" => {
+                if fields.contains_key("timestamp_granularities")
+                    || !repeated_granularities.is_empty()
+                {
+                    return audio_failure(
+                        &state,
+                        &ctx,
+                        ApiFailure::custom(
+                            protocol,
+                            400,
+                            "invalid_request_error",
+                            "invalid_multipart",
+                            "The multipart form contains duplicate 'timestamp_granularities' fields.",
+                        ),
+                    )
+                    .await;
+                }
+                let value = match field.text().await {
+                    Ok(value) => value,
+                    Err(err) => {
+                        return audio_failure(
+                            &state,
+                            &ctx,
+                            ApiFailure::custom(
+                                protocol,
+                                400,
+                                "invalid_request_error",
+                                "invalid_multipart",
+                                format!("Invalid timestamp granularity field: {err}."),
+                            ),
+                        )
+                        .await;
+                    }
+                };
+                let value = serde_json::from_str::<Value>(&value)
+                    .unwrap_or_else(|_| Value::Array(vec![Value::String(value)]));
+                fields.insert("timestamp_granularities".to_string(), value);
+            }
+            "model" | "language" | "prompt" | "response_format" | "temperature" => {
+                if fields.contains_key(&name) {
+                    return audio_failure(
+                        &state,
+                        &ctx,
+                        ApiFailure::custom(
+                            protocol,
+                            400,
+                            "invalid_request_error",
+                            "invalid_multipart",
+                            format!("The multipart form contains duplicate '{name}' fields."),
+                        ),
+                    )
+                    .await;
+                }
+                let value = match field.text().await {
+                    Ok(value) => value,
+                    Err(err) => {
+                        return audio_failure(
+                            &state,
+                            &ctx,
+                            ApiFailure::custom(
+                                protocol,
+                                400,
+                                "invalid_request_error",
+                                "invalid_multipart",
+                                format!("Invalid '{name}' field: {err}."),
+                            ),
+                        )
+                        .await;
+                    }
+                };
+                fields.insert(name, Value::String(value));
+            }
+            other => {
+                return audio_failure(
+                    &state,
+                    &ctx,
+                    ApiFailure::custom(
+                        protocol,
+                        400,
+                        "invalid_request_error",
+                        "unsupported_field",
+                        format!("unsupported Audio Transcriptions API field '{other}'"),
+                    ),
+                )
+                .await;
+            }
+        }
+    }
+    if !repeated_granularities.is_empty() {
+        fields.insert(
+            "timestamp_granularities".to_string(),
+            Value::Array(repeated_granularities),
+        );
+    }
+    let Some((filename, file_content_type, file_bytes)) = file else {
+        return audio_failure(
+            &state,
+            &ctx,
+            ApiFailure::custom(
+                protocol,
+                400,
+                "invalid_request_error",
+                "missing_file",
+                "The multipart form must include a non-empty 'file' field.",
+            ),
+        )
+        .await;
+    };
+
+    let request_fields = Value::Object(fields);
+    let Some(requested_model) = request_fields
+        .get("model")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+    else {
+        return audio_failure(
+            &state,
+            &ctx,
+            ApiFailure::custom(
+                protocol,
+                400,
+                "invalid_request_error",
+                "missing_model",
+                "The multipart form must include a string 'model' field.",
+            ),
+        )
+        .await;
+    };
+    if requested_model.trim().is_empty() {
+        return audio_failure(
+            &state,
+            &ctx,
+            ApiFailure::custom(
+                protocol,
+                400,
+                "invalid_request_error",
+                "invalid_model",
+                "The multipart form 'model' field must not be empty.",
+            ),
+        )
+        .await;
+    }
+    ctx.requested_model = Some(requested_model.clone());
+
+    let validated =
+        match audio::prepare_audio_transcription_request(&request_fields, &requested_model) {
+            Ok(value) => value,
+            Err(err) => {
+                return audio_failure(
+                    &state,
+                    &ctx,
+                    ApiFailure::custom(
+                        protocol,
+                        400,
+                        "invalid_request_error",
+                        "invalid_request",
+                        err.to_string(),
+                    ),
+                )
+                .await;
+            }
+        };
+
+    if let Err(failure) = enforce_budget(&state, protocol, &auth, &ctx).await {
+        return failure.into_response();
+    }
+
+    let reserved_tokens =
+        audio::estimate_audio_transcription_tokens(&validated, file_bytes.len()).max(0) as u64;
+    let mut tpm_reservation = if let Some(api_key) = &auth.api_key {
+        if let Some(limit) = api_key.tpm_limit {
+            match state
+                .inner
+                .limiter
+                .reserve_tpm(&api_key.id, limit, reserved_tokens)
+            {
+                Ok(reservation) => Some(reservation),
+                Err(retry_after) => {
+                    state.inner.metrics.record_rate_limited("tpm");
+                    let failure = ApiFailure::custom(
+                        protocol,
+                        429,
+                        "rate_limit_error",
+                        "rate_limit_exceeded",
+                        format!(
+                            "Token rate limit exceeded: at most {limit} tokens per minute for this API key."
+                        ),
+                    )
+                    .with_retry_after(retry_after.as_secs().max(1));
+                    return audio_failure(&state, &ctx, failure).await;
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let requirements = Requirements {
+        audio: true,
+        ..Requirements::default()
+    };
+    let resolution =
+        match resolve_candidates(&state, protocol, &requested_model, &requirements, &auth).await {
+            Ok(resolution) => resolution,
+            Err(failure) => return audio_failure(&state, &ctx, failure).await,
+        };
+
+    let total_candidates = resolution.candidates.len();
+    let mut total_attempts = 0usize;
+    let mut last_failure: Option<(ErrorClass, String, Option<i32>)> = None;
+    let mut decrypt_failures = 0usize;
+
+    for candidate in resolution.candidates {
+        ctx.resolved_model = Some(candidate.model.id.clone());
+        ctx.model_id = Some(candidate.model.id.clone());
+        ctx.provider_id = Some(candidate.provider.id.clone());
+        ctx.provider_name = Some(candidate.provider.name.clone());
+        ctx.credential_id = None;
+
+        let credentials = match state
+            .inner
+            .store
+            .list_enabled_credentials(&candidate.provider.id)
+            .await
+        {
+            Ok(credentials) => credentials,
+            Err(err) => {
+                error!("failed to load credentials: {err}");
+                return audio_failure(
+                    &state,
+                    &ctx,
+                    ApiFailure::internal(protocol, "Failed to load provider credentials."),
+                )
+                .await;
+            }
+        };
+        let attempts: Vec<Option<Credential>> = if candidate.provider.auth_type == AuthType::None {
+            vec![None]
+        } else {
+            let ordered = state.inner.health.order_credentials(&credentials, now());
+            if ordered.is_empty() {
+                return audio_failure(
+                    &state,
+                    &ctx,
+                    ApiFailure::custom(
+                        protocol,
+                        503,
+                        "server_error",
+                        "no_available_credential",
+                        "No enabled credential is configured for this provider.",
+                    ),
+                )
+                .await;
+            }
+            ordered.into_iter().map(Some).collect()
+        };
+
+        let prepared = match audio::prepare_audio_transcription_request(
+            &validated,
+            &candidate.model.upstream_model_id,
+        ) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                return audio_failure(
+                    &state,
+                    &ctx,
+                    ApiFailure::custom(
+                        protocol,
+                        400,
+                        "invalid_request_error",
+                        "invalid_request",
+                        err.to_string(),
+                    ),
+                )
+                .await;
+            }
+        };
+        let input_estimate =
+            audio::estimate_audio_transcription_tokens(&prepared, file_bytes.len());
+        let response_format = prepared
+            .get("response_format")
+            .and_then(Value::as_str)
+            .unwrap_or("json")
+            .to_string();
+
+        for credential_option in attempts {
+            total_attempts += 1;
+            ctx.credential_id = credential_option
+                .as_ref()
+                .map(|credential| credential.id.clone());
+            let secret = match &credential_option {
+                Some(credential) => match state.inner.vault.decrypt(&credential.secret_encrypted) {
+                    Ok(secret) => Some(secret),
+                    Err(err) => {
+                        error!(credential_id = %credential.id, "failed to decrypt credential: {err}");
+                        decrypt_failures += 1;
+                        let _ = state
+                            .inner
+                            .store
+                            .update_credential_status(
+                                &credential.id,
+                                Some("failed to decrypt credential"),
+                                false,
+                            )
+                            .await;
+                        continue;
+                    }
+                },
+                None => None,
+            };
+
+            let outcome = match state
+                .inner
+                .provider
+                .audio_transcription(
+                    &candidate.provider,
+                    secret.as_deref(),
+                    &prepared,
+                    &filename,
+                    file_content_type.as_deref(),
+                    &file_bytes,
+                )
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    error!(request_id = %request_id, "failed to build upstream audio request: {err}");
+                    let failure = match err {
+                        ProviderError::InvalidConfig(message)
+                        | ProviderError::Unsupported(message) => ApiFailure::custom(
+                            protocol,
+                            400,
+                            "invalid_request_error",
+                            "invalid_request",
+                            message,
+                        ),
+                        ProviderError::InvalidResponse(message) => ApiFailure::custom(
+                            protocol,
+                            502,
+                            "server_error",
+                            "upstream_error",
+                            message,
+                        ),
+                        _ => ApiFailure::internal(
+                            protocol,
+                            "Failed to build the upstream audio transcription request.",
+                        ),
+                    };
+                    return audio_failure(&state, &ctx, failure).await;
+                }
+            };
+
+            match outcome {
+                AudioOutcome::Success {
+                    status,
+                    content_type,
+                    body,
+                } => {
+                    state.inner.routing.record_success(&candidate.route_id);
+                    if let Some(credential) = &credential_option {
+                        state.inner.health.record_success(&credential.id);
+                        let _ = state
+                            .inner
+                            .store
+                            .update_credential_status(&credential.id, None, true)
+                            .await;
+                    }
+                    let usage = TokenUsage {
+                        input_tokens: input_estimate,
+                        output_tokens: 0,
+                        cached_input_tokens: 0,
+                        reasoning_tokens: 0,
+                        estimated: true,
+                    };
+                    let cost = compute_cost(candidate.model.pricing.as_ref(), &usage);
+                    if let Some(reservation) = tpm_reservation.take() {
+                        reservation.settle(usage.total().max(0) as u64);
+                    }
+                    state.inner.metrics.record_usage(
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.cached_input_tokens,
+                        cost.as_ref().map(|(micros, _)| *micros),
+                    );
+                    let usage_record = make_usage_record(
+                        &ctx,
+                        &usage,
+                        cost,
+                        status as i32,
+                        None,
+                        Some(status as i32),
+                        None,
+                    );
+                    let log = make_request_log(
+                        &ctx,
+                        status as i32,
+                        None,
+                        body.len() as i64,
+                        None,
+                        json!({
+                            "attempts": total_attempts,
+                            "candidates": total_candidates,
+                            "response_format": response_format,
+                        }),
+                    );
+                    if let Err(err) = state
+                        .inner
+                        .store
+                        .insert_usage_and_log(&usage_record, &log)
+                        .await
+                    {
+                        warn!(request_id = %request_id, "failed to persist audio usage: {err}");
+                    }
+                    let mut response = Response::new(axum::body::Body::from(body));
+                    *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+                    response.headers_mut().insert(
+                        CONTENT_TYPE,
+                        HeaderValue::from_str(
+                            content_type.as_deref().unwrap_or("application/json"),
+                        )
+                        .unwrap_or(HeaderValue::from_static("application/json")),
+                    );
+                    apply_trace_headers(
+                        &mut response,
+                        &candidate.model.id,
+                        &candidate.provider.name,
+                    );
+                    return response;
+                }
+                AudioOutcome::HttpError {
+                    status,
+                    body,
+                    class,
+                    retry_after,
+                } => {
+                    let body_text: String =
+                        String::from_utf8_lossy(&body).chars().take(300).collect();
+                    let message = format!("upstream HTTP {status}: {}", body_text.trim());
+                    if class.retryable_with_another_credential() {
+                        if let Some(credential) = &credential_option {
+                            state.inner.health.record_failure(
+                                &credential.id,
+                                class,
+                                retry_after,
+                                now(),
+                            );
+                            let _ = state
+                                .inner
+                                .store
+                                .update_credential_status(&credential.id, Some(&message), false)
+                                .await;
+                        }
+                        state
+                            .inner
+                            .routing
+                            .record_failure(&candidate.route_id, now());
+                        last_failure = Some((class, message, Some(status as i32)));
+                        continue;
+                    }
+
+                    state.inner.routing.record_success(&candidate.route_id);
+                    let usage = TokenUsage::default();
+                    let usage_record = make_usage_record(
+                        &ctx,
+                        &usage,
+                        None,
+                        status as i32,
+                        Some(class.as_str().to_string()),
+                        Some(status as i32),
+                        None,
+                    );
+                    let log = make_request_log(
+                        &ctx,
+                        status as i32,
+                        Some(class_error_code(class).to_string()),
+                        body.len() as i64,
+                        None,
+                        json!({
+                            "attempts": total_attempts,
+                            "candidates": total_candidates,
+                        }),
+                    );
+                    if let Err(err) = state
+                        .inner
+                        .store
+                        .insert_usage_and_log(&usage_record, &log)
+                        .await
+                    {
+                        warn!(request_id = %request_id, "failed to persist audio error: {err}");
+                    }
+                    let is_json = serde_json::from_slice::<Value>(&body).is_ok();
+                    let mut response = Response::new(axum::body::Body::from(body));
+                    *response.status_mut() =
+                        StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
+                    response.headers_mut().insert(
+                        CONTENT_TYPE,
+                        HeaderValue::from_static(if is_json {
+                            "application/json"
+                        } else {
+                            "text/plain"
+                        }),
+                    );
+                    apply_trace_headers(
+                        &mut response,
+                        &candidate.model.id,
+                        &candidate.provider.name,
+                    );
+                    return response;
+                }
+                AudioOutcome::Transport { class, message } => {
+                    if let Some(credential) = &credential_option {
+                        state
+                            .inner
+                            .health
+                            .record_failure(&credential.id, class, None, now());
+                        let _ = state
+                            .inner
+                            .store
+                            .update_credential_status(&credential.id, Some(&message), false)
+                            .await;
+                    }
+                    state
+                        .inner
+                        .routing
+                        .record_failure(&candidate.route_id, now());
+                    last_failure = Some((class, message, None));
+                    continue;
+                }
+            }
+        }
+    }
+
+    let Some((class, message, upstream_status)) = last_failure else {
+        let failure = if decrypt_failures > 0 {
+            ApiFailure::internal(
+                protocol,
+                "No usable provider credential could be decrypted.",
+            )
+        } else {
+            ApiFailure::custom(
+                protocol,
+                503,
+                "server_error",
+                "no_available_target",
+                "No route target could be attempted.",
+            )
+        };
+        return audio_failure(&state, &ctx, failure).await;
     };
 
     let failure = if class == ErrorClass::Auth {

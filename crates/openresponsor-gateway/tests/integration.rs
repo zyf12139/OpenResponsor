@@ -165,6 +165,7 @@ impl Harness {
                 reasoning: false,
                 embeddings: true,
                 images: false,
+                audio: false,
             }
         } else if upstream_lower.contains("dall-e")
             || upstream_lower.contains("image-generation")
@@ -180,6 +181,22 @@ impl Harness {
                 reasoning: false,
                 embeddings: false,
                 images: true,
+                audio: false,
+            }
+        } else if upstream_lower.contains("whisper")
+            || upstream_lower.contains("transcri")
+            || upstream_lower.contains("speech-to-text")
+        {
+            Capabilities {
+                chat: false,
+                streaming: false,
+                tools: false,
+                vision: false,
+                structured_output: false,
+                reasoning: false,
+                embeddings: false,
+                images: false,
+                audio: true,
             }
         } else {
             Capabilities::default()
@@ -498,6 +515,24 @@ async fn post_images(
         .expect("send image generation request")
 }
 
+async fn post_audio(
+    client: &reqwest::Client,
+    base_url: &str,
+    key: Option<&str>,
+    form: reqwest::multipart::Form,
+) -> reqwest::Response {
+    let mut request = client
+        .post(format!("{base_url}/v1/audio/transcriptions"))
+        .multipart(form);
+    if let Some(key) = key {
+        request = request.header("authorization", format!("Bearer {key}"));
+    }
+    request
+        .send()
+        .await
+        .expect("send audio transcription request")
+}
+
 #[tokio::test]
 async fn image_generation_supports_urls_base64_and_errors() {
     let harness = Harness::start().await;
@@ -646,6 +681,180 @@ async fn image_generation_supports_urls_base64_and_errors() {
     assert_eq!(body["error"]["code"], "bad_input");
 
     harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn audio_transcriptions_support_multipart_formats_and_limits() {
+    let harness = Harness::start().await;
+    let client = harness.client();
+    let (provider, _chat_model) = harness
+        .seed_openai_provider(&["sk-test"], Some(pricing(2.0, 0.0)))
+        .await;
+    let audio_model = harness
+        .add_model(&provider, "whisper-1", Some(pricing(2.0, 0.0)))
+        .await;
+    let (key, _) = harness.create_key(None).await;
+
+    let form = reqwest::multipart::Form::new()
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(b"fake-wav-data".to_vec())
+                .file_name("sample.wav")
+                .mime_str("audio/wav")
+                .expect("audio mime"),
+        )
+        .text("model", audio_model.id.clone())
+        .text("language", "en")
+        .text("prompt", "technical terms")
+        .text("response_format", "verbose_json")
+        .text("temperature", "0.2")
+        .text("timestamp_granularities[]", "segment")
+        .text("timestamp_granularities[]", "word");
+    let response = post_audio(&client, &harness.base_url, Some(&key), form).await;
+    assert_eq!(response.status(), 200);
+    let request_id = header_value(&response, "x-request-id");
+    let body: Value = response
+        .json()
+        .await
+        .expect("verbose transcription response");
+    assert_eq!(body["text"], "Hello from transcription");
+    assert_eq!(body["segments"][0]["start"], 0.0);
+    let upstream = harness
+        .mock
+        .requests()
+        .into_iter()
+        .find(|request| request.path == "/v1/audio/transcriptions")
+        .expect("audio upstream request");
+    assert_eq!(upstream.body["model"], "whisper-1");
+    assert_eq!(upstream.body["language"], "en");
+    assert_eq!(upstream.body["response_format"], "verbose_json");
+    assert_eq!(upstream.body["timestamp_granularities"][1], "word");
+    assert_eq!(upstream.body["file"]["filename"], "sample.wav");
+    assert_eq!(upstream.body["file"]["bytes"], 13);
+    let usage = harness
+        .usage_row(&request_id)
+        .await
+        .expect("audio usage row");
+    assert_eq!(usage.0, 200);
+    assert!(usage.2 > 0);
+    assert_eq!(
+        harness
+            .usage_meta(&request_id)
+            .await
+            .expect("audio usage metadata")
+            .0,
+        "/v1/audio/transcriptions"
+    );
+
+    for (format, expected_content_type) in [
+        ("json", "application/json"),
+        ("text", "text/plain"),
+        ("srt", "text/plain"),
+        ("vtt", "text/vtt"),
+    ] {
+        let form = reqwest::multipart::Form::new()
+            .part(
+                "file",
+                reqwest::multipart::Part::bytes(b"fake-audio".to_vec())
+                    .file_name("sample.mp3")
+                    .mime_str("audio/mpeg")
+                    .expect("audio mime"),
+            )
+            .text("model", audio_model.id.clone())
+            .text("response_format", format);
+        let response = post_audio(&client, &harness.base_url, Some(&key), form).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok()),
+            Some(expected_content_type)
+        );
+        if format == "json" {
+            let body: Value = response.json().await.expect("json transcription response");
+            assert_eq!(body["text"], "Hello from transcription");
+        } else {
+            assert!(response
+                .text()
+                .await
+                .expect("text transcription response")
+                .contains("Hello"));
+        }
+    }
+
+    let before = harness.mock.request_count();
+    let form = reqwest::multipart::Form::new()
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(b"fake-audio".to_vec()).file_name("sample.mp3"),
+        )
+        .text("model", audio_model.id.clone())
+        .text("stream", "true");
+    let response = post_audio(&client, &harness.base_url, Some(&key), form).await;
+    assert_eq!(response.status(), 400);
+    let body: Value = response
+        .json()
+        .await
+        .expect("unsupported audio field error");
+    assert_eq!(body["error"]["code"], "unsupported_field");
+    assert_eq!(harness.mock.request_count(), before);
+
+    let form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(b"fake-audio".to_vec()).file_name("sample.mp3"),
+    );
+    let response = post_audio(&client, &harness.base_url, None, form).await;
+    assert_eq!(response.status(), 401);
+
+    let form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(b"fake-audio".to_vec()).file_name("sample.mp3"),
+    );
+    let response = post_audio(&client, &harness.base_url, Some(&key), form).await;
+    assert_eq!(response.status(), 400);
+
+    harness.mock.force_error_for_model(
+        "whisper-1",
+        400,
+        json!({
+            "error": {
+                "message": "bad transcription request",
+                "type": "invalid_request_error",
+                "code": "bad_input"
+            }
+        }),
+    );
+    let form = reqwest::multipart::Form::new()
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(b"fake-audio".to_vec()).file_name("sample.mp3"),
+        )
+        .text("model", audio_model.id.clone());
+    let response = post_audio(&client, &harness.base_url, Some(&key), form).await;
+    assert_eq!(response.status(), 400);
+    let body: Value = response.json().await.expect("audio upstream error");
+    assert_eq!(body["error"]["code"], "bad_input");
+
+    harness.shutdown().await;
+
+    let mut config = BootstrapConfig::default();
+    config.server.request_body_limit_bytes = 128;
+    let limited = Harness::start_with_config(config).await;
+    let limited_client = limited.client();
+    let (provider, _chat_model) = limited.seed_openai_provider(&["sk-test"], None).await;
+    let audio_model = limited.add_model(&provider, "whisper-1", None).await;
+    let (key, _) = limited.create_key(None).await;
+    let form = reqwest::multipart::Form::new()
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(vec![b'x'; 1024]).file_name("large.wav"),
+        )
+        .text("model", audio_model.id);
+    let response = post_audio(&limited_client, &limited.base_url, Some(&key), form).await;
+    assert_eq!(response.status(), 400);
+    assert_eq!(limited.mock.request_count(), 0);
+    limited.shutdown().await;
 }
 
 #[tokio::test]

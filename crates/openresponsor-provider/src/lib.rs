@@ -5,11 +5,13 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use openresponsor_core::{classify_http_status, AuthType, ErrorClass, Provider, ProviderKind};
 use openresponsor_protocol::{
-    estimate_embedding_tokens, gemini_response_to_openai, normalize_embeddings_response,
-    normalize_image_generation_response, openai_to_gemini_request, prepare_embeddings_request,
+    estimate_embedding_tokens, gemini_response_to_openai, normalize_audio_transcription_response,
+    normalize_embeddings_response, normalize_image_generation_response, openai_to_gemini_request,
+    prepare_audio_transcription_request, prepare_embeddings_request,
     prepare_image_generation_request, GeminiToOpenAiStream, SseParser, SseTranslator,
 };
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, RETRY_AFTER};
+use reqwest::multipart::{Form, Part};
 use reqwest::Client;
 use serde_json::Value;
 use thiserror::Error;
@@ -96,6 +98,24 @@ pub enum EmbeddingOutcome {
 }
 
 pub enum ImageOutcome {
+    Success {
+        status: u16,
+        content_type: Option<String>,
+        body: Bytes,
+    },
+    HttpError {
+        status: u16,
+        body: Bytes,
+        class: ErrorClass,
+        retry_after: Option<Duration>,
+    },
+    Transport {
+        class: ErrorClass,
+        message: String,
+    },
+}
+
+pub enum AudioOutcome {
     Success {
         status: u16,
         content_type: Option<String>,
@@ -446,6 +466,144 @@ impl ProviderClient {
         }
     }
 
+    /// Execute an OpenAI Audio Transcriptions request against an OpenAI-compatible upstream.
+    pub async fn audio_transcription(
+        &self,
+        provider: &Provider,
+        secret: Option<&str>,
+        prepared_fields: &Value,
+        filename: &str,
+        file_content_type: Option<&str>,
+        file_bytes: &[u8],
+    ) -> Result<AudioOutcome, ProviderError> {
+        if provider.kind.is_anthropic() || provider.kind == ProviderKind::Gemini {
+            return Err(ProviderError::Unsupported(format!(
+                "provider kind '{}' does not support the OpenAI Audio Transcriptions API",
+                provider.kind
+            )));
+        }
+        let model = prepared_fields
+            .get("model")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ProviderError::InvalidConfig("Audio Transcriptions request is missing model".into())
+            })?;
+        let fields = prepare_audio_transcription_request(prepared_fields, model)
+            .map_err(|err| ProviderError::InvalidConfig(err.to_string()))?;
+        let response_format = fields
+            .get("response_format")
+            .and_then(Value::as_str)
+            .unwrap_or("json");
+
+        let mut file_part = Part::bytes(file_bytes.to_vec()).file_name(filename.to_string());
+        if let Some(content_type) = file_content_type {
+            file_part = file_part.mime_str(content_type).map_err(|_| {
+                ProviderError::InvalidConfig(
+                    "uploaded audio file has an invalid content type".to_string(),
+                )
+            })?;
+        }
+        let mut form = Form::new()
+            .part("file", file_part)
+            .text("model", model.to_string());
+        for field in ["language", "prompt", "response_format", "temperature"] {
+            if let Some(value) = fields.get(field) {
+                let value = match value {
+                    Value::String(value) => value.clone(),
+                    Value::Number(value) => value.to_string(),
+                    _ => {
+                        return Err(ProviderError::InvalidConfig(format!(
+                            "Audio Transcriptions field '{field}' has an invalid type"
+                        )));
+                    }
+                };
+                form = form.text(field.to_string(), value);
+            }
+        }
+        if let Some(Value::Array(granularities)) = fields.get("timestamp_granularities") {
+            for value in granularities {
+                let value = value.as_str().ok_or_else(|| {
+                    ProviderError::InvalidConfig(
+                        "Audio Transcriptions timestamp granularity is not a string".to_string(),
+                    )
+                })?;
+                form = form.text("timestamp_granularities[]", value.to_string());
+            }
+        }
+
+        let headers = build_headers(provider, secret)?;
+        let response = match self
+            .http
+            .post(audio_transcriptions_url(provider))
+            .headers(headers)
+            .multipart(form)
+            .timeout(self.timeouts.total)
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(err) => {
+                let class = if err.is_timeout() {
+                    ErrorClass::Timeout
+                } else {
+                    ErrorClass::Upstream
+                };
+                return Ok(AudioOutcome::Transport {
+                    class,
+                    message: err.to_string(),
+                });
+            }
+        };
+
+        let status = response.status().as_u16();
+        if response.status().is_success() {
+            let body = match response.bytes().await {
+                Ok(body) => body,
+                Err(err) => {
+                    let class = if err.is_timeout() {
+                        ErrorClass::Timeout
+                    } else {
+                        ErrorClass::Upstream
+                    };
+                    return Ok(AudioOutcome::Transport {
+                        class,
+                        message: err.to_string(),
+                    });
+                }
+            };
+            let (normalized_content_type, normalized_body) =
+                normalize_audio_transcription_response(response_format, &body)
+                    .map_err(|err| ProviderError::InvalidResponse(err.to_string()))?;
+            return Ok(AudioOutcome::Success {
+                status,
+                content_type: Some(normalized_content_type),
+                body: Bytes::from(normalized_body),
+            });
+        }
+
+        let retry_after = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(parse_retry_after);
+        let body = match response.bytes().await {
+            Ok(body) => body,
+            Err(err) => {
+                return Ok(AudioOutcome::Transport {
+                    class: ErrorClass::Upstream,
+                    message: err.to_string(),
+                });
+            }
+        };
+        let body_text = String::from_utf8_lossy(&body);
+        let class = classify_http_status(status, &body_text);
+        Ok(AudioOutcome::HttpError {
+            status,
+            body,
+            class,
+            retry_after,
+        })
+    }
+
     /// Execute a prepared Anthropic Messages request (`POST /v1/messages`).
     pub async fn messages(
         &self,
@@ -695,6 +853,15 @@ pub fn images_url(provider: &Provider) -> String {
     }
 }
 
+pub fn audio_transcriptions_url(provider: &Provider) -> String {
+    let base = provider.base_url.trim_end_matches('/');
+    if base.ends_with("/audio/transcriptions") {
+        base.to_string()
+    } else {
+        format!("{base}/audio/transcriptions")
+    }
+}
+
 pub fn gemini_models_url(provider: &Provider) -> String {
     let base = provider.base_url.trim_end_matches('/');
     if base.ends_with("/models") {
@@ -880,6 +1047,10 @@ mod tests {
         assert_eq!(
             images_url(&p),
             "https://api.openai.com/v1/images/generations"
+        );
+        assert_eq!(
+            audio_transcriptions_url(&p),
+            "https://api.openai.com/v1/audio/transcriptions"
         );
 
         let p = provider(ProviderKind::Ollama, "http://localhost:11434/v1");

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use async_stream::stream;
 use axum::body::{Body, Bytes};
-use axum::extract::State;
+use axum::extract::{Multipart, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
@@ -71,6 +71,10 @@ impl MockUpstream {
             .route("/v1/chat/completions", post(chat_handler))
             .route("/v1/embeddings", post(embeddings_handler))
             .route("/v1/images/generations", post(images_handler))
+            .route(
+                "/v1/audio/transcriptions",
+                post(audio_transcriptions_handler),
+            )
             .route("/v1/messages", post(anthropic_handler))
             .route("/v1beta/models", get(gemini_models_handler))
             .route("/v1beta/{*path}", post(gemini_path_handler))
@@ -211,7 +215,8 @@ async fn models_handler(State(inner): State<Arc<MockInner>>, headers: HeaderMap)
                 {"id": "mock-model", "object": "model", "created": 0, "owned_by": "mock"},
                 {"id": "mock-model-2", "object": "model", "created": 0, "owned_by": "mock"},
                 {"id": "text-embedding-3-small", "object": "model", "created": 0, "owned_by": "mock"},
-                {"id": "dall-e-3", "object": "model", "created": 0, "owned_by": "mock"}
+                {"id": "dall-e-3", "object": "model", "created": 0, "owned_by": "mock"},
+                {"id": "whisper-1", "object": "model", "created": 0, "owned_by": "mock"}
             ]
         }),
     )
@@ -326,6 +331,124 @@ async fn images_handler(
             "model": model
         }),
     )
+}
+
+async fn audio_transcriptions_handler(
+    State(inner): State<Arc<MockInner>>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Response {
+    let mut fields = serde_json::Map::new();
+    let mut granularities = Vec::new();
+    while let Some(field) = match multipart.next_field().await {
+        Ok(field) => field,
+        Err(err) => return json_response(400, json!({"error": {"message": err.to_string()}})),
+    } {
+        let Some(name) = field.name().map(ToString::to_string) else {
+            return json_response(
+                400,
+                json!({"error": {"message": "multipart field has no name"}}),
+            );
+        };
+        match name.as_str() {
+            "file" => {
+                let filename = field
+                    .file_name()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "audio.bin".to_string());
+                let content_type = field.content_type().map(ToString::to_string);
+                let bytes = match field.bytes().await {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        return json_response(400, json!({"error": {"message": err.to_string()}}))
+                    }
+                };
+                fields.insert(
+                    "file".to_string(),
+                    json!({
+                        "filename": filename,
+                        "content_type": content_type,
+                        "bytes": bytes.len()
+                    }),
+                );
+            }
+            "timestamp_granularities[]" => {
+                let value = match field.text().await {
+                    Ok(value) => value,
+                    Err(err) => {
+                        return json_response(400, json!({"error": {"message": err.to_string()}}))
+                    }
+                };
+                granularities.push(Value::String(value));
+            }
+            _ => {
+                let value = match field.text().await {
+                    Ok(value) => value,
+                    Err(err) => {
+                        return json_response(400, json!({"error": {"message": err.to_string()}}))
+                    }
+                };
+                fields.insert(name, Value::String(value));
+            }
+        }
+    }
+    if !granularities.is_empty() {
+        fields.insert(
+            "timestamp_granularities".to_string(),
+            Value::Array(granularities),
+        );
+    }
+    let body_json = Value::Object(fields);
+    let authorization = header_string(&headers, AUTHORIZATION.as_str());
+    let api_key_header = header_string(&headers, "x-api-key");
+    inner.requests.lock().expect("lock").push(RecordedRequest {
+        method: "POST".to_string(),
+        path: "/v1/audio/transcriptions".to_string(),
+        authorization,
+        api_key_header,
+        body: body_json.clone(),
+    });
+    let config = inner.config.lock().expect("lock").clone();
+    if let Some((status, body)) = &config.forced_error {
+        return json_response(*status, body.clone());
+    }
+    let model = body_json
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("whisper-1")
+        .to_string();
+    if let Some((status, body)) = config.model_errors.get(&model) {
+        return json_response(*status, body.clone());
+    }
+    let response_format = body_json
+        .get("response_format")
+        .and_then(Value::as_str)
+        .unwrap_or("json");
+    match response_format {
+        "text" => text_response(200, "Hello from transcription", "text/plain"),
+        "srt" => text_response(
+            200,
+            "1\n00:00:00,000 --> 00:00:01,000\nHello\n",
+            "text/plain",
+        ),
+        "vtt" => text_response(
+            200,
+            "WEBVTT\n\n00:00.000 --> 00:01.000\nHello\n",
+            "text/vtt",
+        ),
+        "verbose_json" => json_response(
+            200,
+            json!({
+                "task": "transcribe",
+                "language": "en",
+                "duration": 1.0,
+                "text": "Hello from transcription",
+                "segments": [{"id": 0, "start": 0.0, "end": 1.0, "text": "Hello"}],
+                "words": [{"word": "Hello", "start": 0.0, "end": 1.0}]
+            }),
+        ),
+        _ => json_response(200, json!({"text": "Hello from transcription"})),
+    }
 }
 
 async fn ollama_tags_handler(State(inner): State<Arc<MockInner>>, headers: HeaderMap) -> Response {
@@ -828,6 +951,16 @@ fn json_response(status: u16, body: Value) -> Response {
     response
         .headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
+}
+
+fn text_response(status: u16, body: &str, content_type: &'static str) -> Response {
+    let mut response = Response::new(Body::from(body.to_string()));
+    *response.status_mut() =
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     response
 }
 

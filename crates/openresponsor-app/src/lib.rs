@@ -32,6 +32,7 @@ fn discovered_capabilities(model_id: &str, metadata: &Value) -> Capabilities {
             reasoning: false,
             embeddings: true,
             images: false,
+            audio: false,
         }
     } else if searchable.contains("dall-e")
         || searchable.contains("image-generation")
@@ -47,6 +48,22 @@ fn discovered_capabilities(model_id: &str, metadata: &Value) -> Capabilities {
             reasoning: false,
             embeddings: false,
             images: true,
+            audio: false,
+        }
+    } else if searchable.contains("whisper")
+        || searchable.contains("transcri")
+        || searchable.contains("speech-to-text")
+    {
+        Capabilities {
+            chat: false,
+            streaming: false,
+            tools: false,
+            vision: false,
+            structured_output: false,
+            reasoning: false,
+            embeddings: false,
+            images: false,
+            audio: true,
         }
     } else {
         Capabilities::default()
@@ -1577,6 +1594,9 @@ impl App {
         if let Some(images) = input.images {
             model.capabilities.images = images;
         }
+        if let Some(audio) = input.audio {
+            model.capabilities.audio = audio;
+        }
         if let Some(context_window) = input.context_window {
             if context_window == 0 {
                 return Err(AppError::InvalidInput(
@@ -1732,6 +1752,7 @@ pub struct UpdateModelInput {
     pub vision: Option<bool>,
     pub streaming: Option<bool>,
     pub images: Option<bool>,
+    pub audio: Option<bool>,
     pub context_window: Option<u32>,
     pub max_output_tokens: Option<u32>,
     pub input_price_per_million: Option<f64>,
@@ -2088,6 +2109,12 @@ mod tests {
             .expect("image model");
         assert!(image.capabilities.images);
         assert!(!image.capabilities.chat);
+        let audio = models
+            .iter()
+            .find(|m| m.id == "mock/whisper-1")
+            .expect("audio model");
+        assert!(audio.capabilities.audio);
+        assert!(!audio.capabilities.chat);
         assert!(models.iter().all(|m| m.source == ModelSource::Discovered));
 
         let tested = app.test_provider("mock").await.expect("test provider");
@@ -2279,6 +2306,7 @@ mod tests {
                 vision: Some(false),
                 streaming: Some(true),
                 images: None,
+                audio: None,
                 context_window: Some(128_000),
                 max_output_tokens: Some(16_384),
                 input_price_per_million: Some(2.0),
@@ -2305,6 +2333,7 @@ mod tests {
                 vision: None,
                 streaming: None,
                 images: None,
+                audio: None,
                 context_window: None,
                 max_output_tokens: None,
                 input_price_per_million: Some(-1.0),

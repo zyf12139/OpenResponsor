@@ -4,7 +4,7 @@
 
 A local-first, cross-platform model API gateway and centralized model manager written in Rust.
 
-> 当前进度：M0 工程底座 + M1 OpenAI-compatible 代理闭环 + M2 多提供商/多协议与虚拟模型路由 + M3 配额、管理 API 与可观测性 + M4 内嵌管理 Web UI 管理闭环 + M5 Responses、Gemini Provider、Embeddings 与 Images 第一切片。
+> 当前进度：M0 工程底座 + M1 OpenAI-compatible 代理闭环 + M2 多提供商/多协议与虚拟模型路由 + M3 配额、管理 API 与可观测性 + M4 内嵌管理 Web UI 管理闭环 + M5 Responses、Gemini Provider、Embeddings、Images 与 Audio Transcriptions 第一切片。
 > Web UI、协议扩展与桌面端等后续里程碑见会话规划 `plan.md` 与下文「当前范围」。
 
 ## 特性（M0–M5）
@@ -15,6 +15,7 @@ A local-first, cross-platform model API gateway and centralized model manager wr
   - OpenAI Responses：`POST /v1/responses`（非流式 + 基本流式 SSE）
   - OpenAI Embeddings：`POST /v1/embeddings`（字符串/字符串数组输入）
   - OpenAI Images：`POST /v1/images/generations`（JSON 生成）
+  - OpenAI Audio Transcriptions：`POST /v1/audio/transcriptions`（multipart 转写）
   - Anthropic Messages：`POST /v1/messages`（流式 SSE + 非流式）
   - `GET /v1/models` 统一返回规范模型与虚拟模型
 - **上游适配**：OpenAI、通用 OpenAI-compatible（DeepSeek/OpenRouter/vLLM 等）、Anthropic、Google Gemini、Ollama
@@ -26,7 +27,7 @@ A local-first, cross-platform model API gateway and centralized model manager wr
   - 跨模型、跨提供商、跨协议故障转移
   - 目标级熔断（连续失败 3 次后冷却 30 秒，冷却后自动探测恢复）
 - **凭据管理**：同一 Provider 多凭据按优先级排序；401/403/429/5xx/超时自动切换下一条凭据并冷却
-- **能力检查**：按模型能力（`streaming`、`tools`、`vision`、`embeddings`、`images`）过滤或拒绝请求；虚拟模型自动跳过不具备所需能力的目标
+- **能力检查**：按模型能力（`streaming`、`tools`、`vision`、`embeddings`、`images`、`audio`）过滤或拒绝请求；虚拟模型自动跳过不具备所需能力的目标
 - **模型管理**：同步自动发现 + 手动添加/更新（`model update` 可修改能力、上下文窗口、最大输出、价格与启用状态），手动修改后标记为 `manual` 不被同步覆盖
 - **客户端配额**：每个 API Key 可配置 RPM、TPM、并发数、日/月成本预算、过期时间、作用域与允许模型；超限返回 429 和 `Retry-After`
 - **管理 API**：`/api/v1/*` 提供 Provider、模型、虚拟模型、路由目标、API Key、用量、请求日志、审计、清理与配置导入导出
@@ -169,6 +170,22 @@ curl http://127.0.0.1:8787/v1/images/generations \
 ```
 
 当前支持 `model`、`prompt`、`n`（1–10）、`size`、`quality`（`standard`/`hd`）、`style`（`vivid`/`natural`）、`response_format`（`url`/`b64_json`）和字符串 `user`。上游 `data[]` 中的 `url`、`b64_json` 与其他 OpenAI 字段会保留；未知字段、multipart image edit/variation 和流式语义返回 `400 invalid_request`。Anthropic 与 Gemini Provider 不提供此端点。
+
+### 使用 OpenAI Audio Transcriptions API
+
+Audio Transcriptions 复用现有 API Key、模型白名单、虚拟模型路由、凭据轮换、限流、预算、并发、用量与请求日志。模型同步会把 `whisper`、`transcri` 或 `speech-to-text` 模型标记为 `audio` 能力，并从 Chat 路由中分离。
+
+```bash
+curl http://127.0.0.1:8787/v1/audio/transcriptions \
+  -H "Authorization: Bearer or_live_xxx" \
+  -F "file=@sample.wav" \
+  -F "model=openai/whisper-1" \
+  -F "language=en" \
+  -F "response_format=verbose_json" \
+  -F "timestamp_granularities[]=segment"
+```
+
+当前支持 multipart 的 `file`、`model`、`language`、`prompt`、`response_format`（`text`/`json`/`verbose_json`/`srt`/`vtt`）、`temperature`（0–1）和 `timestamp_granularities`（`segment`/`word`，仅 `verbose_json`）。未知字段、空文件、无效参数和不支持的 Provider 返回明确的 `400 invalid_request`；当前仅实现转写，不包含 Audio Speech。
 
 ### 使用本地 Ollama
 

@@ -195,6 +195,7 @@ pub struct Capabilities {
     pub reasoning: bool,
     pub embeddings: bool,
     pub images: bool,
+    pub audio: bool,
 }
 
 impl Default for Capabilities {
@@ -210,6 +211,7 @@ impl Default for Capabilities {
             reasoning: false,
             embeddings: false,
             images: false,
+            audio: false,
         }
     }
 }
