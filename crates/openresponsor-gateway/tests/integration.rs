@@ -3,11 +3,11 @@ use std::time::Duration;
 
 use openresponsor_config::BootstrapConfig;
 use openresponsor_core::{
-    new_id, now, ApiKey, AuthType, Capabilities, Credential, Model, ModelSource, Pricing, Provider,
-    ProviderKind, ProviderSettings, RouteTarget, RoutingStrategy, VirtualModel,
+    new_id, now, ApiKey, AuthType, Budget, Capabilities, Credential, Model, ModelSource, Pricing,
+    Provider, ProviderKind, ProviderSettings, RouteTarget, RoutingStrategy, VirtualModel,
 };
 use openresponsor_gateway::{serve, GatewayState};
-use openresponsor_secrets::{generate_api_key, Vault};
+use openresponsor_secrets::{generate_api_key, hash_secret, Vault};
 use openresponsor_store::Store;
 use openresponsor_testkit::MockUpstream;
 use serde_json::{json, Value};
@@ -48,11 +48,14 @@ struct Harness {
 
 impl Harness {
     async fn start() -> Self {
+        Self::start_with_config(BootstrapConfig::default()).await
+    }
+
+    async fn start_with_config(config: BootstrapConfig) -> Self {
         let mock = MockUpstream::start().await.expect("mock upstream");
         let store = Store::in_memory().await.expect("store");
         let vault = Arc::new(Vault::generate());
-        let state = GatewayState::new(BootstrapConfig::default(), store.clone(), vault.clone())
-            .expect("gateway state");
+        let state = GatewayState::new(config, store.clone(), vault.clone()).expect("gateway state");
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind test listener");
@@ -270,6 +273,18 @@ impl Harness {
     }
 
     async fn create_key(&self, allowed_models: Option<Vec<&str>>) -> (String, ApiKey) {
+        self.create_key_with_limits(allowed_models, None, None, None, Budget::default())
+            .await
+    }
+
+    async fn create_key_with_limits(
+        &self,
+        allowed_models: Option<Vec<&str>>,
+        rpm_limit: Option<u32>,
+        tpm_limit: Option<u64>,
+        concurrency_limit: Option<u32>,
+        budget: Budget,
+    ) -> (String, ApiKey) {
         let generated = generate_api_key();
         let ts = now();
         let key = ApiKey {
@@ -284,9 +299,10 @@ impl Harness {
                     .map(ToString::to_string)
                     .collect::<Vec<String>>()
             }),
-            rpm_limit: None,
-            tpm_limit: None,
-            concurrency_limit: None,
+            rpm_limit,
+            tpm_limit,
+            concurrency_limit,
+            budget,
             expires_at: None,
             enabled: true,
             last_used_at: None,
@@ -320,6 +336,13 @@ impl Harness {
         .fetch_optional(self.store.pool())
         .await
         .expect("query request log row")
+    }
+
+    async fn set_admin_token(&self, token: &str) {
+        self.store
+            .set_setting("admin_token_hash", &hash_secret(token))
+            .await
+            .expect("set admin token");
     }
 
     async fn shutdown(mut self) {
@@ -1524,6 +1547,224 @@ async fn virtual_model_failover_across_protocols() {
     let (_, model_id, virtual_model) = harness.usage_meta(&request_id).await.expect("meta");
     assert_eq!(model_id.as_deref(), Some("mock/mock-model"));
     assert_eq!(virtual_model.as_deref(), Some("mixed"));
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_quota_limits_budget_and_retry_after_are_enforced() {
+    let harness = Harness::start().await;
+    harness
+        .seed_openai_provider(&["sk-good"], Some(pricing(2.0, 8.0)))
+        .await;
+    let client = harness.client();
+
+    let (rpm_key, _) = harness
+        .create_key_with_limits(None, Some(1), None, None, Budget::default())
+        .await;
+    let body = json!({
+        "model": "mock/mock-model",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let response = post_chat(&client, &harness.base_url, &rpm_key, &body).await;
+    assert_eq!(response.status(), 200);
+
+    let response = post_chat(&client, &harness.base_url, &rpm_key, &body).await;
+    assert_eq!(response.status(), 429);
+    let retry_after = header_value(&response, "retry-after");
+    assert!(!retry_after.is_empty());
+    assert!(retry_after.parse::<u64>().expect("retry-after integer") >= 1);
+    let error: Value = response.json().await.expect("rate limit error");
+    assert_eq!(error["error"]["code"], "rate_limit_exceeded");
+
+    let (budget_key, _) = harness
+        .create_key_with_limits(
+            None,
+            None,
+            None,
+            None,
+            Budget {
+                daily_cost_micros: Some(1),
+                monthly_cost_micros: None,
+            },
+        )
+        .await;
+    let response = post_chat(&client, &harness.base_url, &budget_key, &body).await;
+    assert_eq!(response.status(), 200);
+
+    let response = post_chat(&client, &harness.base_url, &budget_key, &body).await;
+    assert_eq!(response.status(), 429);
+    let error: Value = response.json().await.expect("budget error");
+    assert_eq!(error["error"]["type"], "insufficient_quota");
+    assert_eq!(error["error"]["code"], "quota_exceeded");
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn tpm_and_concurrency_limits_reject_requests() {
+    let harness = Harness::start().await;
+    harness.seed_openai_provider(&["sk-good"], None).await;
+    let client = harness.client();
+    let body = json!({
+        "model": "mock/mock-model",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+
+    let (tpm_key, _) = harness
+        .create_key_with_limits(None, None, Some(1), None, Budget::default())
+        .await;
+    let response = post_chat(&client, &harness.base_url, &tpm_key, &body).await;
+    assert_eq!(response.status(), 429);
+    assert_eq!(
+        response.json::<Value>().await.expect("tpm error")["error"]["code"],
+        "rate_limit_exceeded"
+    );
+
+    harness.mock.set_stream_timing(4096, 200);
+    let (concurrency_key, _) = harness
+        .create_key_with_limits(None, None, None, Some(1), Budget::default())
+        .await;
+    let stream_body = json!({
+        "model": "mock/mock-model",
+        "stream": true,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let first = post_chat(&client, &harness.base_url, &concurrency_key, &stream_body).await;
+    assert_eq!(first.status(), 200);
+
+    let second = post_chat(&client, &harness.base_url, &concurrency_key, &body).await;
+    assert_eq!(second.status(), 429);
+    assert_eq!(
+        second.json::<Value>().await.expect("concurrency error")["error"]["code"],
+        "concurrency_limit_exceeded"
+    );
+
+    let _ = first.text().await.expect("consume stream");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn admin_api_audit_export_import_and_metrics_work() {
+    let mut config = BootstrapConfig::default();
+    config.metrics.enabled = true;
+    let harness = Harness::start_with_config(config).await;
+    harness.set_admin_token("admin-secret").await;
+    let client = harness.client();
+
+    let response = client
+        .get(format!("{}/api/v1/providers", harness.base_url))
+        .send()
+        .await
+        .expect("providers without admin token");
+    assert_eq!(response.status(), 401);
+
+    let response = client
+        .post(format!("{}/api/v1/providers", harness.base_url))
+        .header("x-admin-token", "admin-secret")
+        .json(&json!({
+            "name": "admin-mock",
+            "kind": "openai-compatible",
+            "base_url": format!("{}/v1", harness.mock.base_url()),
+            "credential": {
+                "label": "default",
+                "secret": "sk-admin",
+                "priority": 1
+            }
+        }))
+        .send()
+        .await
+        .expect("create provider");
+    assert_eq!(response.status(), 201);
+    let provider: Value = response.json().await.expect("provider json");
+    assert_eq!(provider["name"], "admin-mock");
+    assert_eq!(
+        provider["credentials"]
+            .as_array()
+            .expect("credentials")
+            .len(),
+        1
+    );
+
+    let response = client
+        .post(format!("{}/api/v1/models", harness.base_url))
+        .header("x-admin-token", "admin-secret")
+        .json(&json!({
+            "provider": "admin-mock",
+            "upstream_id": "mock-model",
+            "input_price": 1.0,
+            "output_price": 2.0
+        }))
+        .send()
+        .await
+        .expect("create model");
+    assert_eq!(response.status(), 201);
+    let model: Value = response.json().await.expect("model json");
+    assert_eq!(model["id"], "admin-mock/mock-model");
+
+    let response = client
+        .post(format!("{}/api/v1/keys", harness.base_url))
+        .header("x-admin-token", "admin-secret")
+        .json(&json!({
+            "name": "admin-key",
+            "allowed_models": ["admin-mock/*"],
+            "budget": {"daily_cost_micros": 1000}
+        }))
+        .send()
+        .await
+        .expect("create admin key");
+    assert_eq!(response.status(), 201);
+    let key: Value = response.json().await.expect("key json");
+    assert!(key["api_key"]
+        .as_str()
+        .expect("plaintext key")
+        .starts_with("or_live_"));
+    assert_eq!(key["key"]["budget"]["daily_cost_micros"], 1000);
+
+    let response = client
+        .get(format!("{}/api/v1/export", harness.base_url))
+        .header("x-admin-token", "admin-secret")
+        .send()
+        .await
+        .expect("export");
+    assert_eq!(response.status(), 200);
+    let bundle: Value = response.json().await.expect("export json");
+    assert_eq!(bundle["providers"][0]["name"], "admin-mock");
+    assert!(bundle["providers"][0]["credentials"][0]
+        .get("secret")
+        .is_none());
+
+    let response = client
+        .post(format!("{}/api/v1/import", harness.base_url))
+        .header("x-admin-token", "admin-secret")
+        .json(&bundle)
+        .send()
+        .await
+        .expect("import");
+    assert_eq!(response.status(), 200);
+
+    let response = client
+        .get(format!("{}/metrics", harness.base_url))
+        .header("x-admin-token", "admin-secret")
+        .send()
+        .await
+        .expect("metrics");
+    assert_eq!(response.status(), 200);
+    let content_type = header_value(&response, "content-type");
+    assert!(content_type.contains("text/plain"));
+    let metrics = response.text().await.expect("metrics text");
+    assert!(metrics.contains("openresponsor_http_responses_total{status=\"2xx\"}"));
+    assert!(metrics.contains("openresponsor_rate_limited_total{reason=\"rpm\"}"));
+
+    let response = client
+        .get(format!("{}/api/v1/audit", harness.base_url))
+        .header("x-admin-token", "admin-secret")
+        .send()
+        .await
+        .expect("audit");
+    assert_eq!(response.status(), 200);
+    let audit: Value = response.json().await.expect("audit json");
+    assert!(audit["data"].as_array().expect("audit data").len() >= 3);
 
     harness.shutdown().await;
 }

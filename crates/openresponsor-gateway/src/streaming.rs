@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use axum::body::Body;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode};
@@ -7,13 +9,22 @@ use futures_util::StreamExt;
 use openresponsor_core::{ErrorClass, Pricing, TokenUsage};
 use openresponsor_protocol::{SseParser, SseTranslator};
 use openresponsor_provider::ByteStream;
+use openresponsor_router::TpmReservation;
 use openresponsor_store::Store;
 use openresponsor_usage::compute_cost;
 use serde_json::json;
+use tokio::sync::OwnedSemaphorePermit;
 use tracing::{debug, warn};
 
+use crate::metrics::Metrics;
 use crate::proxy::{make_request_log, make_usage_record, LogContext};
 use crate::GatewayState;
+
+pub(crate) struct StreamLimits {
+    concurrency_permit: Option<OwnedSemaphorePermit>,
+    tpm_reservation: Option<TpmReservation>,
+    metrics: Arc<Metrics>,
+}
 
 pub(crate) struct StreamGuard {
     handle: tokio::runtime::Handle,
@@ -31,6 +42,10 @@ pub(crate) struct StreamGuard {
     error_class: Option<ErrorClass>,
     error_code: Option<String>,
     finished: bool,
+    _concurrency_permit: Option<OwnedSemaphorePermit>,
+    tpm_reservation: Option<TpmReservation>,
+    metrics: Arc<Metrics>,
+    stream_active: bool,
 }
 
 impl StreamGuard {
@@ -41,9 +56,11 @@ impl StreamGuard {
         upstream_status: Option<i32>,
         translator: Box<dyn SseTranslator>,
         passthrough: bool,
+        limits: StreamLimits,
     ) -> Self {
         let handle = tokio::runtime::Handle::current();
         let status = upstream_status.unwrap_or(200);
+        limits.metrics.stream_started();
         Self {
             handle,
             store,
@@ -60,6 +77,21 @@ impl StreamGuard {
             error_class: None,
             error_code: None,
             finished: false,
+            _concurrency_permit: limits.concurrency_permit,
+            tpm_reservation: limits.tpm_reservation,
+            metrics: limits.metrics,
+            stream_active: true,
+        }
+    }
+
+    fn settle_accounting(&mut self) {
+        if self.stream_active {
+            self.stream_active = false;
+            self.metrics.stream_finished();
+        }
+        if let Some(reservation) = self.tpm_reservation.take() {
+            let usage = self.usage();
+            reservation.settle(usage.total().max(0) as u64);
         }
     }
 
@@ -141,6 +173,12 @@ impl StreamGuard {
     ) {
         let usage = self.usage();
         let cost = compute_cost(self.pricing.as_ref(), &usage);
+        self.metrics.record_usage(
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cached_input_tokens,
+            cost.as_ref().map(|(micros, _)| *micros),
+        );
         let usage_record = make_usage_record(
             &self.ctx,
             &usage,
@@ -173,6 +211,7 @@ impl Drop for StreamGuard {
             self.error_code = Some("client_closed".to_string());
         }
         let (usage_record, log) = self.snapshot();
+        self.settle_accounting();
         let store = self.store.clone();
         self.handle.spawn(async move {
             if let Err(err) = store.insert_usage_and_log(&usage_record, &log).await {
@@ -192,6 +231,8 @@ pub(crate) struct StreamResponseParams {
     pub upstream: ByteStream,
     pub translator: Box<dyn SseTranslator>,
     pub passthrough: bool,
+    pub concurrency_permit: Option<OwnedSemaphorePermit>,
+    pub tpm_reservation: Option<TpmReservation>,
 }
 
 pub(crate) fn stream_response(
@@ -206,10 +247,13 @@ pub(crate) fn stream_response(
         upstream,
         translator,
         passthrough,
+        concurrency_permit,
+        tpm_reservation,
     } = params;
     let model_id = ctx.resolved_model.clone().unwrap_or_default();
     let provider_name = ctx.provider_name.clone().unwrap_or_default();
     let store = state.inner.store.clone();
+    let metrics = Arc::clone(&state.inner.metrics);
 
     let body_stream = async_stream::stream! {
         let mut upstream = upstream;
@@ -220,6 +264,11 @@ pub(crate) fn stream_response(
             Some(upstream_status as i32),
             translator,
             passthrough,
+            StreamLimits {
+                concurrency_permit,
+                tpm_reservation,
+                metrics,
+            },
         );
         while let Some(item) = upstream.next().await {
             match item {
@@ -241,6 +290,7 @@ pub(crate) fn stream_response(
             }
         }
         let (usage_record, log) = guard.snapshot();
+        guard.settle_accounting();
         guard.finished = true;
         let store = guard.store.clone();
         if let Err(err) = store.insert_usage_and_log(&usage_record, &log).await {

@@ -11,6 +11,7 @@ axum.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
+openresponsor-app.workspace = true
 openresponsor-config.workspace = true
 openresponsor-core.workspace = true
 openresponsor-protocol.workspace = true

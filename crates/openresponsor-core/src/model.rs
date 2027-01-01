@@ -339,6 +339,22 @@ pub struct Model {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Budget {
+    /// Maximum cost in micros of the pricing currency per UTC day.
+    #[serde(default)]
+    pub daily_cost_micros: Option<i64>,
+    /// Maximum cost in micros of the pricing currency per UTC calendar month.
+    #[serde(default)]
+    pub monthly_cost_micros: Option<i64>,
+}
+
+impl Budget {
+    pub fn is_unlimited(&self) -> bool {
+        self.daily_cost_micros.is_none() && self.monthly_cost_micros.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiKey {
     pub id: String,
@@ -350,6 +366,8 @@ pub struct ApiKey {
     pub rpm_limit: Option<u32>,
     pub tpm_limit: Option<u64>,
     pub concurrency_limit: Option<u32>,
+    #[serde(default)]
+    pub budget: Budget,
     pub expires_at: Option<DateTime<Utc>>,
     pub enabled: bool,
     pub last_used_at: Option<DateTime<Utc>>,

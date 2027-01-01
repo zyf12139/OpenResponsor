@@ -30,6 +30,7 @@ pub(crate) struct ApiFailure {
     pub body: Value,
     pub error_code: String,
     pub class: ErrorClass,
+    pub retry_after: Option<u64>,
 }
 
 pub(crate) fn class_from_status(status: u16) -> ErrorClass {
@@ -72,7 +73,13 @@ impl ApiFailure {
             body,
             error_code,
             class,
+            retry_after: None,
         }
+    }
+
+    pub fn with_retry_after(mut self, seconds: u64) -> Self {
+        self.retry_after = Some(seconds);
+        self
     }
 
     pub fn custom(
@@ -91,6 +98,7 @@ impl ApiFailure {
             body,
             error_code: code.to_string(),
             class: class_from_status(status),
+            retry_after: None,
         }
     }
 
@@ -99,6 +107,12 @@ impl ApiFailure {
     }
 
     pub fn into_response(self) -> Response {
-        json_response(self.status, &self.body)
+        let mut response = json_response(self.status, &self.body);
+        if let Some(seconds) = self.retry_after {
+            if let Ok(value) = axum::http::HeaderValue::from_str(&seconds.to_string()) {
+                response.headers_mut().insert("retry-after", value);
+            }
+        }
+        response
     }
 }

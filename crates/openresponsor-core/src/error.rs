@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub enum ErrorClass {
     Auth,
     RateLimit,
+    Quota,
     Timeout,
     BadRequest,
     NotFound,
@@ -21,6 +22,7 @@ impl ErrorClass {
         match self {
             Self::Auth => "auth",
             Self::RateLimit => "rate_limit",
+            Self::Quota => "quota",
             Self::Timeout => "timeout",
             Self::BadRequest => "bad_request",
             Self::NotFound => "not_found",
@@ -43,7 +45,7 @@ impl ErrorClass {
     pub fn status_code(&self) -> u16 {
         match self {
             Self::Auth => 401,
-            Self::RateLimit => 429,
+            Self::RateLimit | Self::Quota => 429,
             Self::Timeout => 504,
             Self::BadRequest | Self::ContextLength => 400,
             Self::NotFound => 404,

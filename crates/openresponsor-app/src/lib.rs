@@ -1,19 +1,20 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Utc};
 use openresponsor_config::{BootstrapConfig, ConfigError, LoadedConfig};
 use openresponsor_core::{
-    new_id, now, ApiKey, AuthType, Capabilities, Credential, MasterKeySource, Model, ModelSource,
-    Pricing, Provider, ProviderKind, ProviderSettings, RouteTarget, RoutingStrategy, UsageSummary,
-    VirtualModel,
+    new_id, now, ApiKey, AuditLog, AuthType, Budget, Capabilities, Credential, MasterKeySource,
+    Model, ModelSource, Pricing, Provider, ProviderKind, ProviderSettings, RequestLog, RouteTarget,
+    RoutingStrategy, UsageSummary, VirtualModel,
 };
 use openresponsor_provider::{ProviderClient, ProviderError, UpstreamTimeouts};
 use openresponsor_secrets::{
     generate_admin_token, generate_api_key, load_existing_master_key, load_or_create_master_key,
     load_vault, KeyLocation, SecretError, Vault,
 };
-use openresponsor_store::{Store, StoreError};
-use serde_json::Value;
+use openresponsor_store::{PruneStats, RequestLogFilter, Store, StoreError, UsageBreakdownRow};
+use serde_json::{json, Value};
 use thiserror::Error;
 
 pub const ADMIN_TOKEN_SETTING: &str = "admin_token_hash";
@@ -49,6 +50,22 @@ pub struct App {
     pub loaded: LoadedConfig,
     pub store: Store,
     pub vault: Option<Vault>,
+}
+
+impl App {
+    /// Assemble an App from in-memory components (used by the gateway admin API).
+    pub fn from_parts(config: BootstrapConfig, store: Store, vault: Option<Vault>) -> Self {
+        Self {
+            loaded: LoadedConfig {
+                config,
+                data_dir: PathBuf::new(),
+                config_path: PathBuf::new(),
+                config_exists: false,
+            },
+            store,
+            vault,
+        }
+    }
 }
 
 pub struct InitOutcome {
@@ -156,12 +173,24 @@ pub async fn doctor(loaded: &LoadedConfig) -> DoctorReport {
                     Some(store)
                 }
                 Err(err) => {
-                    report.push("database", false, err.to_string());
+                    report.push(
+                        "database",
+                        false,
+                        format!(
+                            "{err}; the database may be corrupt or its schema incompatible. Back up the file, restore from a backup, or move it aside and re-run `openresponsor init` then import a control-plane export"
+                        ),
+                    );
                     None
                 }
             },
             Err(err) => {
-                report.push("database", false, err.to_string());
+                report.push(
+                    "database",
+                    false,
+                    format!(
+                        "{err}; the database may be corrupt or its schema incompatible. Back up the file, restore from a backup, or move it aside and re-run `openresponsor init` then import a control-plane export"
+                    ),
+                );
                 None
             }
         }
@@ -587,7 +616,8 @@ impl App {
             rpm_limit: input.rpm_limit,
             tpm_limit: input.tpm_limit,
             concurrency_limit: input.concurrency_limit,
-            expires_at: None,
+            budget: input.budget,
+            expires_at: input.expires_at,
             enabled: true,
             last_used_at: None,
             created_at: ts,
@@ -602,6 +632,24 @@ impl App {
 
     pub async fn list_keys(&self) -> Result<Vec<ApiKey>, AppError> {
         Ok(self.store.list_api_keys().await?)
+    }
+
+    pub async fn get_key(&self, id: &str) -> Result<ApiKey, AppError> {
+        self.store
+            .get_api_key(id)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("API key '{id}'")))
+    }
+
+    /// Persist an already-merged API key update.
+    pub async fn update_key(&self, key: &ApiKey) -> Result<ApiKey, AppError> {
+        if !self.store.update_api_key(key).await? {
+            return Err(AppError::NotFound(format!("API key '{}'", key.id)));
+        }
+        self.store
+            .get_api_key(&key.id)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("API key '{}'", key.id)))
     }
 
     pub async fn revoke_key(&self, id_or_prefix: &str) -> Result<ApiKey, AppError> {
@@ -619,6 +667,576 @@ impl App {
 
     pub async fn usage_summary(&self) -> Result<UsageSummary, AppError> {
         Ok(self.store.usage_summary().await?)
+    }
+
+    // ----- observability and control-plane helpers -----
+
+    pub async fn list_request_logs(
+        &self,
+        filter: &RequestLogFilter,
+    ) -> Result<Vec<RequestLog>, AppError> {
+        Ok(self.store.list_request_logs(filter).await?)
+    }
+
+    pub async fn list_audit_logs(
+        &self,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<AuditLog>, AppError> {
+        Ok(self.store.list_audit_logs(limit, offset).await?)
+    }
+
+    pub async fn prune_observability(&self, retention_days: u32) -> Result<PruneStats, AppError> {
+        Ok(self.store.prune_observability(retention_days).await?)
+    }
+
+    pub async fn usage_breakdowns(
+        &self,
+    ) -> Result<(Vec<UsageBreakdownRow>, Vec<UsageBreakdownRow>), AppError> {
+        Ok((
+            self.store.usage_by_model().await?,
+            self.store.usage_by_api_key().await?,
+        ))
+    }
+
+    pub async fn remove_model(&self, id: &str) -> Result<(), AppError> {
+        if !self.store.delete_model(id).await? {
+            return Err(AppError::NotFound(format!("model '{id}'")));
+        }
+        Ok(())
+    }
+
+    // ----- export / import -----
+
+    /// Export control-plane configuration (providers, credentials metadata, models, virtual models,
+    /// route targets). API key plaintext can never be exported; only metadata is included.
+    pub async fn export_control_plane(&self, include_secrets: bool) -> Result<Value, AppError> {
+        let providers = self.store.list_providers().await?;
+        let mut provider_map: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut exported_providers = Vec::new();
+        for provider in &providers {
+            provider_map.insert(provider.id.clone(), provider.name.clone());
+            let credentials = self
+                .store
+                .list_credentials_by_provider(&provider.id)
+                .await?;
+            let mut exported_credentials = Vec::new();
+            for credential in credentials {
+                let mut entry = json!({
+                    "label": credential.label,
+                    "priority": credential.priority,
+                    "enabled": credential.enabled,
+                    "expires_at": credential.expires_at,
+                });
+                if include_secrets {
+                    let secret = if let Some(vault) = &self.vault {
+                        vault.decrypt(&credential.secret_encrypted).ok()
+                    } else {
+                        None
+                    };
+                    if let Some(secret) = secret {
+                        entry["secret"] = json!(secret);
+                    }
+                }
+                exported_credentials.push(entry);
+            }
+            exported_providers.push(json!({
+                "name": provider.name,
+                "kind": provider.kind.as_str(),
+                "display_name": provider.display_name,
+                "base_url": provider.base_url,
+                "auth_type": provider.auth_type.as_str(),
+                "auth_header": provider.auth_header,
+                "headers": provider.settings.headers,
+                "enabled": provider.enabled,
+                "credentials": exported_credentials,
+            }));
+        }
+
+        let models = self.store.list_models(None).await?;
+        let exported_models: Vec<Value> = models
+            .iter()
+            .map(|model| {
+                json!({
+                    "id": model.id,
+                    "provider": provider_map.get(&model.provider_id).cloned().unwrap_or_default(),
+                    "upstream_model_id": model.upstream_model_id,
+                    "display_name": model.display_name,
+                    "capabilities": model.capabilities,
+                    "context_window": model.context_window,
+                    "max_output_tokens": model.max_output_tokens,
+                    "pricing": model.pricing,
+                    "enabled": model.enabled,
+                    "source": model.source.as_str(),
+                    "metadata": model.metadata,
+                })
+            })
+            .collect();
+
+        let virtual_models = self.store.list_virtual_models().await?;
+        let exported_virtual: Vec<Value> = virtual_models
+            .iter()
+            .map(|virtual_model| {
+                json!({
+                    "id": virtual_model.id,
+                    "display_name": virtual_model.display_name,
+                    "description": virtual_model.description,
+                    "strategy": virtual_model.strategy.as_str(),
+                    "enabled": virtual_model.enabled,
+                    "metadata": virtual_model.metadata,
+                })
+            })
+            .collect();
+
+        let targets = self.store.list_all_route_targets().await?;
+        let exported_targets: Vec<Value> = targets
+            .iter()
+            .map(|target| {
+                json!({
+                    "virtual_model": target.virtual_model_id,
+                    "model": target.model_id,
+                    "priority": target.priority,
+                    "weight": target.weight,
+                    "enabled": target.enabled,
+                })
+            })
+            .collect();
+
+        let api_keys = self.store.list_api_keys().await?;
+        let exported_keys: Vec<Value> = api_keys
+            .iter()
+            .map(|key| {
+                let mut entry = json!({
+                    "name": key.name,
+                    "key_prefix": key.key_prefix,
+                    "scopes": key.scopes,
+                    "allowed_models": key.allowed_models,
+                    "rpm_limit": key.rpm_limit,
+                    "tpm_limit": key.tpm_limit,
+                    "concurrency_limit": key.concurrency_limit,
+                    "budget": key.budget,
+                    "expires_at": key.expires_at,
+                    "enabled": key.enabled,
+                });
+                if include_secrets {
+                    entry["id"] = json!(key.id);
+                    entry["key_hash"] = json!(key.key_hash);
+                    entry["created_at"] = json!(key.created_at);
+                }
+                entry
+            })
+            .collect();
+
+        Ok(json!({
+            "version": 1,
+            "exported_at": now(),
+            "providers": exported_providers,
+            "models": exported_models,
+            "virtual_models": exported_virtual,
+            "route_targets": exported_targets,
+            "api_keys": exported_keys,
+        }))
+    }
+
+    /// Import control-plane entries, skipping anything that already exists.
+    pub async fn import_control_plane(
+        &mut self,
+        bundle: &Value,
+    ) -> Result<ImportSummary, AppError> {
+        let mut summary = ImportSummary::default();
+        let mut provider_ids: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+
+        let providers = bundle
+            .get("providers")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for entry in providers {
+            let Some(name) = entry.get("name").and_then(Value::as_str) else {
+                summary.skipped += 1;
+                continue;
+            };
+            let provider = match self.get_provider(name).await {
+                Ok(existing) => {
+                    summary.skipped += 1;
+                    existing
+                }
+                Err(AppError::NotFound(_)) => {
+                    let kind = entry
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("openai_compatible")
+                        .parse::<ProviderKind>()
+                        .map_err(AppError::InvalidInput)?;
+                    let auth_type = entry
+                        .get("auth_type")
+                        .and_then(Value::as_str)
+                        .map(str::parse::<AuthType>)
+                        .transpose()
+                        .map_err(AppError::InvalidInput)?
+                        .unwrap_or_else(|| default_auth_type(kind));
+                    let headers: std::collections::BTreeMap<String, String> = entry
+                        .get("headers")
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()
+                        .map_err(|err| AppError::InvalidInput(format!("invalid headers: {err}")))?
+                        .unwrap_or_default();
+                    let base_url = entry
+                        .get("base_url")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            AppError::InvalidInput(format!("provider '{name}' has no base_url"))
+                        })?
+                        .to_string();
+                    match self
+                        .add_provider(
+                            AddProviderInput {
+                                name: name.to_string(),
+                                kind,
+                                display_name: entry
+                                    .get("display_name")
+                                    .and_then(Value::as_str)
+                                    .map(ToString::to_string),
+                                base_url,
+                                auth_type,
+                                auth_header: entry
+                                    .get("auth_header")
+                                    .and_then(Value::as_str)
+                                    .map(ToString::to_string),
+                                headers,
+                            },
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(provider) => {
+                            summary.providers_created += 1;
+                            provider
+                        }
+                        Err(err) => {
+                            summary.errors.push(format!("provider '{name}': {err}"));
+                            summary.skipped += 1;
+                            continue;
+                        }
+                    }
+                }
+                Err(err) => {
+                    summary.errors.push(format!("provider '{name}': {err}"));
+                    summary.skipped += 1;
+                    continue;
+                }
+            };
+            if let Some(enabled) = entry.get("enabled").and_then(Value::as_bool) {
+                if !enabled {
+                    let _ = self.store.set_provider_enabled(&provider.id, false).await;
+                }
+            }
+            provider_ids.insert(name.to_string(), provider.id.clone());
+
+            if let Some(credentials) = entry.get("credentials").and_then(Value::as_array) {
+                for credential in credentials {
+                    let label = credential
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .unwrap_or("default");
+                    let Some(secret) = credential.get("secret").and_then(Value::as_str) else {
+                        summary.secrets_skipped += 1;
+                        continue;
+                    };
+                    let priority = credential
+                        .get("priority")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(100) as i32;
+                    match self
+                        .add_credential(&provider, label, secret, priority)
+                        .await
+                    {
+                        Ok(_) => summary.credentials_created += 1,
+                        Err(AppError::AlreadyExists(_)) => summary.skipped += 1,
+                        Err(err) => summary
+                            .errors
+                            .push(format!("credential '{label}' on '{name}': {err}")),
+                    }
+                }
+            }
+        }
+
+        // Models
+        let models = bundle
+            .get("models")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for entry in models {
+            let Some(provider_name) = entry.get("provider").and_then(Value::as_str) else {
+                summary.skipped += 1;
+                continue;
+            };
+            let Some(provider_id) = provider_ids.get(provider_name).cloned() else {
+                summary
+                    .errors
+                    .push(format!("model for unknown provider '{provider_name}'"));
+                summary.skipped += 1;
+                continue;
+            };
+            let Some(id) = entry.get("id").and_then(Value::as_str) else {
+                summary.skipped += 1;
+                continue;
+            };
+            if self.store.get_model(id).await?.is_some() {
+                summary.skipped += 1;
+                continue;
+            }
+            let Some(upstream_model_id) = entry.get("upstream_model_id").and_then(Value::as_str)
+            else {
+                summary.skipped += 1;
+                continue;
+            };
+            let capabilities: Capabilities = entry
+                .get("capabilities")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|err| AppError::InvalidInput(format!("invalid capabilities: {err}")))?
+                .unwrap_or_default();
+            let pricing: Option<Pricing> = entry
+                .get("pricing")
+                .filter(|value| !value.is_null())
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|err| AppError::InvalidInput(format!("invalid pricing: {err}")))?;
+            let source = entry
+                .get("source")
+                .and_then(Value::as_str)
+                .and_then(|value| value.parse::<ModelSource>().ok())
+                .unwrap_or(ModelSource::Manual);
+            let ts = now();
+            let model = Model {
+                id: id.to_string(),
+                provider_id,
+                upstream_model_id: upstream_model_id.to_string(),
+                display_name: entry
+                    .get("display_name")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                capabilities,
+                context_window: entry
+                    .get("context_window")
+                    .and_then(Value::as_u64)
+                    .map(|value| value as u32),
+                max_output_tokens: entry
+                    .get("max_output_tokens")
+                    .and_then(Value::as_u64)
+                    .map(|value| value as u32),
+                pricing,
+                enabled: entry
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                source,
+                metadata: entry.get("metadata").cloned().unwrap_or(Value::Null),
+                created_at: ts,
+                updated_at: ts,
+            };
+            match self.store.insert_model(&model).await {
+                Ok(()) => summary.models_created += 1,
+                Err(err) => summary.errors.push(format!("model '{id}': {err}")),
+            }
+        }
+
+        // Virtual models
+        let virtual_models = bundle
+            .get("virtual_models")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for entry in virtual_models {
+            let Some(name) = entry.get("id").and_then(Value::as_str) else {
+                summary.skipped += 1;
+                continue;
+            };
+            if self.store.get_virtual_model(name).await?.is_some() {
+                summary.skipped += 1;
+                continue;
+            }
+            let strategy = entry
+                .get("strategy")
+                .and_then(Value::as_str)
+                .and_then(|value| value.parse::<RoutingStrategy>().ok())
+                .unwrap_or(RoutingStrategy::Failover);
+            match self
+                .add_virtual_model(AddVirtualModelInput {
+                    name: name.to_string(),
+                    display_name: entry
+                        .get("display_name")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    description: entry
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    strategy,
+                })
+                .await
+            {
+                Ok(_) => summary.virtual_models_created += 1,
+                Err(err) => summary
+                    .errors
+                    .push(format!("virtual model '{name}': {err}")),
+            }
+        }
+
+        // Route targets
+        let targets = bundle
+            .get("route_targets")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for entry in targets {
+            let Some(virtual_model) = entry.get("virtual_model").and_then(Value::as_str) else {
+                summary.skipped += 1;
+                continue;
+            };
+            let Some(model_id) = entry.get("model").and_then(Value::as_str) else {
+                summary.skipped += 1;
+                continue;
+            };
+            let priority = entry.get("priority").and_then(Value::as_i64).unwrap_or(1) as i32;
+            let weight = entry.get("weight").and_then(Value::as_u64).unwrap_or(1) as u32;
+            match self
+                .add_route_target(AddRouteTargetInput {
+                    virtual_model: virtual_model.to_string(),
+                    model_id: model_id.to_string(),
+                    priority,
+                    weight: weight.max(1),
+                })
+                .await
+            {
+                Ok(_) => summary.route_targets_created += 1,
+                Err(AppError::AlreadyExists(_)) => summary.skipped += 1,
+                Err(err) => summary.errors.push(format!(
+                    "route target '{model_id}' on '{virtual_model}': {err}"
+                )),
+            }
+        }
+
+        // API keys can only be restored when the export explicitly included their
+        // non-plaintext verifier. A metadata-only export cannot create a usable key.
+        let api_keys = bundle
+            .get("api_keys")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for entry in api_keys {
+            let name = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("unnamed");
+            let Some(key_hash) = entry.get("key_hash").and_then(Value::as_str) else {
+                summary.skipped += 1;
+                summary.errors.push(format!(
+                    "API key '{name}' was skipped because the export did not include its verifier; re-create it or export with include_secrets"
+                ));
+                continue;
+            };
+            let existing_by_id = match entry.get("id").and_then(Value::as_str) {
+                Some(id) => self.store.get_api_key(id).await?,
+                None => None,
+            };
+            let existing_by_hash = self.store.find_api_key_by_hash(key_hash).await?;
+            if existing_by_id.is_some() || existing_by_hash.is_some() {
+                summary.skipped += 1;
+                continue;
+            }
+            let Some(key_prefix) = entry.get("key_prefix").and_then(Value::as_str) else {
+                summary.skipped += 1;
+                summary
+                    .errors
+                    .push(format!("API key '{name}' has no key_prefix"));
+                continue;
+            };
+            let scopes = entry
+                .get("scopes")
+                .cloned()
+                .map(serde_json::from_value::<Vec<String>>)
+                .transpose()
+                .map_err(|err| {
+                    AppError::InvalidInput(format!("invalid scopes for API key '{name}': {err}"))
+                })?
+                .unwrap_or_else(|| vec!["models".to_string(), "chat".to_string()]);
+            let allowed_models = entry
+                .get("allowed_models")
+                .cloned()
+                .filter(|value| !value.is_null())
+                .map(serde_json::from_value::<Vec<String>>)
+                .transpose()
+                .map_err(|err| {
+                    AppError::InvalidInput(format!(
+                        "invalid allowed_models for API key '{name}': {err}"
+                    ))
+                })?;
+            let budget = entry
+                .get("budget")
+                .cloned()
+                .map(serde_json::from_value::<Budget>)
+                .transpose()
+                .map_err(|err| {
+                    AppError::InvalidInput(format!("invalid budget for API key '{name}': {err}"))
+                })?
+                .unwrap_or_default();
+            let expires_at = entry
+                .get("expires_at")
+                .cloned()
+                .filter(|value| !value.is_null())
+                .map(serde_json::from_value::<DateTime<Utc>>)
+                .transpose()
+                .map_err(|err| {
+                    AppError::InvalidInput(format!(
+                        "invalid expires_at for API key '{name}': {err}"
+                    ))
+                })?;
+            let ts = now();
+            let key = ApiKey {
+                id: entry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(new_id),
+                name: name.to_string(),
+                key_prefix: key_prefix.to_string(),
+                key_hash: key_hash.to_string(),
+                scopes,
+                allowed_models,
+                rpm_limit: entry
+                    .get("rpm_limit")
+                    .and_then(Value::as_u64)
+                    .map(|value| value as u32),
+                tpm_limit: entry.get("tpm_limit").and_then(Value::as_u64),
+                concurrency_limit: entry
+                    .get("concurrency_limit")
+                    .and_then(Value::as_u64)
+                    .map(|value| value as u32),
+                budget,
+                expires_at,
+                enabled: entry
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                last_used_at: None,
+                created_at: ts,
+                updated_at: ts,
+            };
+            match self.store.insert_api_key(&key).await {
+                Ok(()) => summary.api_keys_created += 1,
+                Err(err) => summary.errors.push(format!("API key '{name}': {err}")),
+            }
+        }
+
+        Ok(summary)
     }
 
     // ----- virtual models and routing -----
@@ -891,12 +1509,27 @@ pub struct CreateKeyInput {
     pub rpm_limit: Option<u32>,
     pub tpm_limit: Option<u64>,
     pub concurrency_limit: Option<u32>,
+    pub budget: Budget,
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub scopes: Option<Vec<String>>,
 }
 
 pub struct CreatedKey {
     pub api_key: ApiKey,
     pub plaintext: String,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct ImportSummary {
+    pub providers_created: usize,
+    pub credentials_created: usize,
+    pub models_created: usize,
+    pub virtual_models_created: usize,
+    pub route_targets_created: usize,
+    pub api_keys_created: usize,
+    pub skipped: usize,
+    pub secrets_skipped: usize,
+    pub errors: Vec<String>,
 }
 
 pub struct AddVirtualModelInput {
@@ -1166,6 +1799,8 @@ mod tests {
                 rpm_limit: Some(60),
                 tpm_limit: None,
                 concurrency_limit: None,
+                budget: Budget::default(),
+                expires_at: None,
                 scopes: None,
             })
             .await

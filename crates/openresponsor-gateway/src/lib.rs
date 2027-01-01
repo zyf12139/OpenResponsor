@@ -1,11 +1,14 @@
+mod admin;
 mod auth;
 mod errors;
+mod metrics;
 mod proxy;
 mod streaming;
 
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Request, State};
@@ -13,17 +16,19 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::Router;
 use openresponsor_config::BootstrapConfig;
 use openresponsor_provider::{ProviderClient, ProviderError, UpstreamTimeouts};
-use openresponsor_router::{HealthTracker, RoutingState};
+use openresponsor_router::{HealthTracker, RateLimiter, RoutingState};
 use openresponsor_secrets::Vault;
 use openresponsor_store::Store;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tracing::warn;
 use uuid::Uuid;
+
+use crate::metrics::Metrics;
 
 #[derive(Clone)]
 pub struct GatewayState {
@@ -37,6 +42,8 @@ pub(crate) struct GatewayInner {
     pub(crate) provider: ProviderClient,
     pub(crate) health: HealthTracker,
     pub(crate) routing: RoutingState,
+    pub(crate) limiter: Arc<RateLimiter>,
+    pub(crate) metrics: Arc<Metrics>,
 }
 
 impl GatewayState {
@@ -59,6 +66,8 @@ impl GatewayState {
                 provider,
                 health: HealthTracker::new(),
                 routing: RoutingState::default(),
+                limiter: Arc::new(RateLimiter::new()),
+                metrics: Arc::new(Metrics::new()),
             }),
         })
     }
@@ -67,15 +76,87 @@ impl GatewayState {
         Router::new()
             .route("/healthz", get(healthz))
             .route("/readyz", get(readyz))
+            .route("/metrics", get(admin::metrics))
             .route("/v1/models", get(proxy::list_models))
             .route("/v1/chat/completions", post(proxy::chat_completions))
             .route("/v1/messages", post(proxy::anthropic_messages))
+            .route("/api/v1/overview", get(admin::overview))
+            .route(
+                "/api/v1/providers",
+                get(admin::list_providers).post(admin::create_provider),
+            )
+            .route("/api/v1/providers/{name}", delete(admin::delete_provider))
+            .route(
+                "/api/v1/providers/{name}/credentials",
+                post(admin::add_credential),
+            )
+            .route("/api/v1/providers/{name}/test", post(admin::test_provider))
+            .route("/api/v1/providers/{name}/sync", post(admin::sync_provider))
+            .route(
+                "/api/v1/models",
+                get(admin::list_models).post(admin::create_model),
+            )
+            .route(
+                "/api/v1/models/{*id}",
+                patch(admin::update_model).delete(admin::delete_model),
+            )
+            .route(
+                "/api/v1/virtual-models",
+                get(admin::list_virtual_models).post(admin::create_virtual_model),
+            )
+            .route(
+                "/api/v1/virtual-models/{name}",
+                delete(admin::delete_virtual_model),
+            )
+            .route(
+                "/api/v1/virtual-models/{name}/targets",
+                post(admin::add_route_target),
+            )
+            .route(
+                "/api/v1/virtual-models/{name}/targets/{*model}",
+                delete(admin::remove_route_target),
+            )
+            .route(
+                "/api/v1/route-targets/{id}",
+                patch(admin::update_route_target),
+            )
+            .route(
+                "/api/v1/keys",
+                get(admin::list_keys).post(admin::create_key),
+            )
+            .route("/api/v1/keys/{id}", patch(admin::update_key))
+            .route("/api/v1/keys/{id}/revoke", post(admin::revoke_key))
+            .route("/api/v1/logs", get(admin::list_logs))
+            .route("/api/v1/usage", get(admin::usage))
+            .route("/api/v1/audit", get(admin::list_audit))
+            .route("/api/v1/maintenance/prune", post(admin::prune))
+            .route("/api/v1/export", get(admin::export))
+            .route("/api/v1/import", post(admin::import))
             .layer(DefaultBodyLimit::max(
                 self.inner.config.server.request_body_limit_bytes,
             ))
             .layer(middleware::from_fn(request_id_middleware))
+            .layer(middleware::from_fn_with_state(
+                self.clone(),
+                metrics_middleware,
+            ))
             .with_state(self.clone())
     }
+}
+
+async fn metrics_middleware(
+    State(state): State<GatewayState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let started = Instant::now();
+    state.inner.metrics.request_started();
+    let response = next.run(request).await;
+    state.inner.metrics.request_finished(
+        response.status().as_u16(),
+        started.elapsed().as_millis() as u64,
+    );
+    response
 }
 
 pub async fn serve(

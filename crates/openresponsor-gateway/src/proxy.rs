@@ -6,6 +6,7 @@ use axum::extract::{Request, State};
 use axum::http::header::{CONTENT_TYPE, USER_AGENT};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::Response;
+use chrono::{DateTime, Datelike, TimeZone, Utc};
 use openresponsor_core::{
     new_id, now, AuthType, Credential, ErrorClass, Model, Provider, RequestLog, RouteTarget,
     TokenUsage, UsageRecord,
@@ -18,6 +19,7 @@ use openresponsor_provider::{include_stream_usage, ChatOutcome};
 use openresponsor_router::RouteCandidate;
 use openresponsor_usage::compute_cost;
 use serde_json::{json, Value};
+use tokio::sync::OwnedSemaphorePermit;
 use tracing::{debug, error, warn};
 use uuid::Uuid;
 
@@ -691,6 +693,7 @@ fn class_error_code(class: ErrorClass) -> &'static str {
     match class {
         ErrorClass::Auth => "invalid_api_key",
         ErrorClass::RateLimit => "rate_limit_exceeded",
+        ErrorClass::Quota => "budget_exceeded",
         ErrorClass::Timeout => "upstream_timeout",
         ErrorClass::BadRequest => "invalid_request",
         ErrorClass::NotFound => "model_not_found",
@@ -700,6 +703,182 @@ fn class_error_code(class: ErrorClass) -> &'static str {
         ErrorClass::Internal => "internal_error",
         ErrorClass::Other => "error",
     }
+}
+
+fn start_of_utc_day(timestamp: DateTime<Utc>) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(
+        timestamp.year(),
+        timestamp.month(),
+        timestamp.day(),
+        0,
+        0,
+        0,
+    )
+    .single()
+    .unwrap_or(timestamp)
+}
+
+fn start_of_utc_month(timestamp: DateTime<Utc>) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(timestamp.year(), timestamp.month(), 1, 0, 0, 0)
+        .single()
+        .unwrap_or(timestamp)
+}
+
+/// Approximate token reservation used for tokens-per-minute limiting before the response is
+/// known: estimated input tokens plus the user-requested output token cap (when provided).
+fn estimate_reserved_tokens(body: &Value) -> u64 {
+    let mut text = String::new();
+    for key in ["messages", "system", "tools"] {
+        if let Some(value) = body.get(key) {
+            if let Ok(serialized) = serde_json::to_string(value) {
+                text.push_str(&serialized);
+            }
+        }
+    }
+    let input = text.chars().count().div_ceil(4) as u64;
+    let requested_output = body
+        .get("max_tokens")
+        .or_else(|| body.get("max_completion_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    input + requested_output
+}
+
+/// Acquire concurrency and RPM slots for an authenticated API key.
+/// Returns the optional concurrency permit and `None` when a limit was exceeded (failure logged).
+async fn enforce_key_limits(
+    state: &GatewayState,
+    protocol: IngressProtocol,
+    auth: &AuthContext,
+    ctx: &LogContext,
+) -> Result<Option<OwnedSemaphorePermit>, ApiFailure> {
+    let Some(api_key) = &auth.api_key else {
+        return Ok(None);
+    };
+    let permit = if let Some(limit) = api_key.concurrency_limit {
+        match state.inner.limiter.acquire_concurrency(&api_key.id, limit) {
+            Some(permit) => Some(permit),
+            None => {
+                state.inner.metrics.record_rate_limited("concurrency");
+                let failure = ApiFailure::custom(
+                    protocol,
+                    429,
+                    "rate_limit_error",
+                    "concurrency_limit_exceeded",
+                    format!(
+                        "Concurrency limit of {limit} request(s) is exceeded for this API key."
+                    ),
+                )
+                .with_retry_after(1);
+                record_failure(
+                    state,
+                    ctx,
+                    failure.status,
+                    failure.class,
+                    &failure.error_code,
+                    None,
+                )
+                .await;
+                return Err(failure);
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(limit) = api_key.rpm_limit {
+        if let Err(retry_after) = state.inner.limiter.check_rpm(&api_key.id, limit) {
+            state.inner.metrics.record_rate_limited("rpm");
+            let retry_secs = retry_after.as_secs().max(1);
+            let failure = ApiFailure::custom(
+                protocol,
+                429,
+                "rate_limit_error",
+                "rate_limit_exceeded",
+                format!(
+                    "Rate limit exceeded: at most {limit} requests per minute for this API key."
+                ),
+            )
+            .with_retry_after(retry_secs);
+            record_failure(
+                state,
+                ctx,
+                failure.status,
+                failure.class,
+                &failure.error_code,
+                None,
+            )
+            .await;
+            return Err(failure);
+        }
+    }
+    Ok(permit)
+}
+
+/// Enforce the optional daily/monthly cost budget of an API key.
+async fn enforce_budget(
+    state: &GatewayState,
+    protocol: IngressProtocol,
+    auth: &AuthContext,
+    ctx: &LogContext,
+) -> Result<(), ApiFailure> {
+    let Some(api_key) = &auth.api_key else {
+        return Ok(());
+    };
+    if api_key.budget.is_unlimited() {
+        return Ok(());
+    }
+    let current = now();
+    let checks: [(Option<i64>, DateTime<Utc>, &str); 2] = [
+        (
+            api_key.budget.daily_cost_micros,
+            start_of_utc_day(current),
+            "daily",
+        ),
+        (
+            api_key.budget.monthly_cost_micros,
+            start_of_utc_month(current),
+            "monthly",
+        ),
+    ];
+    for (limit, since, window) in checks {
+        let Some(limit) = limit else {
+            continue;
+        };
+        let used = match state
+            .inner
+            .store
+            .sum_cost_micros_for_key_since(&api_key.id, since)
+            .await
+        {
+            Ok(value) => value,
+            Err(err) => {
+                error!("failed to compute budget usage: {err}");
+                return Err(ApiFailure::internal(
+                    protocol,
+                    "Failed to compute API key budget usage.",
+                ));
+            }
+        };
+        if used >= limit {
+            state.inner.metrics.record_rate_limited("budget");
+            let failure = ApiFailure::from_class(
+                protocol,
+                ErrorClass::Quota,
+                format!("API key {window} cost budget exceeded ({used} of {limit} micros used)."),
+            );
+            record_failure(
+                state,
+                ctx,
+                failure.status,
+                failure.class,
+                &failure.error_code,
+                None,
+            )
+            .await;
+            return Err(failure);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn chat_completions(
@@ -766,6 +945,11 @@ async fn handle_proxy(
         user_agent,
         bytes_in: 0,
         started,
+    };
+
+    let mut concurrency_permit = match enforce_key_limits(&state, protocol, &auth, &ctx).await {
+        Ok(permit) => permit,
+        Err(failure) => return failure.into_response(),
     };
 
     let limit = state.inner.config.server.request_body_limit_bytes;
@@ -879,6 +1063,50 @@ async fn handle_proxy(
         .await;
         return failure.into_response();
     }
+
+    if let Err(failure) = enforce_budget(&state, protocol, &auth, &ctx).await {
+        return failure.into_response();
+    }
+
+    let mut tpm_reservation = if let Some(api_key) = &auth.api_key {
+        if let Some(limit) = api_key.tpm_limit {
+            let estimate = estimate_reserved_tokens(&body_json);
+            match state
+                .inner
+                .limiter
+                .reserve_tpm(&api_key.id, limit, estimate)
+            {
+                Ok(reservation) => Some(reservation),
+                Err(retry_after) => {
+                    state.inner.metrics.record_rate_limited("tpm");
+                    let failure = ApiFailure::custom(
+                        protocol,
+                        429,
+                        "rate_limit_error",
+                        "rate_limit_exceeded",
+                        format!(
+                            "Token rate limit exceeded: at most {limit} tokens per minute for this API key."
+                        ),
+                    )
+                    .with_retry_after(retry_after.as_secs().max(1));
+                    record_failure(
+                        &state,
+                        &ctx,
+                        failure.status,
+                        failure.class,
+                        &failure.error_code,
+                        None,
+                    )
+                    .await;
+                    return failure.into_response();
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let requirements = detect_requirements(&body_json);
     let resolution =
@@ -1133,6 +1361,15 @@ async fn handle_proxy(
                     };
 
                     let cost = compute_cost(candidate.model.pricing.as_ref(), &usage);
+                    if let Some(reservation) = tpm_reservation.take() {
+                        reservation.settle(usage.total().max(0) as u64);
+                    }
+                    state.inner.metrics.record_usage(
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.cached_input_tokens,
+                        cost.as_ref().map(|(micros, _)| *micros),
+                    );
                     let usage_record = make_usage_record(
                         &ctx,
                         &usage,
@@ -1231,6 +1468,8 @@ async fn handle_proxy(
                             upstream: stream,
                             translator,
                             passthrough,
+                            concurrency_permit: concurrency_permit.take(),
+                            tpm_reservation: tpm_reservation.take(),
                         },
                     );
                 }

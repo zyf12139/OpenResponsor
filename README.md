@@ -4,10 +4,10 @@
 
 A local-first, cross-platform model API gateway and centralized model manager written in Rust.
 
-> 当前进度：M0 工程底座 + M1 OpenAI-compatible 代理闭环 + M2 多提供商/多协议与虚拟模型路由。
-> Web UI、限流/预算、桌面端等里程碑见会话规划 `plan.md` 与下文「当前范围」。
+> 当前进度：M0 工程底座 + M1 OpenAI-compatible 代理闭环 + M2 多提供商/多协议与虚拟模型路由 + M3 配额、管理 API 与可观测性。
+> Web UI、协议扩展与桌面端等后续里程碑见会话规划 `plan.md` 与下文「当前范围」。
 
-## 特性（M0–M2）
+## 特性（M0–M3）
 
 - **单一二进制 CLI**：`openresponsor init / doctor / serve / provider / model / virtual-model / key / usage`
 - **双协议入口**：
@@ -25,6 +25,9 @@ A local-first, cross-platform model API gateway and centralized model manager wr
 - **凭据管理**：同一 Provider 多凭据按优先级排序；401/403/429/5xx/超时自动切换下一条凭据并冷却
 - **能力检查**：按模型能力（`streaming`、`tools`、`vision`）过滤或拒绝请求；虚拟模型自动跳过不具备所需能力的目标
 - **模型管理**：同步自动发现 + 手动添加/更新（`model update` 可修改能力、上下文窗口、最大输出、价格与启用状态），手动修改后标记为 `manual` 不被同步覆盖
+- **客户端配额**：每个 API Key 可配置 RPM、TPM、并发数、日/月成本预算、过期时间、作用域与允许模型；超限返回 429 和 `Retry-After`
+- **管理 API**：`/api/v1/*` 提供 Provider、模型、虚拟模型、路由目标、API Key、用量、请求日志、审计、清理与配置导入导出
+- **可观测性**：管理 API 变更写入审计日志；`/metrics` 可选导出 Prometheus 指标；请求日志与用量记录支持查询和按保留天数清理
 - **安全基线**：默认仅监听 `127.0.0.1`；客户端 Key 仅存 SHA-256 哈希；上游凭据 ChaCha20-Poly1305 加密存储；默认不记录请求/响应正文
 - **用量与成本**：记录 request log 与 usage（Token、缓存 Token、推理 Token、延迟、TTFT、成本 micros，支持缓存/输入/输出分项定价）
 - **跨平台**：Windows / macOS / Linux；纯 Rust TLS（rustls）+ 内置 SQLite；无 OpenSSL 系统依赖
@@ -154,9 +157,13 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 | `virtual-model targets --virtual <name>` | 查看目标列表（含 target id） |
 | `virtual-model target-remove --virtual <name> --model <canonical>` | 移除路由目标 |
 | `virtual-model target-update --id <target-id> [--priority] [--weight] [--enabled]` | 更新目标优先级/权重/启用状态 |
-| `key create --name [--allowed-models a,b] [--rpm-limit] [--tpm-limit] [--concurrency-limit] [--scopes]` | 创建客户端 API Key（明文只显示一次） |
-| `key list` / `key revoke <id-or-prefix>` | 列出 / 吊销 API Key |
-| `usage summary` | 汇总请求数、Token、成本与估算次数 |
+| `key create --name [--allowed-models a,b] [--rpm-limit] [--tpm-limit] [--concurrency-limit] [--daily-budget] [--monthly-budget] [--expires-at] [--scopes]` | 创建客户端 API Key（明文只显示一次；预算单位为货币单位，默认按 USD 展示） |
+| `key list` / `key update <id>` / `key revoke <id-or-prefix>` | 列出 / 更新 / 吊销 API Key；`key update` 支持 `none` 清除数值限额 |
+| `usage summary` / `usage breakdown` | 汇总或按模型、API Key 分组显示请求数、Token 与成本 |
+| `logs [--limit] [--api-key-id] [--model] [--status] [--since]` | 查询请求日志 |
+| `audit [--limit] [--offset]` | 查询管理面审计日志 |
+| `export [--output FILE] [--include-secrets]` / `import FILE` | 导出或导入控制面配置；默认不含提供商密钥和 API Key 校验值，使用 `--include-secrets` 才能在导入时恢复已有 API Key（仍不导出客户端明文） |
+| `prune [--days N]` | 删除超过保留期的请求日志与用量明细 |
 
 全局参数：`--data-dir <DIR>`、`--config <FILE>`、`--json`（脚本友好输出）。
 所有密钥参数都支持 `--api-key-env <ENV>` 以避免出现在 shell 历史/进程列表中；`--api-key` 仅用于本地便利。
@@ -251,6 +258,52 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 - `GET /healthz`：进程存活。
 - `GET /readyz`：数据库可访问。
 
+## 配额、管理 API 与可观测性（M3）
+
+### API Key 限制
+
+API Key 创建和更新时可以设置：
+
+- `rpm_limit`：每分钟请求数，使用滑动窗口。
+- `tpm_limit`：每分钟 Token 数。请求进入上游前按输入内容和 `max_tokens` 预留，响应结束后用实际用量结算；流式响应会一直占用并发槽位直到结束或断开。
+- `concurrency_limit`：同时执行的请求数。
+- `budget.daily_cost_micros` / `budget.monthly_cost_micros`：按 UTC 日/月统计已记录成本，单位是货币的百万分之一。
+- `expires_at`、`scopes`、`allowed_models`：过期时间、作用域和模型白名单。
+
+RPM、TPM、并发和预算超限均返回 HTTP 429。RPM/TPM/并发响应带 `Retry-After`；预算响应使用 OpenAI 的 `insufficient_quota` 或 Anthropic 的 `rate_limit_error` 错误类型。限流拒绝也会写入请求日志和内存指标。
+
+### Admin API
+
+管理 API 使用初始化时生成的 admin token，通过 `x-admin-token` 或 `Authorization: Bearer <admin-token>` 发送。管理 token 只保存哈希，不会出现在数据库导出或日志中。控制面导出默认不包含 API Key 校验值；使用 `include_secrets=true` 导出时会包含校验值，以便迁移时恢复同一客户端 Key，但仍不会包含客户端明文。
+
+主要端点：
+
+| 端点 | 说明 |
+|---|---|
+| `GET /api/v1/overview` | 控制面数量、用量汇总与分组统计 |
+| `GET/POST /api/v1/providers`、`DELETE /api/v1/providers/{name}` | Provider 列表与创建/删除 |
+| `POST /api/v1/providers/{name}/credentials` | 添加提供商凭据 |
+| `POST /api/v1/providers/{name}/test`、`/sync` | 测试连接或同步模型 |
+| `GET/POST/PATCH/DELETE /api/v1/models...` | 模型目录 CRUD |
+| `GET/POST/DELETE /api/v1/virtual-models...` | 虚拟模型与路由目标管理 |
+| `GET/POST/PATCH /api/v1/keys...`、`POST /revoke` | 客户端 Key 管理；创建响应只返回一次明文 |
+| `GET /api/v1/logs`、`/usage`、`/audit` | 请求日志、用量和审计查询 |
+| `POST /api/v1/maintenance/prune` | 按天数清理请求日志和用量明细 |
+| `GET /api/v1/export`、`POST /api/v1/import` | 控制面 JSON 导出/导入 |
+
+包含 `/` 的规范模型 ID 使用通配路径，例如 `PATCH /api/v1/models/mock/mock-model`；客户端也可以对路径段进行 URL 编码。
+
+### Prometheus 指标
+
+默认关闭指标端点。启用配置：
+
+```toml
+[metrics]
+enabled = true
+```
+
+启用后，`GET /metrics` 仍需要 admin token。指标包括请求状态分类、在途请求、响应耗时、输入/输出/缓存 Token、成本、各类限流拒绝、活动流和熔断目标数量。
+
 ## 可靠性与重试
 
 | 情况 | 行为 |
@@ -269,11 +322,11 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 - 客户端 API Key 明文只在创建时展示一次；数据库只保存 SHA-256 哈希与前缀。
 - 上游凭据使用 ChaCha20-Poly1305 AEAD 加密；日志与错误响应不包含凭据或请求正文。
 - `--json` 输出不包含客户端 Key 明文（`key create --json` 除外，属于一次性展示）。
-- 当前未实现管理面 Web/API，admin token 已生成并哈希存储，供后续里程碑使用。
+- Admin API 与 `/metrics` 仅使用 admin token 保护；admin token 只保存哈希。
 
 ## 当前范围与后续里程碑
 
-已完成（M0 + M1 + M2）：
+已完成（M0 + M1 + M2 + M3）：
 
 - Cargo workspace：`core / config / secrets / store / protocol / provider / router / usage / gateway / app / cli / testkit`
 - 引导配置、环境覆盖、校验、平台数据目录、便携模式
@@ -283,14 +336,16 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 - 同协议透传、OpenAI ↔ Anthropic 请求/响应/SSE 双向转换（含工具调用、图片、用量映射）
 - 虚拟模型与目标管理；failover/weighted/round_robin；跨模型/提供商/协议故障转移；目标级熔断；凭据轮换与冷却
 - 能力检查与目标过滤；模型目录同步、手动添加/更新与价格元数据；用量/成本/请求日志
+- API Key 作用域、模型白名单、RPM/TPM/并发/日月预算与过期时间
+- Admin API CRUD、admin token 鉴权、管理审计、请求日志/用量查询、保留期清理
+- 控制面 JSON 导出/导入与 Prometheus 指标端点
 - CLI、Mock 上游（OpenAI + Anthropic 协议）、单元测试与端到端集成测试、三平台 CI
 
-尚未实现（M3+）：
+尚未实现（M4+）：
 
-- RPM/TPM/并发/预算限流
-- Admin API/管理面鉴权、审计接口、Web UI、桌面端
+- 内嵌 Web UI、桌面端
 - Gemini、Azure OpenAI、OpenAI Responses、Embeddings/Images/Audio 等端点
-- 模型内置价格目录、日志保留清理任务、可观测性指标导出
+- 模型内置价格目录、后台自动清理任务
 - 更复杂的路由条件（按请求参数/上下文窗口选择目标）与参数级策略
 
 设计细节与里程碑计划见会话规划文件 `plan.md`（不在仓库中）。

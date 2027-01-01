@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use openresponsor_core::*;
+use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{FromRow, SqlitePool};
 use thiserror::Error;
@@ -29,6 +30,31 @@ pub enum StoreError {
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RequestLogFilter {
+    pub api_key_id: Option<String>,
+    pub model: Option<String>,
+    pub status: Option<i32>,
+    pub since: Option<DateTime<Utc>>,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct UsageBreakdownRow {
+    pub key: Option<String>,
+    pub requests: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cost_micros: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct PruneStats {
+    pub request_logs_deleted: u64,
+    pub usage_records_deleted: u64,
 }
 
 impl Store {
@@ -596,10 +622,11 @@ impl Store {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        let budget_json = serde_json::to_string(&key.budget)?;
         sqlx::query(
             "INSERT INTO api_keys
-             (id, name, key_prefix, key_hash, scopes_json, allowed_models_json, rpm_limit, tpm_limit, concurrency_limit, expires_at, enabled, last_used_at, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             (id, name, key_prefix, key_hash, scopes_json, allowed_models_json, rpm_limit, tpm_limit, concurrency_limit, budget_json, expires_at, enabled, last_used_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&key.id)
         .bind(&key.name)
@@ -610,6 +637,7 @@ impl Store {
         .bind(key.rpm_limit.map(|v| v as i64))
         .bind(key.tpm_limit.map(|v| v as i64))
         .bind(key.concurrency_limit.map(|v| v as i64))
+        .bind(budget_json)
         .bind(key.expires_at)
         .bind(key.enabled)
         .bind(key.last_used_at)
@@ -622,7 +650,7 @@ impl Store {
 
     pub async fn find_api_key_by_hash(&self, hash: &str) -> Result<Option<ApiKey>, StoreError> {
         let row = sqlx::query_as::<_, ApiKeyRow>(
-            "SELECT id, name, key_prefix, key_hash, scopes_json, allowed_models_json, rpm_limit, tpm_limit, concurrency_limit, expires_at, enabled, last_used_at, created_at, updated_at
+            "SELECT id, name, key_prefix, key_hash, scopes_json, allowed_models_json, rpm_limit, tpm_limit, concurrency_limit, budget_json, expires_at, enabled, last_used_at, created_at, updated_at
              FROM api_keys WHERE key_hash = ?",
         )
         .bind(hash)
@@ -633,7 +661,7 @@ impl Store {
 
     pub async fn get_api_key(&self, id: &str) -> Result<Option<ApiKey>, StoreError> {
         let row = sqlx::query_as::<_, ApiKeyRow>(
-            "SELECT id, name, key_prefix, key_hash, scopes_json, allowed_models_json, rpm_limit, tpm_limit, concurrency_limit, expires_at, enabled, last_used_at, created_at, updated_at
+            "SELECT id, name, key_prefix, key_hash, scopes_json, allowed_models_json, rpm_limit, tpm_limit, concurrency_limit, budget_json, expires_at, enabled, last_used_at, created_at, updated_at
              FROM api_keys WHERE id = ?",
         )
         .bind(id)
@@ -644,12 +672,40 @@ impl Store {
 
     pub async fn list_api_keys(&self) -> Result<Vec<ApiKey>, StoreError> {
         let rows = sqlx::query_as::<_, ApiKeyRow>(
-            "SELECT id, name, key_prefix, key_hash, scopes_json, allowed_models_json, rpm_limit, tpm_limit, concurrency_limit, expires_at, enabled, last_used_at, created_at, updated_at
+            "SELECT id, name, key_prefix, key_hash, scopes_json, allowed_models_json, rpm_limit, tpm_limit, concurrency_limit, budget_json, expires_at, enabled, last_used_at, created_at, updated_at
              FROM api_keys ORDER BY created_at",
         )
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(ApiKey::try_from).collect()
+    }
+
+    /// Update mutable API key settings (everything except id, prefix, hash and timestamps).
+    pub async fn update_api_key(&self, key: &ApiKey) -> Result<bool, StoreError> {
+        let scopes_json = serde_json::to_string(&key.scopes)?;
+        let allowed_models_json = key
+            .allowed_models
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let budget_json = serde_json::to_string(&key.budget)?;
+        let result = sqlx::query(
+            "UPDATE api_keys SET name = ?, scopes_json = ?, allowed_models_json = ?, rpm_limit = ?, tpm_limit = ?, concurrency_limit = ?, budget_json = ?, expires_at = ?, enabled = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&key.name)
+        .bind(scopes_json)
+        .bind(allowed_models_json)
+        .bind(key.rpm_limit.map(|v| v as i64))
+        .bind(key.tpm_limit.map(|v| v as i64))
+        .bind(key.concurrency_limit.map(|v| v as i64))
+        .bind(budget_json)
+        .bind(key.expires_at)
+        .bind(key.enabled)
+        .bind(now())
+        .bind(&key.id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     pub async fn set_api_key_enabled(&self, id: &str, enabled: bool) -> Result<bool, StoreError> {
@@ -842,6 +898,157 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub async fn list_audit_logs(
+        &self,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<AuditLog>, StoreError> {
+        let rows = sqlx::query_as::<_, AuditLogRow>(
+            "SELECT id, created_at, actor, action, resource_type, resource_id, before_json, after_json, ip
+             FROM audit_logs ORDER BY created_at DESC LIMIT ? OFFSET ?",
+        )
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(AuditLog::try_from).collect()
+    }
+
+    // ----- budget, logs and maintenance -----
+
+    /// Sum of recorded cost micros for an API key since the given instant.
+    pub async fn sum_cost_micros_for_key_since(
+        &self,
+        api_key_id: &str,
+        since: DateTime<Utc>,
+    ) -> Result<i64, StoreError> {
+        let total: Option<i64> = sqlx::query_scalar(
+            "SELECT SUM(cost_micros) FROM usage_records WHERE api_key_id = ? AND created_at >= ?",
+        )
+        .bind(api_key_id)
+        .bind(since)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(total.unwrap_or(0))
+    }
+
+    pub async fn usage_summary_since(
+        &self,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<UsageSummary, StoreError> {
+        let row = match since {
+            Some(since) => {
+                sqlx::query_as::<_, UsageSummaryRow>(
+                    "SELECT COUNT(*) AS requests,
+                            COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                            COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                            COALESCE(SUM(cost_micros), 0) AS cost_micros,
+                            COALESCE(SUM(CASE WHEN usage_estimated THEN 1 ELSE 0 END), 0) AS estimated_requests
+                     FROM usage_records WHERE created_at >= ?",
+                )
+                .bind(since)
+                .fetch_one(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query_as::<_, UsageSummaryRow>(
+                    "SELECT COUNT(*) AS requests,
+                            COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                            COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                            COALESCE(SUM(cost_micros), 0) AS cost_micros,
+                            COALESCE(SUM(CASE WHEN usage_estimated THEN 1 ELSE 0 END), 0) AS estimated_requests
+                     FROM usage_records",
+                )
+                .fetch_one(&self.pool)
+                .await?
+            }
+        };
+        Ok(UsageSummary {
+            requests: row.requests,
+            input_tokens: row.input_tokens,
+            output_tokens: row.output_tokens,
+            cost_micros: row.cost_micros,
+            estimated_requests: row.estimated_requests,
+        })
+    }
+
+    pub async fn usage_by_model(&self) -> Result<Vec<UsageBreakdownRow>, StoreError> {
+        let rows = sqlx::query_as::<_, UsageBreakdownRow>(
+            "SELECT model_id AS key,
+                    COUNT(*) AS requests,
+                    COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                    COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                    COALESCE(SUM(cost_micros), 0) AS cost_micros
+             FROM usage_records GROUP BY model_id ORDER BY requests DESC, key ASC LIMIT 100",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn usage_by_api_key(&self) -> Result<Vec<UsageBreakdownRow>, StoreError> {
+        let rows = sqlx::query_as::<_, UsageBreakdownRow>(
+            "SELECT api_key_id AS key,
+                    COUNT(*) AS requests,
+                    COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                    COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                    COALESCE(SUM(cost_micros), 0) AS cost_micros
+             FROM usage_records GROUP BY api_key_id ORDER BY requests DESC, key ASC LIMIT 100",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn list_request_logs(
+        &self,
+        filter: &RequestLogFilter,
+    ) -> Result<Vec<RequestLog>, StoreError> {
+        let rows = sqlx::query_as::<_, RequestLogRow>(
+            "SELECT request_id, created_at, method, path, api_key_id, model, resolved_model, provider_id, credential_id, status, error_code, latency_ms, ttft_ms, bytes_in, bytes_out, client_ip, user_agent, metadata_json
+             FROM request_logs
+             WHERE (? IS NULL OR api_key_id = ?)
+               AND (? IS NULL OR model = ? OR resolved_model = ?)
+               AND (? IS NULL OR status = ?)
+               AND (? IS NULL OR created_at >= ?)
+             ORDER BY created_at DESC
+             LIMIT ? OFFSET ?",
+        )
+        .bind(&filter.api_key_id)
+        .bind(&filter.api_key_id)
+        .bind(&filter.model)
+        .bind(&filter.model)
+        .bind(&filter.model)
+        .bind(filter.status.map(|status| status as i64))
+        .bind(filter.status.map(|status| status as i64))
+        .bind(filter.since)
+        .bind(filter.since)
+        .bind(filter.limit)
+        .bind(filter.offset)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(RequestLog::try_from)
+            .collect::<Result<Vec<_>, _>>()
+    }
+
+    /// Delete request logs and usage records older than `retention_days` days.
+    pub async fn prune_observability(&self, retention_days: u32) -> Result<PruneStats, StoreError> {
+        let cutoff = now() - chrono::Duration::days(retention_days as i64);
+        let logs = sqlx::query("DELETE FROM request_logs WHERE created_at < ?")
+            .bind(cutoff)
+            .execute(&self.pool)
+            .await?;
+        let usage = sqlx::query("DELETE FROM usage_records WHERE created_at < ?")
+            .bind(cutoff)
+            .execute(&self.pool)
+            .await?;
+        Ok(PruneStats {
+            request_logs_deleted: logs.rows_affected(),
+            usage_records_deleted: usage.rows_affected(),
+        })
     }
 }
 
@@ -1078,6 +1285,7 @@ struct ApiKeyRow {
     rpm_limit: Option<i64>,
     tpm_limit: Option<i64>,
     concurrency_limit: Option<i64>,
+    budget_json: String,
     expires_at: Option<DateTime<Utc>>,
     enabled: bool,
     last_used_at: Option<DateTime<Utc>>,
@@ -1100,6 +1308,11 @@ impl TryFrom<ApiKeyRow> for ApiKey {
             .filter(|s| !s.trim().is_empty())
             .map(serde_json::from_str::<Vec<String>>)
             .transpose()?;
+        let budget: Budget = if row.budget_json.trim().is_empty() {
+            Budget::default()
+        } else {
+            serde_json::from_str(&row.budget_json)?
+        };
         Ok(Self {
             id: row.id,
             name: row.name,
@@ -1110,11 +1323,109 @@ impl TryFrom<ApiKeyRow> for ApiKey {
             rpm_limit: row.rpm_limit.map(|v| v as u32),
             tpm_limit: row.tpm_limit.map(|v| v as u64),
             concurrency_limit: row.concurrency_limit.map(|v| v as u32),
+            budget,
             expires_at: row.expires_at,
             enabled: row.enabled,
             last_used_at: row.last_used_at,
             created_at: row.created_at,
             updated_at: row.updated_at,
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct RequestLogRow {
+    request_id: String,
+    created_at: DateTime<Utc>,
+    method: String,
+    path: String,
+    api_key_id: Option<String>,
+    model: Option<String>,
+    resolved_model: Option<String>,
+    provider_id: Option<String>,
+    credential_id: Option<String>,
+    status: i64,
+    error_code: Option<String>,
+    latency_ms: i64,
+    ttft_ms: Option<i64>,
+    bytes_in: i64,
+    bytes_out: i64,
+    client_ip: Option<String>,
+    user_agent: Option<String>,
+    metadata_json: String,
+}
+
+impl TryFrom<RequestLogRow> for RequestLog {
+    type Error = StoreError;
+
+    fn try_from(row: RequestLogRow) -> Result<Self, Self::Error> {
+        let metadata = if row.metadata_json.trim().is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_str(&row.metadata_json)?
+        };
+        Ok(Self {
+            request_id: row.request_id,
+            created_at: row.created_at,
+            method: row.method,
+            path: row.path,
+            api_key_id: row.api_key_id,
+            model: row.model,
+            resolved_model: row.resolved_model,
+            provider_id: row.provider_id,
+            credential_id: row.credential_id,
+            status: row.status as i32,
+            error_code: row.error_code,
+            latency_ms: row.latency_ms,
+            ttft_ms: row.ttft_ms,
+            bytes_in: row.bytes_in,
+            bytes_out: row.bytes_out,
+            client_ip: row.client_ip,
+            user_agent: row.user_agent,
+            metadata,
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct AuditLogRow {
+    id: String,
+    created_at: DateTime<Utc>,
+    actor: String,
+    action: String,
+    resource_type: String,
+    resource_id: Option<String>,
+    before_json: Option<String>,
+    after_json: Option<String>,
+    ip: Option<String>,
+}
+
+impl TryFrom<AuditLogRow> for AuditLog {
+    type Error = StoreError;
+
+    fn try_from(row: AuditLogRow) -> Result<Self, Self::Error> {
+        let before = row
+            .before_json
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(serde_json::from_str)
+            .transpose()?;
+        let after = row
+            .after_json
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(serde_json::from_str)
+            .transpose()?;
+        Ok(Self {
+            id: row.id,
+            created_at: row.created_at,
+            actor: row.actor,
+            action: row.action,
+            resource_type: row.resource_type,
+            resource_id: row.resource_id,
+            before,
+            after,
+            ip: row.ip,
         })
     }
 }
@@ -1204,6 +1515,7 @@ mod tests {
             rpm_limit: Some(60),
             tpm_limit: None,
             concurrency_limit: Some(4),
+            budget: Budget::default(),
             expires_at: None,
             enabled: true,
             last_used_at: None,
@@ -1355,6 +1667,168 @@ mod tests {
             .expect("get")
             .expect("exists");
         assert!(!loaded.enabled);
+    }
+
+    #[tokio::test]
+    async fn api_key_update_and_observability_queries_roundtrip() {
+        let store = Store::in_memory().await.expect("store");
+        let mut key = sample_api_key();
+        store.insert_api_key(&key).await.expect("insert key");
+        key.name = "updated".to_string();
+        key.rpm_limit = Some(10);
+        key.tpm_limit = Some(1_000);
+        key.budget = Budget {
+            daily_cost_micros: Some(500),
+            monthly_cost_micros: Some(5_000),
+        };
+        key.enabled = false;
+        assert!(store.update_api_key(&key).await.expect("update key"));
+        let loaded = store
+            .get_api_key(&key.id)
+            .await
+            .expect("get key")
+            .expect("key exists");
+        assert_eq!(loaded.name, "updated");
+        assert_eq!(loaded.rpm_limit, Some(10));
+        assert_eq!(loaded.tpm_limit, Some(1_000));
+        assert_eq!(loaded.budget.daily_cost_micros, Some(500));
+        assert_eq!(loaded.budget.monthly_cost_micros, Some(5_000));
+        assert!(!loaded.enabled);
+
+        let current = now();
+        let old = current - chrono::Duration::days(31);
+        let make_pair = |request_id: &str,
+                         created_at: chrono::DateTime<Utc>,
+                         model: &str,
+                         status: i32,
+                         cost_micros: i64| {
+            let usage = UsageRecord {
+                id: new_id(),
+                request_id: request_id.to_string(),
+                created_at,
+                api_key_id: Some(key.id.clone()),
+                virtual_model: None,
+                model_id: Some(model.to_string()),
+                provider_id: None,
+                credential_id: None,
+                endpoint: "/v1/chat/completions".to_string(),
+                stream: false,
+                status,
+                error_class: None,
+                input_tokens: 10,
+                output_tokens: 4,
+                cached_input_tokens: 1,
+                reasoning_tokens: 0,
+                cost_micros: Some(cost_micros),
+                currency: Some("USD".to_string()),
+                latency_ms: 10,
+                ttft_ms: None,
+                upstream_status: Some(status),
+                usage_estimated: false,
+            };
+            let log = RequestLog {
+                request_id: request_id.to_string(),
+                created_at,
+                method: "POST".to_string(),
+                path: "/v1/chat/completions".to_string(),
+                api_key_id: Some(key.id.clone()),
+                model: Some(model.to_string()),
+                resolved_model: Some(model.to_string()),
+                provider_id: None,
+                credential_id: None,
+                status,
+                error_code: None,
+                latency_ms: 10,
+                ttft_ms: None,
+                bytes_in: 100,
+                bytes_out: 200,
+                client_ip: None,
+                user_agent: None,
+                metadata: json!({}),
+            };
+            (usage, log)
+        };
+
+        let (old_usage, old_log) = make_pair("old-request", old, "openai-main/old", 500, 100);
+        store
+            .insert_usage_and_log(&old_usage, &old_log)
+            .await
+            .expect("insert old observability");
+        let (current_usage, current_log) =
+            make_pair("current-request", current, "openai-main/gpt-4.1", 200, 300);
+        store
+            .insert_usage_and_log(&current_usage, &current_log)
+            .await
+            .expect("insert current observability");
+
+        assert_eq!(
+            store
+                .sum_cost_micros_for_key_since(&key.id, old - chrono::Duration::days(1))
+                .await
+                .expect("sum cost"),
+            400
+        );
+        let recent = store
+            .usage_summary_since(Some(current - chrono::Duration::days(1)))
+            .await
+            .expect("recent usage");
+        assert_eq!(recent.requests, 1);
+        assert_eq!(recent.cost_micros, 300);
+
+        let by_model = store.usage_by_model().await.expect("usage by model");
+        assert_eq!(by_model.len(), 2);
+        assert_eq!(by_model[0].cost_micros, 300);
+        let by_key = store.usage_by_api_key().await.expect("usage by key");
+        assert_eq!(by_key.len(), 1);
+        assert_eq!(by_key[0].key.as_deref(), Some(key.id.as_str()));
+
+        let filtered = store
+            .list_request_logs(&RequestLogFilter {
+                api_key_id: Some(key.id.clone()),
+                model: Some("openai-main/gpt-4.1".to_string()),
+                status: Some(200),
+                since: Some(current - chrono::Duration::days(1)),
+                limit: 10,
+                offset: 0,
+            })
+            .await
+            .expect("filtered logs");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].request_id, "current-request");
+
+        let audit = AuditLog {
+            id: new_id(),
+            created_at: current,
+            actor: "admin".to_string(),
+            action: "api_key.update".to_string(),
+            resource_type: "api_key".to_string(),
+            resource_id: Some(key.id.clone()),
+            before: Some(json!({"enabled": true})),
+            after: Some(json!({"enabled": false})),
+            ip: Some("127.0.0.1".to_string()),
+        };
+        store.insert_audit_log(&audit).await.expect("insert audit");
+        let audits = store.list_audit_logs(10, 0).await.expect("list audit");
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].action, "api_key.update");
+        assert_eq!(audits[0].after, audit.after);
+
+        let pruned = store.prune_observability(30).await.expect("prune");
+        assert_eq!(pruned.request_logs_deleted, 1);
+        assert_eq!(pruned.usage_records_deleted, 1);
+        assert_eq!(store.usage_summary().await.expect("summary").requests, 1);
+        assert_eq!(
+            store
+                .list_request_logs(&RequestLogFilter {
+                    limit: 10,
+                    offset: 0,
+                    ..RequestLogFilter::default()
+                })
+                .await
+                .expect("remaining logs")
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]

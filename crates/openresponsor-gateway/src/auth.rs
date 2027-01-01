@@ -14,6 +14,7 @@ use crate::GatewayState;
 pub(crate) struct AuthContext {
     pub api_key_id: Option<String>,
     pub allowed_models: Option<Vec<String>>,
+    pub api_key: Option<ApiKey>,
 }
 
 pub(crate) fn extract_client_token(headers: &HeaderMap) -> Option<String> {
@@ -62,6 +63,7 @@ pub(crate) async fn authenticate(
             return Ok(AuthContext {
                 api_key_id: None,
                 allowed_models: None,
+                api_key: None,
             });
         }
         return Err(ApiFailure::from_class(
@@ -96,9 +98,70 @@ pub(crate) async fn authenticate(
     });
 
     Ok(AuthContext {
-        api_key_id: Some(key.id),
-        allowed_models: key.allowed_models,
+        api_key_id: Some(key.id.clone()),
+        allowed_models: key.allowed_models.clone(),
+        api_key: Some(key),
     })
+}
+
+pub(crate) fn extract_admin_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(value) = headers.get("x-admin-token").and_then(|v| v.to_str().ok()) {
+        let token = value.trim();
+        if !token.is_empty() {
+            return Some(token.to_string());
+        }
+    }
+    if let Some(value) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        let trimmed = value.trim();
+        if let Some((scheme, rest)) = trimmed.split_once(' ') {
+            if scheme.eq_ignore_ascii_case("bearer") {
+                let token = rest.trim();
+                if !token.is_empty() {
+                    return Some(token.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Authenticate a control-plane (admin API / metrics) request using the admin token.
+pub(crate) async fn require_admin(
+    state: &GatewayState,
+    headers: &HeaderMap,
+) -> Result<(), ApiFailure> {
+    let protocol = IngressProtocol::OpenAiChat;
+    let Some(token) = extract_admin_token(headers) else {
+        return Err(ApiFailure::from_class(
+            protocol,
+            ErrorClass::Auth,
+            "Missing admin token. Provide 'Authorization: Bearer <admin-token>' or 'x-admin-token'.",
+        ));
+    };
+    let stored = match state.inner.store.get_setting("admin_token_hash").await {
+        Ok(Some(hash)) => hash,
+        Ok(None) => {
+            return Err(ApiFailure::internal(
+                protocol,
+                "Admin token is not configured; run `openresponsor init` first.",
+            ));
+        }
+        Err(err) => {
+            error!("failed to load admin token hash: {err}");
+            return Err(ApiFailure::internal(
+                protocol,
+                "Failed to verify admin token.",
+            ));
+        }
+    };
+    if hash_secret(&token) != stored {
+        return Err(ApiFailure::from_class(
+            protocol,
+            ErrorClass::Auth,
+            "Invalid admin token.",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_api_key(

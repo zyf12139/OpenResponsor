@@ -11,11 +11,13 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
 clap.workspace = true
 openresponsor-app.workspace = true
 openresponsor-config.workspace = true
 openresponsor-core.workspace = true
 openresponsor-gateway.workspace = true
+openresponsor-store.workspace = true
 openresponsor-usage.workspace = true
 serde.workspace = true
 serde_json.workspace = true

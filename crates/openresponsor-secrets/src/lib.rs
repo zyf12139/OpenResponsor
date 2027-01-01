@@ -59,6 +59,7 @@ impl KeyLocation {
 }
 
 /// Holds the symmetric key used to encrypt provider credentials at rest.
+#[derive(Clone)]
 pub struct Vault {
     key: [u8; 32],
 }

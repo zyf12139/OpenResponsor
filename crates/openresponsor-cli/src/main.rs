@@ -8,7 +8,11 @@ use openresponsor_app::{
     App, CreateKeyInput, SecretInput, UpdateModelInput,
 };
 use openresponsor_config::{LoadedConfig, LogFormat};
-use openresponsor_core::{ApiKey, AuthType, Model, ProviderKind, RouteTarget, RoutingStrategy};
+use openresponsor_core::{
+    ApiKey, AuditLog, AuthType, Budget, Model, ProviderKind, RequestLog, RouteTarget,
+    RoutingStrategy,
+};
+use openresponsor_store::{RequestLogFilter, UsageBreakdownRow};
 use serde::Serialize;
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -66,6 +70,49 @@ enum Command {
     Usage {
         #[command(subcommand)]
         command: UsageCommand,
+    },
+    /// Export control-plane configuration as a JSON bundle
+    Export {
+        /// Include decrypted provider credentials in the bundle (sensitive)
+        #[arg(long)]
+        include_secrets: bool,
+        /// Write the bundle to a file instead of stdout
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+    /// Import a control-plane configuration bundle (existing entries are skipped)
+    Import {
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+    },
+    /// Query recent request logs
+    Logs {
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+        #[arg(long, default_value_t = 0)]
+        offset: i64,
+        #[arg(long)]
+        api_key_id: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        status: Option<i32>,
+        /// Only show entries at or after this RFC3339 timestamp
+        #[arg(long)]
+        since: Option<String>,
+    },
+    /// Query admin audit logs
+    Audit {
+        #[arg(long, default_value_t = 100)]
+        limit: i64,
+        #[arg(long, default_value_t = 0)]
+        offset: i64,
+    },
+    /// Delete request logs and usage records older than a retention window
+    Prune {
+        /// Retention in days (default: logging.retention_days from config)
+        #[arg(long)]
+        days: Option<u32>,
     },
 }
 
@@ -256,12 +303,58 @@ enum KeyCommand {
         tpm_limit: Option<u64>,
         #[arg(long)]
         concurrency_limit: Option<u32>,
+        /// Daily cost budget in currency units (e.g. 5.00 for 5 USD)
+        #[arg(long)]
+        daily_budget: Option<f64>,
+        /// Monthly cost budget in currency units (e.g. 50.00 for 50 USD)
+        #[arg(long)]
+        monthly_budget: Option<f64>,
+        /// Expiry timestamp in RFC3339 form (e.g. 2027-01-01T00:00:00Z)
+        #[arg(long)]
+        expires_at: Option<String>,
         /// Comma-separated scopes (default: models,chat)
         #[arg(long, value_delimiter = ',')]
         scopes: Vec<String>,
     },
     /// List client API keys (without plaintext secrets)
     List,
+    /// Update limits, budgets, expiry or metadata of an API key
+    Update {
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        /// Replace allowed models (comma-separated)
+        #[arg(long, value_delimiter = ',')]
+        allowed_models: Vec<String>,
+        #[arg(long)]
+        clear_allowed_models: bool,
+        /// RPM limit; use `none` to clear
+        #[arg(long)]
+        rpm_limit: Option<String>,
+        /// TPM limit; use `none` to clear
+        #[arg(long)]
+        tpm_limit: Option<String>,
+        /// Concurrency limit; use `none` to clear
+        #[arg(long)]
+        concurrency_limit: Option<String>,
+        /// Daily cost budget in currency units
+        #[arg(long)]
+        daily_budget: Option<f64>,
+        /// Monthly cost budget in currency units
+        #[arg(long)]
+        monthly_budget: Option<f64>,
+        /// Remove daily and monthly budgets
+        #[arg(long)]
+        clear_budget: bool,
+        /// Expiry timestamp in RFC3339 form
+        #[arg(long)]
+        expires_at: Option<String>,
+        /// Remove the expiry timestamp
+        #[arg(long)]
+        clear_expires_at: bool,
+        #[arg(long)]
+        enabled: Option<bool>,
+    },
     /// Revoke an API key by id or prefix
     Revoke { id_or_prefix: String },
 }
@@ -270,6 +363,8 @@ enum KeyCommand {
 enum UsageCommand {
     /// Show total requests, tokens and cost
     Summary,
+    /// Show usage broken down by model and by API key
+    Breakdown,
 }
 
 #[tokio::main]
@@ -302,7 +397,45 @@ async fn run(cli: Cli) -> Result<i32> {
         Command::VirtualModel { command } => cmd_virtual_model(loaded, command, json).await,
         Command::Key { command } => cmd_key(loaded, command, json).await,
         Command::Usage { command } => cmd_usage(loaded, command, json).await,
+        Command::Export {
+            include_secrets,
+            output,
+        } => cmd_export(loaded, include_secrets, output, json).await,
+        Command::Import { file } => cmd_import(loaded, file, json).await,
+        Command::Logs {
+            limit,
+            offset,
+            api_key_id,
+            model,
+            status,
+            since,
+        } => {
+            cmd_logs(
+                loaded,
+                LogsArgs {
+                    limit,
+                    offset,
+                    api_key_id,
+                    model,
+                    status,
+                    since,
+                },
+                json,
+            )
+            .await
+        }
+        Command::Audit { limit, offset } => cmd_audit(loaded, limit, offset, json).await,
+        Command::Prune { days } => cmd_prune(loaded, days, json).await,
     }
+}
+
+struct LogsArgs {
+    limit: i64,
+    offset: i64,
+    api_key_id: Option<String>,
+    model: Option<String>,
+    status: Option<i32>,
+    since: Option<String>,
 }
 
 async fn cmd_init(loaded: LoadedConfig, json: bool) -> Result<i32> {
@@ -812,8 +945,20 @@ async fn cmd_key(loaded: LoadedConfig, command: KeyCommand, json: bool) -> Resul
             rpm_limit,
             tpm_limit,
             concurrency_limit,
+            daily_budget,
+            monthly_budget,
+            expires_at,
             scopes,
         } => {
+            let budget = Budget {
+                daily_cost_micros: daily_budget
+                    .map(|amount| parse_budget_micros(amount, "--daily-budget"))
+                    .transpose()?,
+                monthly_cost_micros: monthly_budget
+                    .map(|amount| parse_budget_micros(amount, "--monthly-budget"))
+                    .transpose()?,
+            };
+            let expires_at = parse_expires_at(expires_at)?;
             let created = app
                 .create_key(CreateKeyInput {
                     name,
@@ -825,6 +970,8 @@ async fn cmd_key(loaded: LoadedConfig, command: KeyCommand, json: bool) -> Resul
                     rpm_limit,
                     tpm_limit,
                     concurrency_limit,
+                    budget,
+                    expires_at,
                     scopes: if scopes.is_empty() {
                         None
                     } else {
@@ -839,6 +986,8 @@ async fn cmd_key(loaded: LoadedConfig, command: KeyCommand, json: bool) -> Resul
                     "prefix": created.api_key.key_prefix,
                     "allowed_models": created.api_key.allowed_models,
                     "scopes": created.api_key.scopes,
+                    "budget": created.api_key.budget,
+                    "expires_at": created.api_key.expires_at,
                     "api_key": created.plaintext,
                 }))?;
             } else {
@@ -857,6 +1006,69 @@ async fn cmd_key(loaded: LoadedConfig, command: KeyCommand, json: bool) -> Resul
                 println!("No API keys configured.");
             } else {
                 print_keys_table(&keys);
+            }
+        }
+        KeyCommand::Update {
+            id,
+            name,
+            allowed_models,
+            clear_allowed_models,
+            rpm_limit,
+            tpm_limit,
+            concurrency_limit,
+            daily_budget,
+            monthly_budget,
+            clear_budget,
+            expires_at,
+            clear_expires_at,
+            enabled,
+        } => {
+            let mut key = app.get_key(&id).await?;
+            if let Some(name) = name {
+                if name.trim().is_empty() {
+                    bail!("--name must not be empty");
+                }
+                key.name = name.trim().to_string();
+            }
+            if clear_allowed_models {
+                key.allowed_models = None;
+            } else if !allowed_models.is_empty() {
+                key.allowed_models = Some(allowed_models);
+            }
+            if let Some(value) = rpm_limit {
+                key.rpm_limit = parse_limit_arg::<u32>(&value, "--rpm-limit")?;
+            }
+            if let Some(value) = tpm_limit {
+                key.tpm_limit = parse_limit_arg::<u64>(&value, "--tpm-limit")?;
+            }
+            if let Some(value) = concurrency_limit {
+                key.concurrency_limit = parse_limit_arg::<u32>(&value, "--concurrency-limit")?;
+            }
+            if clear_budget {
+                key.budget = Budget::default();
+            } else {
+                if let Some(amount) = daily_budget {
+                    key.budget.daily_cost_micros =
+                        Some(parse_budget_micros(amount, "--daily-budget")?);
+                }
+                if let Some(amount) = monthly_budget {
+                    key.budget.monthly_cost_micros =
+                        Some(parse_budget_micros(amount, "--monthly-budget")?);
+                }
+            }
+            if clear_expires_at {
+                key.expires_at = None;
+            } else if let Some(value) = expires_at {
+                key.expires_at = parse_expires_at(Some(value))?;
+            }
+            if let Some(value) = enabled {
+                key.enabled = value;
+            }
+            let updated = app.update_key(&key).await?;
+            if json {
+                print_json(&updated)?;
+            } else {
+                println!("Updated API key '{}' ({}).", updated.name, updated.id);
             }
         }
         KeyCommand::Revoke { id_or_prefix } => {
@@ -897,8 +1109,241 @@ async fn cmd_usage(loaded: LoadedConfig, command: UsageCommand, json: bool) -> R
                 );
             }
         }
+        UsageCommand::Breakdown => {
+            let (by_model, by_api_key) = app.usage_breakdowns().await?;
+            if json {
+                print_json(&json!({ "by_model": by_model, "by_api_key": by_api_key }))?;
+            } else {
+                println!("By model:");
+                print_usage_breakdown_table(&by_model);
+                println!();
+                println!("By API key:");
+                print_usage_breakdown_table(&by_api_key);
+            }
+        }
     }
     Ok(0)
+}
+
+async fn cmd_export(
+    loaded: LoadedConfig,
+    include_secrets: bool,
+    output: Option<PathBuf>,
+    json: bool,
+) -> Result<i32> {
+    let app = App::open(loaded).await?;
+    let bundle = app.export_control_plane(include_secrets).await?;
+    let text = serde_json::to_string_pretty(&bundle)?;
+    if let Some(path) = output {
+        std::fs::write(&path, text)
+            .with_context(|| format!("failed to write export file {}", path.display()))?;
+        if json {
+            print_json(&json!({
+                "output": path.to_string_lossy(),
+                "include_secrets": include_secrets,
+            }))?;
+        } else {
+            println!(
+                "Exported control-plane configuration to {} (include_secrets={include_secrets}).",
+                path.display()
+            );
+            if include_secrets {
+                println!(
+                    "Warning: the export contains decrypted provider credentials; protect it."
+                );
+            }
+        }
+    } else {
+        println!("{text}");
+    }
+    Ok(0)
+}
+
+async fn cmd_import(loaded: LoadedConfig, file: PathBuf, json: bool) -> Result<i32> {
+    let text = std::fs::read_to_string(&file)
+        .with_context(|| format!("failed to read import file {}", file.display()))?;
+    let bundle: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("invalid JSON in import file {}", file.display()))?;
+    let mut app = App::open(loaded).await?;
+    let summary = app.import_control_plane(&bundle).await?;
+    if json {
+        print_json(&summary)?;
+    } else {
+        println!(
+            "Import complete: {} provider(s), {} credential(s), {} model(s), {} virtual model(s), {} route target(s) created.",
+            summary.providers_created,
+            summary.credentials_created,
+            summary.models_created,
+            summary.virtual_models_created,
+            summary.route_targets_created
+        );
+        println!(
+            "Skipped: {} existing/incomplete entry(ies); {} credential(s) without secrets; {} error(s).",
+            summary.skipped, summary.secrets_skipped, summary.errors.len()
+        );
+        for error in &summary.errors {
+            println!("  error: {error}");
+        }
+    }
+    Ok(0)
+}
+
+async fn cmd_logs(loaded: LoadedConfig, args: LogsArgs, json: bool) -> Result<i32> {
+    let since = match args.since {
+        Some(text) => Some(parse_rfc3339(&text, "--since")?),
+        None => None,
+    };
+    let filter = RequestLogFilter {
+        api_key_id: args.api_key_id,
+        model: args.model,
+        status: args.status,
+        since,
+        limit: args.limit.clamp(1, 500),
+        offset: args.offset.max(0),
+    };
+    let app = App::open(loaded).await?;
+    let logs = app.list_request_logs(&filter).await?;
+    if json {
+        print_json(&logs)?;
+    } else if logs.is_empty() {
+        println!("No request logs matched.");
+    } else {
+        print_logs_table(&logs);
+    }
+    Ok(0)
+}
+
+async fn cmd_audit(loaded: LoadedConfig, limit: i64, offset: i64, json: bool) -> Result<i32> {
+    let limit = limit.clamp(1, 500);
+    let offset = offset.max(0);
+    let app = App::open(loaded).await?;
+    let logs = app.list_audit_logs(limit, offset).await?;
+    if json {
+        print_json(&logs)?;
+    } else if logs.is_empty() {
+        println!("No audit log entries.");
+    } else {
+        print_audit_table(&logs);
+    }
+    Ok(0)
+}
+
+async fn cmd_prune(loaded: LoadedConfig, days: Option<u32>, json: bool) -> Result<i32> {
+    let retention_days = days.unwrap_or(loaded.config.logging.retention_days);
+    let app = App::open(loaded).await?;
+    let stats = app.prune_observability(retention_days).await?;
+    if json {
+        print_json(&json!({
+            "retention_days": retention_days,
+            "request_logs_deleted": stats.request_logs_deleted,
+            "usage_records_deleted": stats.usage_records_deleted,
+        }))?;
+    } else {
+        println!(
+            "Pruned records older than {retention_days} day(s): {} request log(s), {} usage record(s).",
+            stats.request_logs_deleted, stats.usage_records_deleted
+        );
+    }
+    Ok(0)
+}
+
+fn parse_budget_micros(amount: f64, flag: &str) -> Result<i64> {
+    if !amount.is_finite() || amount < 0.0 {
+        bail!("{flag} must be a non-negative finite number");
+    }
+    let micros = (amount * 1_000_000.0).round();
+    if micros > i64::MAX as f64 {
+        bail!("{flag} is too large");
+    }
+    Ok(micros as i64)
+}
+
+fn parse_limit_arg<T>(value: &str, flag: &str) -> Result<Option<T>>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("null")
+        || trimmed.eq_ignore_ascii_case("clear")
+    {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<T>()
+        .map(Some)
+        .map_err(|err| anyhow!("invalid {flag}: {err}"))
+}
+
+fn parse_rfc3339(text: &str, flag: &str) -> Result<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(text.trim())
+        .map(|parsed| parsed.with_timezone(&chrono::Utc))
+        .map_err(|err| anyhow!("invalid {flag} (expected RFC3339): {err}"))
+}
+
+fn parse_expires_at(value: Option<String>) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+    value
+        .map(|text| parse_rfc3339(&text, "--expires-at"))
+        .transpose()
+}
+
+fn print_usage_breakdown_table(rows: &[UsageBreakdownRow]) {
+    if rows.is_empty() {
+        println!("  (no usage recorded)");
+        return;
+    }
+    println!(
+        "{:<36} {:>9} {:>12} {:>12} {:>14}",
+        "KEY", "REQUESTS", "INPUT", "OUTPUT", "COST"
+    );
+    for row in rows {
+        println!(
+            "{:<36} {:>9} {:>12} {:>12} {:>14.6}",
+            row.key.as_deref().unwrap_or("-"),
+            row.requests,
+            row.input_tokens,
+            row.output_tokens,
+            row.cost_micros as f64 / 1_000_000.0
+        );
+    }
+}
+
+fn print_logs_table(logs: &[RequestLog]) {
+    println!(
+        "{:<20} {:<36} {:<6} {:<8} {:<24} {:<28} ERROR",
+        "TIME (UTC)", "REQUEST ID", "STATUS", "LATENCY", "MODEL", "RESOLVED"
+    );
+    for log in logs {
+        println!(
+            "{:<20} {:<36} {:<6} {:<8} {:<24} {:<28} {}",
+            log.created_at.format("%Y-%m-%d %H:%M:%S"),
+            log.request_id,
+            log.status,
+            format!("{}ms", log.latency_ms),
+            log.model.as_deref().unwrap_or("-"),
+            log.resolved_model.as_deref().unwrap_or("-"),
+            log.error_code.as_deref().unwrap_or("-")
+        );
+    }
+}
+
+fn print_audit_table(logs: &[AuditLog]) {
+    println!(
+        "{:<20} {:<8} {:<22} {:<14} {:<34} IP",
+        "TIME (UTC)", "ACTOR", "ACTION", "RESOURCE", "RESOURCE ID"
+    );
+    for log in logs {
+        println!(
+            "{:<20} {:<8} {:<22} {:<14} {:<34} {}",
+            log.created_at.format("%Y-%m-%d %H:%M:%S"),
+            log.actor,
+            log.action,
+            log.resource_type,
+            log.resource_id.as_deref().unwrap_or("-"),
+            log.ip.as_deref().unwrap_or("-")
+        );
+    }
 }
 
 fn print_models_table(models: &[Model]) {
@@ -945,23 +1390,49 @@ fn print_route_targets_table(targets: &[RouteTarget]) {
 
 fn print_keys_table(keys: &[ApiKey]) {
     println!(
-        "{:<38} {:<18} {:<20} {:<8} {:<8} ALLOWED MODELS",
-        "ID", "NAME", "PREFIX", "ENABLED", "RPM"
+        "{:<38} {:<16} {:<22} {:<8} {:<6} {:<8} {:<6} {:<24} ALLOWED MODELS",
+        "ID", "NAME", "PREFIX", "ENABLED", "RPM", "TPM", "CONC", "BUDGET (D/M)"
     );
     for key in keys {
         let rpm = key
             .rpm_limit
             .map(|value| value.to_string())
             .unwrap_or_else(|| "-".to_string());
+        let tpm = key
+            .tpm_limit
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let conc = key
+            .concurrency_limit
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let budget = format_budget(&key.budget);
         let allowed = key
             .allowed_models
             .as_ref()
             .map(|models| models.join(","))
             .unwrap_or_else(|| "*".to_string());
         println!(
-            "{:<38} {:<18} {:<20} {:<8} {:<8} {}",
-            key.id, key.name, key.key_prefix, key.enabled, rpm, allowed
+            "{:<38} {:<16} {:<22} {:<8} {:<6} {:<8} {:<6} {:<24} {}",
+            key.id, key.name, key.key_prefix, key.enabled, rpm, tpm, conc, budget, allowed
         );
+    }
+}
+
+fn format_budget(budget: &Budget) -> String {
+    if budget.is_unlimited() {
+        return "-".to_string();
+    }
+    let format_amount =
+        |value: Option<i64>| value.map(|micros| format!("{:.2}", micros as f64 / 1_000_000.0));
+    match (
+        format_amount(budget.daily_cost_micros),
+        format_amount(budget.monthly_cost_micros),
+    ) {
+        (Some(daily), Some(monthly)) => format!("{daily}/{monthly}"),
+        (Some(daily), None) => format!("{daily}/-"),
+        (None, Some(monthly)) => format!("-/{monthly}"),
+        (None, None) => "-".to_string(),
     }
 }
 

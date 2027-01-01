@@ -6,6 +6,9 @@ use chrono::{DateTime, Utc};
 use openresponsor_core::{Credential, ErrorClass, RoutingStrategy};
 use rand::Rng;
 
+mod limits;
+pub use limits::{RateLimiter, TpmReservation};
+
 const AUTH_COOLDOWN_SECS: u64 = 60;
 const DEFAULT_RATE_LIMIT_COOLDOWN_SECS: u64 = 30;
 const MAX_RATE_LIMIT_COOLDOWN_SECS: u64 = 300;
@@ -258,6 +261,18 @@ impl RoutingState {
             .and_then(|breaker| breaker.open_until)
             .map(|until| until > now)
             .unwrap_or(false)
+    }
+
+    /// Number of targets whose circuit breaker is currently open.
+    pub fn open_count(&self, now: DateTime<Utc>) -> usize {
+        let breakers = self
+            .breakers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        breakers
+            .values()
+            .filter(|breaker| breaker.open_until.map(|until| until > now).unwrap_or(false))
+            .count()
     }
 }
 

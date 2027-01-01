@@ -19,6 +19,7 @@ pub fn error_response(class: ErrorClass, message: impl AsRef<str>) -> (u16, Valu
     let (status, error_type) = match class {
         ErrorClass::Auth => (401, "authentication_error"),
         ErrorClass::RateLimit => (429, "rate_limit_error"),
+        ErrorClass::Quota => (429, "rate_limit_error"),
         ErrorClass::Timeout => (504, "api_error"),
         ErrorClass::BadRequest => (400, "invalid_request_error"),
         ErrorClass::ContextLength => (400, "invalid_request_error"),
