@@ -264,4 +264,29 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].data, "\n");
     }
+
+    #[test]
+    fn every_two_chunk_partition_decodes_the_same_event() {
+        let payload = b"id: 7\r\nevent: message\r\ndata: hello\r\ndata: world\r\n\r\n";
+        let expected = feed_all(&mut SseParser::new(), &[payload]);
+        for split in 0..=payload.len() {
+            let mut parser = SseParser::new();
+            let events = feed_all(&mut parser, &[&payload[..split], &payload[split..]]);
+            assert_eq!(events, expected, "split at byte {split}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_utf8_and_oversized_unterminated_lines() {
+        let mut parser = SseParser::new();
+        assert_eq!(parser.feed(b"data: \xff\n"), Err(SseError::InvalidUtf8));
+
+        let mut parser = SseParser::with_limit(10);
+        assert_eq!(
+            parser.feed(b"data: abc"),
+            Ok(Vec::new()),
+            "the line is still below the limit"
+        );
+        assert_eq!(parser.feed(b"def"), Err(SseError::EventTooLarge(10)));
+    }
 }

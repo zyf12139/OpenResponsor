@@ -374,6 +374,20 @@ pub fn hash_secret(secret: &str) -> String {
     hex::encode(Sha256::digest(secret.as_bytes()))
 }
 
+/// Compare two already-hashed secrets without returning early on content mismatch.
+pub fn constant_time_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    let mut difference = u8::from(left.len() != right.len());
+    let length = left.len().max(right.len());
+    for index in 0..length {
+        let left_byte = left.get(index).copied().unwrap_or(0);
+        let right_byte = right.get(index).copied().unwrap_or(0);
+        difference |= left_byte ^ right_byte;
+    }
+    difference == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,5 +454,12 @@ mod tests {
         assert!(generated.prefix.len() < generated.plaintext.len());
         assert_eq!(generated.hash, hash_secret(&generated.plaintext));
         assert_ne!(generate_api_key().plaintext, generated.plaintext);
+    }
+
+    #[test]
+    fn constant_time_eq_checks_content_and_length() {
+        assert!(constant_time_eq("abcd", "abcd"));
+        assert!(!constant_time_eq("abcd", "abce"));
+        assert!(!constant_time_eq("abcd", "abc"));
     }
 }

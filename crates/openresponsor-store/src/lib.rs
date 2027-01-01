@@ -306,12 +306,13 @@ impl Store {
         last_error: Option<&str>,
         touch_used: bool,
     ) -> Result<(), StoreError> {
+        let sanitized_error = last_error.map(openresponsor_core::sanitize_credential_error);
         let now = now();
         if touch_used {
             sqlx::query(
                 "UPDATE credentials SET last_error = ?, last_used_at = ?, updated_at = ? WHERE id = ?",
             )
-            .bind(last_error)
+            .bind(sanitized_error.as_deref())
             .bind(now)
             .bind(now)
             .bind(id)
@@ -319,7 +320,7 @@ impl Store {
             .await?;
         } else {
             sqlx::query("UPDATE credentials SET last_error = ?, updated_at = ? WHERE id = ?")
-                .bind(last_error)
+                .bind(sanitized_error.as_deref())
                 .bind(now)
                 .bind(id)
                 .execute(&self.pool)

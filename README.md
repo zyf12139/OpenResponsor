@@ -590,13 +590,13 @@ enabled = true
 - 控制面 JSON 导出/导入与 Prometheus 指标端点
 - 内嵌管理 Web UI 静态壳、仪表盘、首次向导、Provider 测试/同步/启停、凭据添加/删除与控制项编辑、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 创建/编辑/吊销、用量/日志/审计、控制面导出/导入、观测数据清理、运行配置摘要与 admin token 连接状态提示
 - CLI、Mock 上游（OpenAI + Anthropic + Gemini 协议）、单元测试与端到端集成测试
+- M6 输入边界与凭据错误脱敏：请求 JSON 大小/嵌套深度限制、Admin 数值溢出拒绝、Provider 自定义敏感 header 脱敏、SSE 分块回归测试和客户端取消资源回收覆盖
 
 尚未实现（M5 后续切片及 M6+）：
 
 - 桌面端
 - Responses 的更完整状态语义、图像输入与更完整的工具事件语义
 - 更完整的 Azure 专属能力发现与资源级 deployment 管理
-- 模型内置价格目录、后台自动清理任务
 - 更复杂的路由条件（按请求参数/上下文窗口选择目标）与参数级策略
 
 设计细节与里程碑计划见会话规划文件 `plan.md`（不在仓库中）。
@@ -607,6 +607,8 @@ enabled = true
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+# 运行本地短时解析/转换/路由基准（不启动服务）
+cargo run --release -p openresponsor-gateway --example m6_bench -- 10000
 ```
 
 需要 Rust stable（建议 1.80+）。测试使用本地 Mock 上游（`openresponsor-testkit`，同时模拟 OpenAI 与 Anthropic 协议），不访问外网。

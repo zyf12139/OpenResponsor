@@ -11,8 +11,9 @@ use openresponsor_app::{
     CreateKeyInput, SecretInput, UpdateModelInput, UpdateVirtualModelInput,
 };
 use openresponsor_core::{
-    new_id, now, ApiKey, AuditLog, AuthType, Budget, Credential, ErrorClass, Provider,
-    ProviderKind, RoutingStrategy,
+    json_exceeds_nesting_depth, new_id, now, sanitize_credential_error, ApiKey, AuditLog, AuthType,
+    Budget, Credential, ErrorClass, Provider, ProviderKind, RoutingStrategy,
+    MAX_JSON_NESTING_DEPTH,
 };
 use openresponsor_provider::ProviderError;
 use openresponsor_store::RequestLogFilter;
@@ -55,7 +56,7 @@ fn app_failure(err: AppError) -> ApiFailure {
             502,
             "server_error",
             "upstream_error",
-            format!("upstream HTTP {status}: {message}"),
+            sanitize_credential_error(&format!("upstream HTTP {status}: {message}")),
         ),
         AppError::Provider(err) => ApiFailure::custom(
             PROTOCOL,
@@ -76,8 +77,14 @@ async fn read_json(state: &GatewayState, body: axum::body::Body) -> Result<Value
     if bytes.is_empty() {
         return Ok(json!({}));
     }
-    serde_json::from_slice(&bytes)
-        .map_err(|err| bad_request(format!("Invalid JSON request body: {err}")))
+    let value = serde_json::from_slice(&bytes)
+        .map_err(|err| bad_request(format!("Invalid JSON request body: {err}")))?;
+    if json_exceeds_nesting_depth(&value, MAX_JSON_NESTING_DEPTH) {
+        return Err(bad_request(format!(
+            "JSON request body exceeds the maximum nesting depth of {MAX_JSON_NESTING_DEPTH}."
+        )));
+    }
+    Ok(value)
 }
 
 async fn write_audit(
@@ -112,9 +119,35 @@ fn credential_view(credential: &Credential) -> Value {
         "enabled": credential.enabled,
         "expires_at": credential.expires_at,
         "last_used_at": credential.last_used_at,
-        "last_error": credential.last_error,
+        "last_error": credential
+            .last_error
+            .as_deref()
+            .map(sanitize_credential_error),
         "created_at": credential.created_at,
     })
+}
+
+fn redact_provider_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let normalized = name.to_ascii_lowercase();
+            let value = if normalized.contains("authorization")
+                || normalized.contains("api-key")
+                || normalized.contains("apikey")
+                || normalized.contains("token")
+                || normalized.contains("secret")
+                || normalized.contains("password")
+                || normalized == "cookie"
+                || normalized == "set-cookie"
+            {
+                "[REDACTED]".to_string()
+            } else {
+                value.clone()
+            };
+            (name.clone(), value)
+        })
+        .collect()
 }
 
 fn provider_view(provider: &Provider, credentials: &[Credential]) -> Value {
@@ -126,7 +159,7 @@ fn provider_view(provider: &Provider, credentials: &[Credential]) -> Value {
         "base_url": provider.base_url,
         "auth_type": provider.auth_type.as_str(),
         "auth_header": provider.auth_header,
-        "headers": provider.settings.headers,
+        "headers": redact_provider_headers(&provider.settings.headers),
         "api_version": provider.settings.api_version,
         "enabled": provider.enabled,
         "created_at": provider.created_at,
@@ -188,6 +221,17 @@ fn opt_u32(body: &Value, key: &str) -> Result<Option<u32>, ApiFailure> {
             .and_then(|number| u32::try_from(number).ok())
             .map(Some)
             .ok_or_else(|| bad_request(format!("'{key}' must be a non-negative integer."))),
+    }
+}
+
+fn opt_i32(body: &Value, key: &str) -> Result<Option<i32>, ApiFailure> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_i64()
+            .and_then(|number| i32::try_from(number).ok())
+            .map(Some)
+            .ok_or_else(|| bad_request(format!("'{key}' must be an integer."))),
     }
 }
 
@@ -414,10 +458,11 @@ pub(crate) async fn create_provider(
                 .and_then(Value::as_str)
                 .unwrap_or("default")
                 .to_string();
-            let priority = credential
-                .get("priority")
-                .and_then(Value::as_i64)
-                .unwrap_or(1) as i32;
+            let priority = match opt_i32(credential, "priority") {
+                Ok(Some(priority)) => priority,
+                Ok(None) => 1,
+                Err(failure) => return failure.into_response(),
+            };
             match credential.get("secret").and_then(Value::as_str) {
                 Some(secret) if !secret.is_empty() => Some(SecretInput {
                     label,
@@ -576,10 +621,11 @@ pub(crate) async fn add_credential(
         Ok(value) => value,
         Err(failure) => return failure.into_response(),
     };
-    let priority = payload
-        .get("priority")
-        .and_then(Value::as_i64)
-        .unwrap_or(100) as i32;
+    let priority = match opt_i32(&payload, "priority") {
+        Ok(Some(priority)) => priority,
+        Ok(None) => 100,
+        Err(failure) => return failure.into_response(),
+    };
     match app
         .add_credential(&provider, &label, &secret, priority)
         .await
@@ -1292,7 +1338,11 @@ pub(crate) async fn add_route_target(
         Ok(value) => value,
         Err(failure) => return failure.into_response(),
     };
-    let priority = payload.get("priority").and_then(Value::as_i64).unwrap_or(1) as i32;
+    let priority = match opt_i32(&payload, "priority") {
+        Ok(Some(priority)) => priority,
+        Ok(None) => 1,
+        Err(failure) => return failure.into_response(),
+    };
     let weight = match opt_u32(&payload, "weight") {
         Ok(Some(weight)) => weight,
         Ok(None) => 1,
@@ -1368,10 +1418,10 @@ pub(crate) async fn update_route_target(
         Err(failure) => return failure.into_response(),
     };
     let app = app(&state);
-    let priority = payload
-        .get("priority")
-        .and_then(Value::as_i64)
-        .map(|v| v as i32);
+    let priority = match opt_i32(&payload, "priority") {
+        Ok(value) => value,
+        Err(failure) => return failure.into_response(),
+    };
     let weight = match opt_u32(&payload, "weight") {
         Ok(value) => value,
         Err(failure) => return failure.into_response(),

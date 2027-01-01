@@ -4054,6 +4054,170 @@ async fn admin_management_actions_cover_provider_model_routing_and_keys() {
 }
 
 #[tokio::test]
+async fn admin_rejects_priority_overflow_and_redacts_provider_headers() {
+    let harness = Harness::start().await;
+    harness.set_admin_token("admin-hardening-token").await;
+    let client = harness.client();
+    let admin = "admin-hardening-token";
+
+    let response = client
+        .post(format!("{}/api/v1/providers", harness.base_url))
+        .header("x-admin-token", admin)
+        .json(&json!({
+            "name": "redaction-mock",
+            "kind": "openai-compatible",
+            "base_url": format!("{}/v1", harness.mock.base_url()),
+            "headers": {
+                "Authorization": "Bearer provider-secret",
+                "http-referer": "https://example.test"
+            },
+            "credential": {
+                "label": "primary",
+                "secret": "sk-provider",
+                "priority": 1
+            }
+        }))
+        .send()
+        .await
+        .expect("create redaction provider");
+    assert_eq!(response.status(), 201);
+    let provider: Value = response.json().await.expect("redaction provider response");
+    assert_eq!(provider["headers"]["Authorization"], "[REDACTED]");
+    assert_eq!(provider["headers"]["http-referer"], "https://example.test");
+
+    let response = client
+        .post(format!(
+            "{}/api/v1/providers/redaction-mock/credentials",
+            harness.base_url
+        ))
+        .header("x-admin-token", admin)
+        .json(&json!({
+            "label": "overflow",
+            "secret": "sk-overflow",
+            "priority": i64::MAX
+        }))
+        .send()
+        .await
+        .expect("overflow credential request");
+    assert_eq!(response.status(), 400);
+
+    let response = client
+        .post(format!("{}/api/v1/models", harness.base_url))
+        .header("x-admin-token", admin)
+        .json(&json!({
+            "provider": "redaction-mock",
+            "upstream_id": "route-model"
+        }))
+        .send()
+        .await
+        .expect("create route model");
+    assert_eq!(response.status(), 201);
+
+    let response = client
+        .post(format!("{}/api/v1/virtual-models", harness.base_url))
+        .header("x-admin-token", admin)
+        .json(&json!({ "name": "overflow-route" }))
+        .send()
+        .await
+        .expect("create overflow route");
+    assert_eq!(response.status(), 201);
+
+    let response = client
+        .post(format!(
+            "{}/api/v1/virtual-models/overflow-route/targets",
+            harness.base_url
+        ))
+        .header("x-admin-token", admin)
+        .json(&json!({
+            "model": "redaction-mock/route-model",
+            "priority": i64::MAX
+        }))
+        .send()
+        .await
+        .expect("overflow route target request");
+    assert_eq!(response.status(), 400);
+
+    let response = client
+        .get(format!("{}/api/v1/audit", harness.base_url))
+        .header("x-admin-token", admin)
+        .send()
+        .await
+        .expect("audit list");
+    assert_eq!(response.status(), 200);
+    let audit_text = response.text().await.expect("audit response text");
+    assert!(!audit_text.contains("provider-secret"));
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn proxy_rejects_excessive_json_nesting_before_routing() {
+    let harness = Harness::start().await;
+    let (_provider, _) = harness.seed_openai_provider(&["sk-test"], None).await;
+    let (key, _) = harness.create_key(None).await;
+    let mut nested = json!({ "model": "mock/mock-model" });
+    for _ in 0..(openresponsor_core::MAX_JSON_NESTING_DEPTH + 1) {
+        nested = json!({ "nested": nested });
+    }
+
+    let response = harness
+        .client()
+        .post(format!("{}/v1/chat/completions", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&nested)
+        .send()
+        .await
+        .expect("nested request");
+    assert_eq!(response.status(), 400);
+    let body: Value = response.json().await.expect("nested error");
+    assert!(body["error"]["message"]
+        .as_str()
+        .expect("nested error message")
+        .contains("maximum nesting depth"));
+    assert_eq!(harness.mock.request_count(), 0);
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn upstream_total_timeout_returns_promptly_and_sanitizes_credential_status() {
+    let mut config = BootstrapConfig::default();
+    config.server.upstream_total_timeout_secs = 1;
+    let harness = Harness::start_with_config(config).await;
+    harness.mock.set_response_delay(1_500);
+    let (provider, _) = harness.seed_openai_provider(&["sk-timeout"], None).await;
+    let (key, _) = harness.create_key(None).await;
+
+    let response = tokio::time::timeout(
+        Duration::from_secs(4),
+        post_chat(
+            &harness.client(),
+            &harness.base_url,
+            &key,
+            &json!({
+                "model": "mock/mock-model",
+                "messages": [{"role": "user", "content": "timeout"}]
+            }),
+        ),
+    )
+    .await
+    .expect("gateway should enforce upstream timeout");
+    assert_eq!(response.status(), 504);
+
+    let credentials = harness
+        .store
+        .list_credentials_by_provider(&provider.id)
+        .await
+        .expect("timeout credentials");
+    assert_eq!(
+        credentials[0].last_error.as_deref(),
+        Some("upstream transport failure")
+    );
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn admin_model_catalog_apply_and_probe_are_local_and_manual_safe() {
     let harness = Harness::start().await;
     harness.set_admin_token("admin-catalog-token").await;

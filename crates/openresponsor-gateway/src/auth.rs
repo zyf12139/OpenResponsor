@@ -4,7 +4,7 @@ use axum::extract::ConnectInfo;
 use axum::http::header::AUTHORIZATION;
 use axum::http::{Extensions, HeaderMap};
 use openresponsor_core::{now, ApiKey, ErrorClass};
-use openresponsor_secrets::hash_secret;
+use openresponsor_secrets::{constant_time_eq, hash_secret};
 use tracing::error;
 
 use crate::errors::{ApiFailure, IngressProtocol};
@@ -154,7 +154,7 @@ pub(crate) async fn require_admin(
             ));
         }
     };
-    if hash_secret(&token) != stored {
+    if !constant_time_eq(&hash_secret(&token), &stored) {
         return Err(ApiFailure::from_class(
             protocol,
             ErrorClass::Auth,

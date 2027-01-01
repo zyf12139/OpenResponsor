@@ -8,8 +8,8 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::Response;
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 use openresponsor_core::{
-    new_id, now, AuthType, Credential, ErrorClass, Model, Provider, RequestLog, RouteTarget,
-    TokenUsage, UsageRecord,
+    json_exceeds_nesting_depth, new_id, now, AuthType, Credential, ErrorClass, Model, Provider,
+    RequestLog, RouteTarget, TokenUsage, UsageRecord, MAX_JSON_NESTING_DEPTH,
 };
 use openresponsor_protocol::{
     anthropic, audio, convert, embeddings, images, openai, speech, AnthropicPassthroughTracker,
@@ -189,6 +189,23 @@ fn apply_trace_headers(response: &mut Response, model_id: &str, provider_name: &
             .headers_mut()
             .insert("x-openresponsor-provider", value);
     }
+}
+
+fn parse_json_request(bytes: &[u8]) -> Result<Value, String> {
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|err| format!("Invalid JSON request body: {err}."))?;
+    if json_exceeds_nesting_depth(&value, MAX_JSON_NESTING_DEPTH) {
+        return Err(format!(
+            "JSON request body exceeds the maximum nesting depth of {MAX_JSON_NESTING_DEPTH}."
+        ));
+    }
+    Ok(value)
+}
+
+fn safe_upstream_failure_detail(class: ErrorClass, upstream_status: Option<i32>) -> String {
+    upstream_status
+        .map(|status| format!("upstream HTTP {status}"))
+        .unwrap_or_else(|| class.as_str().to_string())
 }
 
 async fn record_failure(
@@ -1999,14 +2016,10 @@ async fn handle_proxy(
     };
     ctx.bytes_in = bytes.len() as i64;
 
-    let request_json: Value = match serde_json::from_slice(&bytes) {
+    let request_json: Value = match parse_json_request(&bytes) {
         Ok(value) => value,
-        Err(err) => {
-            let failure = ApiFailure::from_class(
-                protocol,
-                ErrorClass::BadRequest,
-                format!("Invalid JSON request body: {err}."),
-            );
+        Err(message) => {
+            let failure = ApiFailure::from_class(protocol, ErrorClass::BadRequest, message);
             record_failure(
                 &state,
                 &ctx,
@@ -3052,7 +3065,7 @@ async fn handle_proxy(
         }
     }
 
-    let Some((class, message, upstream_status)) = last_failure else {
+    let Some((class, _message, upstream_status)) = last_failure else {
         let failure = if decrypt_failures > 0 {
             ApiFailure::internal(
                 protocol,
@@ -3079,19 +3092,20 @@ async fn handle_proxy(
         return failure.into_response();
     };
 
+    let detail = safe_upstream_failure_detail(class, upstream_status);
     let failure = if class == ErrorClass::Auth {
         ApiFailure::custom(
             protocol,
             502,
             "server_error",
             "upstream_auth_failed",
-            format!("Provider rejected all configured credentials: {message}"),
+            format!("Provider rejected all configured credentials ({detail})."),
         )
     } else {
         ApiFailure::from_class(
             protocol,
             class,
-            format!("Upstream request failed after {total_attempts} attempt(s): {message}"),
+            format!("Upstream request failed after {total_attempts} attempt(s) ({detail})."),
         )
     };
     record_failure(
@@ -3188,14 +3202,10 @@ async fn handle_embeddings(state: GatewayState, request: Request) -> Response {
     };
     ctx.bytes_in = bytes.len() as i64;
 
-    let request_json: Value = match serde_json::from_slice(&bytes) {
+    let request_json: Value = match parse_json_request(&bytes) {
         Ok(value) => value,
-        Err(err) => {
-            let failure = ApiFailure::from_class(
-                protocol,
-                ErrorClass::BadRequest,
-                format!("Invalid JSON request body: {err}."),
-            );
+        Err(message) => {
+            let failure = ApiFailure::from_class(protocol, ErrorClass::BadRequest, message);
             record_failure(
                 &state,
                 &ctx,
@@ -3678,7 +3688,7 @@ async fn handle_embeddings(state: GatewayState, request: Request) -> Response {
         }
     }
 
-    let Some((class, message, upstream_status)) = last_failure else {
+    let Some((class, _message, upstream_status)) = last_failure else {
         let failure = if decrypt_failures > 0 {
             ApiFailure::internal(
                 protocol,
@@ -3705,19 +3715,20 @@ async fn handle_embeddings(state: GatewayState, request: Request) -> Response {
         return failure.into_response();
     };
 
+    let detail = safe_upstream_failure_detail(class, upstream_status);
     let failure = if class == ErrorClass::Auth {
         ApiFailure::custom(
             protocol,
             502,
             "server_error",
             "upstream_auth_failed",
-            format!("Provider rejected all configured credentials: {message}"),
+            format!("Provider rejected all configured credentials ({detail})."),
         )
     } else {
         ApiFailure::from_class(
             protocol,
             class,
-            format!("Upstream request failed after {total_attempts} attempt(s): {message}"),
+            format!("Upstream request failed after {total_attempts} attempt(s) ({detail})."),
         )
     };
     record_failure(
@@ -3814,14 +3825,10 @@ async fn handle_images(state: GatewayState, request: Request) -> Response {
     };
     ctx.bytes_in = bytes.len() as i64;
 
-    let request_json: Value = match serde_json::from_slice(&bytes) {
+    let request_json: Value = match parse_json_request(&bytes) {
         Ok(value) => value,
-        Err(err) => {
-            let failure = ApiFailure::from_class(
-                protocol,
-                ErrorClass::BadRequest,
-                format!("Invalid JSON request body: {err}."),
-            );
+        Err(message) => {
+            let failure = ApiFailure::from_class(protocol, ErrorClass::BadRequest, message);
             record_failure(
                 &state,
                 &ctx,
@@ -4299,7 +4306,7 @@ async fn handle_images(state: GatewayState, request: Request) -> Response {
         }
     }
 
-    let Some((class, message, upstream_status)) = last_failure else {
+    let Some((class, _message, upstream_status)) = last_failure else {
         let failure = if decrypt_failures > 0 {
             ApiFailure::internal(
                 protocol,
@@ -4326,19 +4333,20 @@ async fn handle_images(state: GatewayState, request: Request) -> Response {
         return failure.into_response();
     };
 
+    let detail = safe_upstream_failure_detail(class, upstream_status);
     let failure = if class == ErrorClass::Auth {
         ApiFailure::custom(
             protocol,
             502,
             "server_error",
             "upstream_auth_failed",
-            format!("Provider rejected all configured credentials: {message}"),
+            format!("Provider rejected all configured credentials ({detail})."),
         )
     } else {
         ApiFailure::from_class(
             protocol,
             class,
-            format!("Upstream request failed after {total_attempts} attempt(s): {message}"),
+            format!("Upstream request failed after {total_attempts} attempt(s) ({detail})."),
         )
     };
     record_failure(
@@ -5127,7 +5135,7 @@ async fn handle_audio_transcriptions(state: GatewayState, request: Request) -> R
         }
     }
 
-    let Some((class, message, upstream_status)) = last_failure else {
+    let Some((class, _message, upstream_status)) = last_failure else {
         let failure = if decrypt_failures > 0 {
             ApiFailure::internal(
                 protocol,
@@ -5145,19 +5153,20 @@ async fn handle_audio_transcriptions(state: GatewayState, request: Request) -> R
         return audio_failure(&state, &ctx, failure).await;
     };
 
+    let detail = safe_upstream_failure_detail(class, upstream_status);
     let failure = if class == ErrorClass::Auth {
         ApiFailure::custom(
             protocol,
             502,
             "server_error",
             "upstream_auth_failed",
-            format!("Provider rejected all configured credentials: {message}"),
+            format!("Provider rejected all configured credentials ({detail})."),
         )
     } else {
         ApiFailure::from_class(
             protocol,
             class,
-            format!("Upstream request failed after {total_attempts} attempt(s): {message}"),
+            format!("Upstream request failed after {total_attempts} attempt(s) ({detail})."),
         )
     };
     record_failure(
@@ -5249,17 +5258,13 @@ async fn handle_audio_speech(state: GatewayState, request: Request) -> Response 
     };
     ctx.bytes_in = bytes.len() as i64;
 
-    let request_json: Value = match serde_json::from_slice(&bytes) {
+    let request_json: Value = match parse_json_request(&bytes) {
         Ok(value) => value,
-        Err(err) => {
+        Err(message) => {
             return audio_failure(
                 &state,
                 &ctx,
-                ApiFailure::from_class(
-                    protocol,
-                    ErrorClass::BadRequest,
-                    format!("Invalid JSON request body: {err}."),
-                ),
+                ApiFailure::from_class(protocol, ErrorClass::BadRequest, message),
             )
             .await;
         }
@@ -5676,7 +5681,7 @@ async fn handle_audio_speech(state: GatewayState, request: Request) -> Response 
         }
     }
 
-    let Some((class, message, upstream_status)) = last_failure else {
+    let Some((class, _message, upstream_status)) = last_failure else {
         let failure = if decrypt_failures > 0 {
             ApiFailure::internal(
                 protocol,
@@ -5694,19 +5699,20 @@ async fn handle_audio_speech(state: GatewayState, request: Request) -> Response 
         return audio_failure(&state, &ctx, failure).await;
     };
 
+    let detail = safe_upstream_failure_detail(class, upstream_status);
     let failure = if class == ErrorClass::Auth {
         ApiFailure::custom(
             protocol,
             502,
             "server_error",
             "upstream_auth_failed",
-            format!("Provider rejected all configured credentials: {message}"),
+            format!("Provider rejected all configured credentials ({detail})."),
         )
     } else {
         ApiFailure::from_class(
             protocol,
             class,
-            format!("Upstream request failed after {total_attempts} attempt(s): {message}"),
+            format!("Upstream request failed after {total_attempts} attempt(s) ({detail})."),
         )
     };
     record_failure(

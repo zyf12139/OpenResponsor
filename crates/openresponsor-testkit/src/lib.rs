@@ -32,6 +32,7 @@ struct MockConfig {
     model_errors: HashMap<String, (u16, Value)>,
     chat_tool_call: Option<(String, String, String)>,
     chat_reasoning: Option<String>,
+    response_delay_ms: u64,
     stream_chunk_size: usize,
     stream_delay_ms: u64,
 }
@@ -44,6 +45,7 @@ impl Default for MockConfig {
             model_errors: HashMap::new(),
             chat_tool_call: None,
             chat_reasoning: None,
+            response_delay_ms: 0,
             stream_chunk_size: 7,
             stream_delay_ms: 2,
         }
@@ -183,6 +185,14 @@ impl MockUpstream {
         let mut config = self.inner.config.lock().expect("mock config lock");
         config.chat_tool_call = None;
         config.chat_reasoning = None;
+    }
+
+    pub fn set_response_delay(&self, delay_ms: u64) {
+        self.inner
+            .config
+            .lock()
+            .expect("mock config lock")
+            .response_delay_ms = delay_ms;
     }
 
     pub fn set_stream_timing(&self, chunk_size: usize, delay_ms: u64) {
@@ -850,6 +860,9 @@ async fn chat_handler(
         .to_string();
     if let Some((status, body)) = config.model_errors.get(&model) {
         return json_response(*status, body.clone());
+    }
+    if config.response_delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(config.response_delay_ms)).await;
     }
     let streaming = body_json
         .get("stream")
