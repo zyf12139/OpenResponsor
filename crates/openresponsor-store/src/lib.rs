@@ -487,6 +487,25 @@ impl Store {
         Ok(result.rows_affected() > 0)
     }
 
+    pub async fn update_virtual_model(&self, model: &VirtualModel) -> Result<bool, StoreError> {
+        let metadata_json = serde_json::to_string(&model.metadata)?;
+        let result = sqlx::query(
+            "UPDATE virtual_models
+             SET display_name = ?, description = ?, strategy = ?, enabled = ?, metadata_json = ?, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(&model.display_name)
+        .bind(&model.description)
+        .bind(model.strategy.as_str())
+        .bind(model.enabled)
+        .bind(metadata_json)
+        .bind(now())
+        .bind(&model.id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn set_virtual_model_enabled(
         &self,
         id: &str,

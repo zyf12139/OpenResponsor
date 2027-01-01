@@ -1703,6 +1703,258 @@ async fn embedded_web_ui_is_served_and_can_be_disabled() {
 }
 
 #[tokio::test]
+async fn admin_management_actions_cover_provider_model_routing_and_keys() {
+    let harness = Harness::start().await;
+    harness.set_admin_token("admin-secret").await;
+    let client = harness.client();
+    let admin = "admin-secret";
+    let base_url = format!("{}/v1", harness.mock.base_url());
+
+    let response = client
+        .post(format!("{}/api/v1/providers", harness.base_url))
+        .header("x-admin-token", admin)
+        .json(&json!({
+            "name": "managed-mock",
+            "kind": "openai-compatible",
+            "base_url": base_url,
+            "credential": {
+                "label": "primary",
+                "secret": "sk-primary",
+                "priority": 1
+            }
+        }))
+        .send()
+        .await
+        .expect("create managed provider");
+    assert_eq!(response.status(), 201);
+    let provider: Value = response.json().await.expect("provider response");
+    let primary_credential_id = provider["credentials"][0]["id"]
+        .as_str()
+        .expect("primary credential id")
+        .to_string();
+
+    let response = client
+        .post(format!(
+            "{}/api/v1/providers/managed-mock/credentials",
+            harness.base_url
+        ))
+        .header("x-admin-token", admin)
+        .json(&json!({
+            "label": "backup",
+            "secret": "sk-backup",
+            "priority": 2
+        }))
+        .send()
+        .await
+        .expect("add backup credential");
+    assert_eq!(response.status(), 201);
+    let backup: Value = response.json().await.expect("backup credential response");
+    let backup_id = backup["id"].as_str().expect("backup credential id");
+
+    let response = client
+        .post(format!(
+            "{}/api/v1/providers/managed-mock/test",
+            harness.base_url
+        ))
+        .header("x-admin-token", admin)
+        .send()
+        .await
+        .expect("test managed provider");
+    assert_eq!(response.status(), 200);
+    let tested: Value = response.json().await.expect("provider test response");
+    assert_eq!(tested["ok"], true);
+    assert!(!tested["models"]
+        .as_array()
+        .expect("tested models")
+        .is_empty());
+
+    let response = client
+        .post(format!(
+            "{}/api/v1/providers/managed-mock/sync",
+            harness.base_url
+        ))
+        .header("x-admin-token", admin)
+        .send()
+        .await
+        .expect("sync managed provider");
+    assert_eq!(response.status(), 200);
+    let synced: Value = response.json().await.expect("provider sync response");
+    assert!(synced["results"][0]["stored"].as_u64().unwrap_or(0) > 0);
+
+    let response = client
+        .delete(format!(
+            "{}/api/v1/providers/managed-mock/credentials/{}",
+            harness.base_url, backup_id
+        ))
+        .header("x-admin-token", admin)
+        .send()
+        .await
+        .expect("delete backup credential");
+    assert_eq!(response.status(), 200);
+
+    let response = client
+        .post(format!("{}/api/v1/models", harness.base_url))
+        .header("x-admin-token", admin)
+        .json(&json!({
+            "provider": "managed-mock",
+            "upstream_id": "manual-model",
+            "input_price": 1.0,
+            "output_price": 2.0
+        }))
+        .send()
+        .await
+        .expect("create managed model");
+    assert_eq!(response.status(), 201);
+
+    let response = client
+        .patch(format!(
+            "{}/api/v1/models/managed-mock%2Fmanual-model",
+            harness.base_url
+        ))
+        .header("x-admin-token", admin)
+        .json(&json!({
+            "display_name": "Managed model",
+            "enabled": false,
+            "tools": false,
+            "context_window": 4096
+        }))
+        .send()
+        .await
+        .expect("update managed model");
+    assert_eq!(response.status(), 200);
+    let model: Value = response.json().await.expect("model update response");
+    assert_eq!(model["display_name"], "Managed model");
+    assert_eq!(model["enabled"], false);
+    assert_eq!(model["context_window"], 4096);
+
+    let response = client
+        .post(format!("{}/api/v1/virtual-models", harness.base_url))
+        .header("x-admin-token", admin)
+        .json(&json!({
+            "name": "managed-route",
+            "strategy": "failover"
+        }))
+        .send()
+        .await
+        .expect("create managed virtual model");
+    assert_eq!(response.status(), 201);
+
+    let response = client
+        .patch(format!(
+            "{}/api/v1/virtual-models/managed-route",
+            harness.base_url
+        ))
+        .header("x-admin-token", admin)
+        .json(&json!({
+            "strategy": "weighted",
+            "enabled": false,
+            "description": "Updated route"
+        }))
+        .send()
+        .await
+        .expect("update managed virtual model");
+    assert_eq!(response.status(), 200);
+    let virtual_model: Value = response
+        .json()
+        .await
+        .expect("virtual model update response");
+    assert_eq!(virtual_model["strategy"], "weighted");
+    assert_eq!(virtual_model["enabled"], false);
+
+    let response = client
+        .post(format!(
+            "{}/api/v1/virtual-models/managed-route/targets",
+            harness.base_url
+        ))
+        .header("x-admin-token", admin)
+        .json(&json!({
+            "model": "managed-mock/manual-model",
+            "priority": 1,
+            "weight": 2
+        }))
+        .send()
+        .await
+        .expect("add managed route target");
+    assert_eq!(response.status(), 201);
+    let target: Value = response.json().await.expect("route target response");
+    let target_id = target["id"].as_str().expect("route target id");
+
+    let response = client
+        .patch(format!(
+            "{}/api/v1/route-targets/{}",
+            harness.base_url, target_id
+        ))
+        .header("x-admin-token", admin)
+        .json(&json!({
+            "priority": 3,
+            "weight": 4,
+            "enabled": false
+        }))
+        .send()
+        .await
+        .expect("update managed route target");
+    assert_eq!(response.status(), 200);
+    let target: Value = response.json().await.expect("route target update response");
+    assert_eq!(target["priority"], 3);
+    assert_eq!(target["weight"], 4);
+    assert_eq!(target["enabled"], false);
+
+    let response = client
+        .delete(format!(
+            "{}/api/v1/virtual-models/managed-route/targets/managed-mock%2Fmanual-model",
+            harness.base_url
+        ))
+        .header("x-admin-token", admin)
+        .send()
+        .await
+        .expect("delete managed route target");
+    assert_eq!(response.status(), 200);
+
+    let response = client
+        .post(format!("{}/api/v1/keys", harness.base_url))
+        .header("x-admin-token", admin)
+        .json(&json!({
+            "name": "managed-key",
+            "scopes": ["models", "chat"]
+        }))
+        .send()
+        .await
+        .expect("create managed key");
+    assert_eq!(response.status(), 201);
+    let key: Value = response.json().await.expect("managed key response");
+    let key_id = key["key"]["id"].as_str().expect("managed key id");
+
+    let response = client
+        .patch(format!("{}/api/v1/keys/{}", harness.base_url, key_id))
+        .header("x-admin-token", admin)
+        .json(&json!({
+            "name": "managed-key-updated",
+            "allowed_models": ["managed-mock/*"],
+            "rpm_limit": 12,
+            "tpm_limit": 1200,
+            "concurrency_limit": 2,
+            "budget": {
+                "daily_cost_micros": 1000,
+                "monthly_cost_micros": 2000
+            },
+            "expires_at": "2030-01-01T00:00:00Z",
+            "enabled": false
+        }))
+        .send()
+        .await
+        .expect("update managed key");
+    assert_eq!(response.status(), 200);
+    let key: Value = response.json().await.expect("managed key update response");
+    assert_eq!(key["name"], "managed-key-updated");
+    assert_eq!(key["rpm_limit"], 12);
+    assert_eq!(key["budget"]["daily_cost_micros"], 1000);
+    assert_eq!(key["enabled"], false);
+
+    assert_ne!(primary_credential_id, backup_id);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn admin_api_audit_export_import_and_metrics_work() {
     let mut config = BootstrapConfig::default();
     config.metrics.enabled = true;

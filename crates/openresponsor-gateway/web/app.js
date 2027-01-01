@@ -5,9 +5,9 @@
   const views = {
     dashboard: ["Dashboard", "A live view of your gateway control plane."],
     providers: ["Providers", "Configure upstream connections and encrypted credentials."],
-    models: ["Models", "Review the canonical model catalog exposed by the gateway."],
-    "virtual-models": ["Virtual models", "Inspect aliases and their route targets."],
-    keys: ["API keys", "Create and revoke client credentials."],
+    models: ["Models", "Review and edit the canonical model catalog."],
+    "virtual-models": ["Virtual models", "Create aliases and edit their route targets."],
+    keys: ["API keys", "Create, update and revoke client credentials."],
     usage: ["Usage & logs", "Review token usage, cost and recent requests."],
     settings: ["Settings", "Check access and local control-plane configuration."],
   };
@@ -15,6 +15,11 @@
   const state = {
     token: sessionStorage.getItem(TOKEN_STORAGE_KEY) || "",
     view: "dashboard",
+    providers: [],
+    models: [],
+    virtualModels: [],
+    keys: [],
+    modalSubmit: null,
   };
 
   const $ = (selector) => document.querySelector(selector);
@@ -43,8 +48,24 @@
     return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString();
   }
 
+  function toDateTimeInput(value) {
+    if (!value) return "";
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? "" : date.toISOString().slice(0, 16);
+  }
+
   function splitList(value) {
-    return value.split(",").map((item) => item.trim()).filter(Boolean);
+    return String(value || "").split(",").map((item) => item.trim()).filter(Boolean);
+  }
+
+  function optionalNumber(value, integer = false) {
+    const text = String(value || "").trim();
+    if (!text) return null;
+    const number = integer ? Number.parseInt(text, 10) : Number.parseFloat(text);
+    if (!Number.isFinite(number) || (integer && !Number.isInteger(number)) || number < 0) {
+      throw new Error("Numeric fields must be non-negative values.");
+    }
+    return number;
   }
 
   function setMessage(id, message = "", type = "") {
@@ -91,6 +112,22 @@
     return body;
   }
 
+  async function publicApi(path) {
+    const response = await fetch(path, { headers: { Accept: "application/json" } });
+    let body = null;
+    try {
+      body = await response.json();
+    } catch (_) {
+      body = null;
+    }
+    if (!response.ok) {
+      const error = new Error(body?.status || `Request failed (${response.status})`);
+      error.status = response.status;
+      throw error;
+    }
+    return body;
+  }
+
   function requireToken() {
     if (state.token) return true;
     setConnection("error", "Admin token required");
@@ -119,10 +156,7 @@
       if (view === "virtual-models") await loadVirtualModels();
       if (view === "keys") await loadKeys();
       if (view === "usage") await loadUsage();
-      if (view === "settings") {
-        await api("/api/v1/overview");
-        setConnection("connected", "Connected");
-      }
+      if (view === "settings") await loadSettings();
       setConnection("connected", "Connected");
       $("#token-heading").textContent = "Admin token connected";
     } catch (error) {
@@ -149,25 +183,36 @@
       ["Recorded cost", formatCost(usage.cost_micros)],
     ].map(([label, value]) => `<div class="metric-row"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`).join("");
     $("#gateway-status").innerHTML = `<span class="badge success">Ready</span><span>Admin API responded successfully at ${escapeHtml(new Date().toLocaleTimeString())}.</span>`;
+    $("#first-run-card").hidden = !(Number(counts.providers || 0) === 0 || Number(counts.models || 0) === 0 || Number(counts.api_keys || 0) === 0);
   }
 
   async function loadProviders() {
     const response = await api("/api/v1/providers");
-    const rows = response.data || [];
-    $("#providers-table").innerHTML = rows.length ? rows.map((provider) => `
-      <tr>
+    state.providers = response.data || [];
+    $("#providers-table").innerHTML = state.providers.length ? state.providers.map((provider) => {
+      const credentials = provider.credentials || [];
+      const credentialHtml = credentials.length
+        ? `<div class="stack">${credentials.map((credential) => `<div class="credential-row"><span>${escapeHtml(credential.label)} <small>priority ${escapeHtml(credential.priority)}</small></span><button class="inline-button" type="button" data-provider-action="delete-credential" data-provider-name="${escapeHtml(provider.name)}" data-credential-id="${escapeHtml(credential.id)}">Delete</button></div>`).join("")}</div>`
+        : '<span class="muted">None</span>';
+      return `<tr>
         <td><strong>${escapeHtml(provider.display_name || provider.name)}</strong><div class="muted">${escapeHtml(provider.name)}</div></td>
         <td>${escapeHtml(provider.kind)}</td>
         <td><code>${escapeHtml(provider.base_url)}</code></td>
-        <td>${formatNumber((provider.credentials || []).length)}</td>
+        <td>${credentialHtml}</td>
         <td><span class="badge ${provider.enabled ? "success" : "danger"}">${provider.enabled ? "Enabled" : "Disabled"}</span></td>
-      </tr>`).join("") : emptyRow(5, "No providers configured.");
+        <td><div class="action-list">
+          <button class="inline-button" type="button" data-provider-action="add-credential" data-provider-name="${escapeHtml(provider.name)}">Credential</button>
+          <button class="inline-button neutral" type="button" data-provider-action="test" data-provider-name="${escapeHtml(provider.name)}">Test</button>
+          <button class="inline-button neutral" type="button" data-provider-action="sync" data-provider-name="${escapeHtml(provider.name)}">Sync</button>
+        </div></td>
+      </tr>`;
+    }).join("") : emptyRow(6, "No providers configured.");
   }
 
   async function loadModels() {
     const response = await api("/api/v1/models");
-    const rows = response.data || [];
-    $("#models-table").innerHTML = rows.length ? rows.map((model) => {
+    state.models = response.data || [];
+    $("#models-table").innerHTML = state.models.length ? state.models.map((model) => {
       const capabilities = model.capabilities || {};
       const enabledCapabilities = ["chat", "streaming", "tools", "vision"].filter((name) => capabilities[name]).join(", ");
       return `<tr>
@@ -177,36 +222,42 @@
         <td>${escapeHtml(model.context_window ? formatNumber(model.context_window) : "—")}</td>
         <td>${escapeHtml(model.source)}</td>
         <td><span class="badge ${model.enabled ? "success" : "danger"}">${model.enabled ? "Enabled" : "Disabled"}</span></td>
+        <td><button class="inline-button neutral" type="button" data-model-action="edit" data-model-id="${escapeHtml(model.id)}">Edit</button></td>
       </tr>`;
-    }).join("") : emptyRow(6, "No models in the catalog.");
+    }).join("") : emptyRow(7, "No models in the catalog.");
   }
 
   async function loadVirtualModels() {
     const response = await api("/api/v1/virtual-models");
-    const rows = response.data || [];
-    $("#virtual-models-table").innerHTML = rows.length ? rows.map((model) => `
+    state.virtualModels = response.data || [];
+    $("#virtual-models-table").innerHTML = state.virtualModels.length ? state.virtualModels.map((model) => `
       <tr>
         <td><strong>${escapeHtml(model.display_name || model.id)}</strong><div class="muted">${escapeHtml(model.description || model.id)}</div></td>
         <td>${escapeHtml(model.strategy)}</td>
         <td><span class="badge ${model.enabled ? "success" : "danger"}">${model.enabled ? "Enabled" : "Disabled"}</span></td>
-        <td><div class="target-list">${(model.targets || []).length ? model.targets.map((target) => `<div class="target"><span><code>${escapeHtml(target.model_id)}</code></span><small>priority ${escapeHtml(target.priority)} · weight ${escapeHtml(target.weight)} · ${target.enabled ? "enabled" : "disabled"}</small></div>`).join("") : '<span class="muted">No route targets.</span>'}</div></td>
-      </tr>`).join("") : emptyRow(4, "No virtual models configured.");
+        <td><div class="target-list">${(model.targets || []).length ? model.targets.map((target) => `<div class="target"><span><code>${escapeHtml(target.model_id)}</code><small>priority ${escapeHtml(target.priority)} · weight ${escapeHtml(target.weight)}</small></span><span class="target-actions"><button class="inline-button neutral" type="button" data-target-action="edit" data-virtual-name="${escapeHtml(model.id)}" data-target-id="${escapeHtml(target.id)}">Edit</button><button class="inline-button" type="button" data-target-action="delete" data-virtual-name="${escapeHtml(model.id)}" data-model-id="${escapeHtml(target.model_id)}">Delete</button></span></div>`).join("") : '<span class="muted">No route targets.</span>'}</div></td>
+        <td><div class="action-list">
+          <button class="inline-button neutral" type="button" data-virtual-action="edit" data-virtual-name="${escapeHtml(model.id)}">Edit</button>
+          <button class="inline-button neutral" type="button" data-virtual-action="add-target" data-virtual-name="${escapeHtml(model.id)}">Add target</button>
+          <button class="inline-button" type="button" data-virtual-action="delete" data-virtual-name="${escapeHtml(model.id)}">Delete</button>
+        </div></td>
+      </tr>`).join("") : emptyRow(5, "No virtual models configured.");
   }
 
   async function loadKeys() {
     const response = await api("/api/v1/keys");
-    const rows = response.data || [];
-    $("#keys-table").innerHTML = rows.length ? rows.map((key) => `
+    state.keys = response.data || [];
+    $("#keys-table").innerHTML = state.keys.length ? state.keys.map((key) => `
       <tr>
         <td><strong>${escapeHtml(key.name)}</strong><div class="muted">${escapeHtml(key.id)}</div></td>
         <td><code>${escapeHtml(key.key_prefix)}</code></td>
         <td>${escapeHtml((key.scopes || []).join(", ") || "—")}</td>
         <td>${escapeHtml((key.allowed_models || []).join(", ") || "All models")}</td>
+        <td><span class="stack"><small>RPM ${escapeHtml(key.rpm_limit ?? "∞")}</small><small>TPM ${escapeHtml(key.tpm_limit ?? "∞")}</small><small>Concurrent ${escapeHtml(key.concurrency_limit ?? "∞")}</small></span></td>
         <td>${escapeHtml(formatDate(key.last_used_at))}</td>
         <td><span class="badge ${key.enabled ? "success" : "danger"}">${key.enabled ? "Active" : "Revoked"}</span></td>
-        <td>${key.enabled ? `<button class="inline-button" type="button" data-revoke-key="${escapeHtml(key.id)}">Revoke</button>` : ""}</td>
-      </tr>`).join("") : emptyRow(7, "No API keys configured.");
-    $$("[data-revoke-key]").forEach((button) => button.addEventListener("click", () => revokeKey(button.dataset.revokeKey)));
+        <td><div class="action-list">${key.enabled ? '<button class="inline-button" type="button" data-key-action="revoke" data-key-id="' + escapeHtml(key.id) + '">Revoke</button>' : ""}<button class="inline-button neutral" type="button" data-key-action="edit" data-key-id="${escapeHtml(key.id)}">Edit</button></div></td>
+      </tr>`).join("") : emptyRow(8, "No API keys configured.");
   }
 
   async function loadUsage() {
@@ -233,6 +284,34 @@
       </tr>`).join("") : emptyRow(6, "No request logs recorded.");
   }
 
+  async function loadSettings() {
+    await probeRuntime();
+  }
+
+  async function probeRuntime() {
+    const health = $("#runtime-health");
+    const ready = $("#runtime-ready");
+    const admin = $("#runtime-admin");
+    setRuntimeState(health, "Checking...");
+    setRuntimeState(ready, "Checking...");
+    setRuntimeState(admin, "Checking...");
+    const checks = await Promise.allSettled([
+      publicApi("/healthz"),
+      publicApi("/readyz"),
+      api("/api/v1/overview"),
+    ]);
+    setRuntimeState(health, checks[0].status === "fulfilled" ? "Healthy" : "Unavailable", checks[0].status === "fulfilled");
+    setRuntimeState(ready, checks[1].status === "fulfilled" ? "Ready" : "Unavailable", checks[1].status === "fulfilled");
+    setRuntimeState(admin, checks[2].status === "fulfilled" ? "Authenticated" : "Unavailable", checks[2].status === "fulfilled");
+    const failures = checks.filter((check) => check.status === "rejected");
+    setMessage("runtime-message", failures.length ? failures.map((check) => check.reason.message).join(" ") : "All runtime checks passed.", failures.length ? "error" : "success");
+  }
+
+  function setRuntimeState(element, value, healthy = null) {
+    element.textContent = value;
+    element.className = healthy === null ? "" : healthy ? "runtime-ok" : "runtime-error";
+  }
+
   function renderBreakdown(selector, rows) {
     $(selector).innerHTML = rows.length ? rows.map((row) => `
       <tr><td><code>${escapeHtml(row.key || "Unknown")}</code></td><td>${formatNumber(row.requests)}</td><td>${formatNumber(Number(row.input_tokens || 0) + Number(row.output_tokens || 0))}</td><td>${escapeHtml(formatCost(row.cost_micros))}</td></tr>
@@ -247,11 +326,11 @@
     event.preventDefault();
     setMessage("provider-message", "Creating...");
     const form = new FormData(event.currentTarget);
-    const secret = form.get("credential_secret").trim();
+    const secret = String(form.get("credential_secret") || "").trim();
     const body = {
-      name: form.get("name").trim(),
+      name: String(form.get("name")).trim(),
       kind: form.get("kind"),
-      base_url: form.get("base_url").trim(),
+      base_url: String(form.get("base_url")).trim(),
       auth_type: form.get("auth_type"),
     };
     if (secret) body.credential = { label: "default", secret, priority: 1 };
@@ -266,11 +345,34 @@
     }
   }
 
+  async function createVirtualModel(event) {
+    event.preventDefault();
+    setMessage("virtual-model-message", "Creating...");
+    const form = new FormData(event.currentTarget);
+    const body = {
+      name: String(form.get("name")).trim(),
+      strategy: form.get("strategy"),
+    };
+    const displayName = String(form.get("display_name") || "").trim();
+    const description = String(form.get("description") || "").trim();
+    if (displayName) body.display_name = displayName;
+    if (description) body.description = description;
+    try {
+      await api("/api/v1/virtual-models", { method: "POST", body: JSON.stringify(body) });
+      event.currentTarget.reset();
+      setMessage("virtual-model-message", "Virtual model created.", "success");
+      toast("Virtual model created");
+      await loadVirtualModels();
+    } catch (error) {
+      setMessage("virtual-model-message", error.message, "error");
+    }
+  }
+
   async function createKey(event) {
     event.preventDefault();
     setMessage("key-message", "Creating...");
     const form = new FormData(event.currentTarget);
-    const body = { name: form.get("name").trim() };
+    const body = { name: String(form.get("name")).trim() };
     const scopes = splitList(form.get("scopes"));
     const allowedModels = splitList(form.get("allowed_models"));
     if (scopes.length) body.scopes = scopes;
@@ -289,6 +391,230 @@
     }
   }
 
+  async function providerAction(action, name, credentialId) {
+    try {
+      if (action === "add-credential") {
+        openCredentialModal(name);
+        return;
+      }
+      if (action === "delete-credential") {
+        await deleteCredential(name, credentialId);
+        return;
+      }
+      const response = await api(`/api/v1/providers/${encodeURIComponent(name)}/${action}`, { method: "POST" });
+      if (action === "test") {
+        toast(`${name}: ${formatNumber((response.models || []).length)} model(s) returned`);
+      } else {
+        const result = (response.results || []).map((item) => `${item.provider}: ${item.stored}/${item.discovered}`).join(", ");
+        toast(result || `${name}: sync complete`);
+        await loadModels();
+      }
+      await loadProviders();
+    } catch (error) {
+      toast(error.message);
+    }
+  }
+
+  async function deleteCredential(providerName, credentialId) {
+    if (!window.confirm(`Delete credential ${credentialId} from ${providerName}?`)) return;
+    try {
+      await api(`/api/v1/providers/${encodeURIComponent(providerName)}/credentials/${encodeURIComponent(credentialId)}`, { method: "DELETE" });
+      toast("Credential deleted");
+      await loadProviders();
+    } catch (error) {
+      toast(error.message);
+    }
+  }
+
+  function openCredentialModal(providerName) {
+    openModal(
+      `Add credential to ${providerName}`,
+      `<div class="modal-grid"><label><span>Label</span><input name="label" required placeholder="primary" /></label><label><span>Priority</span><input name="priority" type="number" min="0" value="100" /></label><label class="wide"><span>Secret</span><input name="secret" type="password" required autocomplete="off" /></label></div>`,
+      async (form) => {
+        const body = {
+          label: String(form.elements.label.value).trim(),
+          priority: optionalNumber(form.elements.priority.value, true) ?? 100,
+          secret: form.elements.secret.value,
+        };
+        await api(`/api/v1/providers/${encodeURIComponent(providerName)}/credentials`, { method: "POST", body: JSON.stringify(body) });
+        closeModal();
+        toast("Credential added");
+        await loadProviders();
+      },
+      "Add credential",
+    );
+  }
+
+  function openModelModal(model) {
+    const pricing = model.pricing || {};
+    openModal(
+      `Edit ${model.id}`,
+      `<div class="modal-grid">
+        <label><span>Display name</span><input name="display_name" value="${escapeHtml(model.display_name || "")}" /></label>
+        <label><span>Status</span><select name="enabled"><option value="true" ${model.enabled ? "selected" : ""}>Enabled</option><option value="false" ${!model.enabled ? "selected" : ""}>Disabled</option></select></label>
+        <label><span>Tools</span><select name="tools"><option value="true" ${model.capabilities?.tools ? "selected" : ""}>Enabled</option><option value="false" ${!model.capabilities?.tools ? "selected" : ""}>Disabled</option></select></label>
+        <label><span>Vision</span><select name="vision"><option value="true" ${model.capabilities?.vision ? "selected" : ""}>Enabled</option><option value="false" ${!model.capabilities?.vision ? "selected" : ""}>Disabled</option></select></label>
+        <label><span>Streaming</span><select name="streaming"><option value="true" ${model.capabilities?.streaming ? "selected" : ""}>Enabled</option><option value="false" ${!model.capabilities?.streaming ? "selected" : ""}>Disabled</option></select></label>
+        <label><span>Context window</span><input name="context_window" type="number" min="1" value="${escapeHtml(model.context_window || "")}" /></label>
+        <label><span>Max output tokens</span><input name="max_output_tokens" type="number" min="1" value="${escapeHtml(model.max_output_tokens || "")}" /></label>
+        <label><span>Input price / million</span><input name="input_price" type="number" min="0" step="any" value="${escapeHtml(pricing.input_per_million ?? "")}" /></label>
+        <label><span>Output price / million</span><input name="output_price" type="number" min="0" step="any" value="${escapeHtml(pricing.output_per_million ?? "")}" /></label>
+        <label><span>Cached input price</span><input name="cached_input_price" type="number" min="0" step="any" value="${escapeHtml(pricing.cached_input_per_million ?? "")}" /></label>
+        <label><span>Currency</span><input name="currency" value="${escapeHtml(pricing.currency || "USD")}" /></label>
+      </div>`,
+      async (form) => {
+        const body = {
+          display_name: String(form.elements.display_name.value).trim() || undefined,
+          enabled: form.elements.enabled.value === "true",
+          tools: form.elements.tools.value === "true",
+          vision: form.elements.vision.value === "true",
+          streaming: form.elements.streaming.value === "true",
+        };
+        const contextWindow = optionalNumber(form.elements.context_window.value, true);
+        const maxOutput = optionalNumber(form.elements.max_output_tokens.value, true);
+        const inputPrice = optionalNumber(form.elements.input_price.value);
+        const outputPrice = optionalNumber(form.elements.output_price.value);
+        const cachedPrice = optionalNumber(form.elements.cached_input_price.value);
+        if (contextWindow !== null) body.context_window = contextWindow;
+        if (maxOutput !== null) body.max_output_tokens = maxOutput;
+        if (inputPrice !== null || outputPrice !== null) {
+          if (inputPrice === null || outputPrice === null) throw new Error("Input and output prices must be provided together.");
+          body.input_price = inputPrice;
+          body.output_price = outputPrice;
+        }
+        if (cachedPrice !== null) body.cached_input_price = cachedPrice;
+        if (String(form.elements.currency.value).trim()) body.currency = String(form.elements.currency.value).trim();
+        await api(`/api/v1/models/${encodeURIComponent(model.id)}`, { method: "PATCH", body: JSON.stringify(body) });
+        closeModal();
+        toast("Model updated");
+        await loadModels();
+      },
+    );
+  }
+
+  function openVirtualModal(model) {
+    openModal(
+      `Edit ${model.id}`,
+      `<div class="modal-grid">
+        <label><span>Display name</span><input name="display_name" value="${escapeHtml(model.display_name || "")}" /></label>
+        <label><span>Strategy</span><select name="strategy"><option value="failover" ${model.strategy === "failover" ? "selected" : ""}>Failover</option><option value="weighted" ${model.strategy === "weighted" ? "selected" : ""}>Weighted</option><option value="round_robin" ${model.strategy === "round_robin" ? "selected" : ""}>Round robin</option></select></label>
+        <label class="wide"><span>Description</span><input name="description" value="${escapeHtml(model.description || "")}" /></label>
+        <label><span>Status</span><select name="enabled"><option value="true" ${model.enabled ? "selected" : ""}>Enabled</option><option value="false" ${!model.enabled ? "selected" : ""}>Disabled</option></select></label>
+      </div>`,
+      async (form) => {
+        const body = {
+          display_name: String(form.elements.display_name.value).trim() || undefined,
+          description: String(form.elements.description.value).trim() || undefined,
+          strategy: form.elements.strategy.value,
+          enabled: form.elements.enabled.value === "true",
+        };
+        await api(`/api/v1/virtual-models/${encodeURIComponent(model.id)}`, { method: "PATCH", body: JSON.stringify(body) });
+        closeModal();
+        toast("Virtual model updated");
+        await loadVirtualModels();
+      },
+    );
+  }
+
+  async function openTargetAddModal(model) {
+    if (!state.models.length) await loadModels();
+    const options = state.models.map((item) => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.id)}</option>`).join("");
+    openModal(
+      `Add route target to ${model.id}`,
+      `<div class="modal-grid"><label class="wide"><span>Canonical model</span><select name="model" required>${options || '<option value="">No models available</option>'}</select></label><label><span>Priority</span><input name="priority" type="number" value="1" /></label><label><span>Weight</span><input name="weight" type="number" min="1" value="1" /></label></div>`,
+      async (form) => {
+        const body = {
+          model: form.elements.model.value,
+          priority: optionalNumber(form.elements.priority.value, true) ?? 1,
+          weight: optionalNumber(form.elements.weight.value, true) ?? 1,
+        };
+        await api(`/api/v1/virtual-models/${encodeURIComponent(model.id)}/targets`, { method: "POST", body: JSON.stringify(body) });
+        closeModal();
+        toast("Route target added");
+        await loadVirtualModels();
+      },
+      "Add target",
+    );
+  }
+
+  function openTargetEditModal(model, target) {
+    openModal(
+      `Edit route target ${target.model_id}`,
+      `<div class="modal-grid"><label><span>Priority</span><input name="priority" type="number" value="${escapeHtml(target.priority)}" /></label><label><span>Weight</span><input name="weight" type="number" min="1" value="${escapeHtml(target.weight)}" /></label><label><span>Status</span><select name="enabled"><option value="true" ${target.enabled ? "selected" : ""}>Enabled</option><option value="false" ${!target.enabled ? "selected" : ""}>Disabled</option></select></label></div>`,
+      async (form) => {
+        const body = {
+          priority: optionalNumber(form.elements.priority.value, true) ?? 1,
+          weight: optionalNumber(form.elements.weight.value, true) ?? 1,
+          enabled: form.elements.enabled.value === "true",
+        };
+        await api(`/api/v1/route-targets/${encodeURIComponent(target.id)}`, { method: "PATCH", body: JSON.stringify(body) });
+        closeModal();
+        toast("Route target updated");
+        await loadVirtualModels();
+      },
+    );
+  }
+
+  async function deleteVirtualModel(model) {
+    if (!window.confirm(`Delete virtual model ${model.id} and all of its route targets?`)) return;
+    try {
+      await api(`/api/v1/virtual-models/${encodeURIComponent(model.id)}`, { method: "DELETE" });
+      toast("Virtual model deleted");
+      await loadVirtualModels();
+    } catch (error) {
+      toast(error.message);
+    }
+  }
+
+  async function deleteRouteTarget(modelName, targetModel) {
+    if (!window.confirm(`Delete route target ${targetModel}?`)) return;
+    try {
+      await api(`/api/v1/virtual-models/${encodeURIComponent(modelName)}/targets/${encodeURIComponent(targetModel)}`, { method: "DELETE" });
+      toast("Route target deleted");
+      await loadVirtualModels();
+    } catch (error) {
+      toast(error.message);
+    }
+  }
+
+  function openKeyModal(key) {
+    openModal(
+      `Edit ${key.name}`,
+      `<div class="modal-grid">
+        <label><span>Name</span><input name="name" required value="${escapeHtml(key.name)}" /></label>
+        <label><span>Enabled</span><select name="enabled"><option value="true" ${key.enabled ? "selected" : ""}>Active</option><option value="false" ${!key.enabled ? "selected" : ""}>Revoked</option></select></label>
+        <label class="wide"><span>Scopes</span><input name="scopes" value="${escapeHtml((key.scopes || []).join(", "))}" placeholder="models,chat" /></label>
+        <label class="wide"><span>Allowed models</span><input name="allowed_models" value="${escapeHtml((key.allowed_models || []).join(", "))}" placeholder="Empty means all models" /></label>
+        <label><span>RPM limit</span><input name="rpm_limit" type="number" min="0" value="${escapeHtml(key.rpm_limit ?? "")}" /></label>
+        <label><span>TPM limit</span><input name="tpm_limit" type="number" min="0" value="${escapeHtml(key.tpm_limit ?? "")}" /></label>
+        <label><span>Concurrency limit</span><input name="concurrency_limit" type="number" min="0" value="${escapeHtml(key.concurrency_limit ?? "")}" /></label>
+        <label><span>Expires at</span><input name="expires_at" type="datetime-local" value="${escapeHtml(toDateTimeInput(key.expires_at))}" /></label>
+        <label><span>Daily budget (micros)</span><input name="daily_budget" type="number" min="0" value="${escapeHtml(key.budget?.daily_cost_micros ?? "")}" /></label>
+        <label><span>Monthly budget (micros)</span><input name="monthly_budget" type="number" min="0" value="${escapeHtml(key.budget?.monthly_cost_micros ?? "")}" /></label>
+      </div>`,
+      async (form) => {
+        const body = {
+          name: String(form.elements.name.value).trim(),
+          scopes: splitList(form.elements.scopes.value),
+          allowed_models: splitList(form.elements.allowed_models.value).length ? splitList(form.elements.allowed_models.value) : null,
+          rpm_limit: optionalNumber(form.elements.rpm_limit.value, true),
+          tpm_limit: optionalNumber(form.elements.tpm_limit.value, true),
+          concurrency_limit: optionalNumber(form.elements.concurrency_limit.value, true),
+          budget: {
+            daily_cost_micros: optionalNumber(form.elements.daily_budget.value, true),
+            monthly_cost_micros: optionalNumber(form.elements.monthly_budget.value, true),
+          },
+          expires_at: form.elements.expires_at.value ? new Date(form.elements.expires_at.value).toISOString() : null,
+          enabled: form.elements.enabled.value === "true",
+        };
+        await api(`/api/v1/keys/${encodeURIComponent(key.id)}`, { method: "PATCH", body: JSON.stringify(body) });
+        closeModal();
+        toast("API key updated");
+        await loadKeys();
+      },
+    );
+  }
+
   async function revokeKey(id) {
     if (!window.confirm("Revoke this API key? Existing clients will stop authenticating.")) return;
     try {
@@ -297,6 +623,35 @@
       await loadKeys();
     } catch (error) {
       toast(error.message);
+    }
+  }
+
+  function openModal(title, body, submit, submitLabel = "Save") {
+    $("#modal-title").textContent = title;
+    $("#modal-body").innerHTML = body;
+    $("#modal-submit-button").textContent = submitLabel;
+    setMessage("modal-message", "");
+    state.modalSubmit = submit;
+    $("#modal").hidden = false;
+    $("#modal").classList.add("open");
+    $("#modal-body input, #modal-body select")?.focus();
+  }
+
+  function closeModal() {
+    $("#modal").hidden = true;
+    $("#modal").classList.remove("open");
+    $("#modal-body").innerHTML = "";
+    state.modalSubmit = null;
+  }
+
+  async function submitModal(event) {
+    event.preventDefault();
+    if (!state.modalSubmit) return;
+    setMessage("modal-message", "Saving...");
+    try {
+      await state.modalSubmit(event.currentTarget);
+    } catch (error) {
+      setMessage("modal-message", error.message, "error");
     }
   }
 
@@ -323,11 +678,23 @@
 
   function bind() {
     $$(".nav-item").forEach((button) => button.addEventListener("click", () => loadView(button.dataset.view)));
+    $$(".wizard-step").forEach((button) => button.addEventListener("click", () => loadView(button.dataset.wizardView)));
     $("#token-form").addEventListener("submit", connect);
     $("#logout-button").addEventListener("click", logout);
     $("#refresh-button").addEventListener("click", () => loadView(state.view));
     $("#provider-form").addEventListener("submit", createProvider);
+    $("#virtual-model-form").addEventListener("submit", createVirtualModel);
     $("#key-form").addEventListener("submit", createKey);
+    $("#probe-runtime-button").addEventListener("click", probeRuntime);
+    $("#modal-form").addEventListener("submit", submitModal);
+    $("#close-modal-button").addEventListener("click", closeModal);
+    $("#cancel-modal-button").addEventListener("click", closeModal);
+    $("#modal").addEventListener("click", (event) => {
+      if (event.target === $("#modal")) closeModal();
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !$("#modal").hidden) closeModal();
+    });
     $("#copy-key-button").addEventListener("click", async () => {
       const secret = $("#new-key-secret code").textContent;
       try {
@@ -338,6 +705,43 @@
       }
     });
     $$("[data-refresh]").forEach((button) => button.addEventListener("click", () => loadView(button.dataset.refresh)));
+    $("#providers-table").addEventListener("click", async (event) => {
+      const button = event.target.closest("button[data-provider-action]");
+      if (!button) return;
+      await providerAction(button.dataset.providerAction, button.dataset.providerName, button.dataset.credentialId);
+    });
+    $("#models-table").addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-model-action]");
+      if (!button) return;
+      const model = state.models.find((item) => item.id === button.dataset.modelId);
+      if (model) openModelModal(model);
+    });
+    $("#virtual-models-table").addEventListener("click", async (event) => {
+      const targetButton = event.target.closest("button[data-target-action]");
+      if (targetButton) {
+        const model = state.virtualModels.find((item) => item.id === targetButton.dataset.virtualName);
+        const target = model?.targets?.find((item) => item.id === targetButton.dataset.targetId);
+        if (!model || !target) return;
+        if (targetButton.dataset.targetAction === "edit") openTargetEditModal(model, target);
+        else await deleteRouteTarget(model.id, target.model_id);
+        return;
+      }
+      const button = event.target.closest("button[data-virtual-action]");
+      if (!button) return;
+      const model = state.virtualModels.find((item) => item.id === button.dataset.virtualName);
+      if (!model) return;
+      if (button.dataset.virtualAction === "edit") openVirtualModal(model);
+      if (button.dataset.virtualAction === "add-target") await openTargetAddModal(model);
+      if (button.dataset.virtualAction === "delete") await deleteVirtualModel(model);
+    });
+    $("#keys-table").addEventListener("click", async (event) => {
+      const button = event.target.closest("button[data-key-action]");
+      if (!button) return;
+      const key = state.keys.find((item) => item.id === button.dataset.keyId);
+      if (!key) return;
+      if (button.dataset.keyAction === "edit") openKeyModal(key);
+      if (button.dataset.keyAction === "revoke") await revokeKey(key.id);
+    });
   }
 
   bind();

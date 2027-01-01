@@ -1290,6 +1290,60 @@ impl App {
         Ok(())
     }
 
+    pub async fn update_virtual_model(
+        &self,
+        input: UpdateVirtualModelInput,
+    ) -> Result<VirtualModel, AppError> {
+        let mut virtual_model = self.get_virtual_model(&input.name).await?;
+        if let Some(display_name) = input.display_name {
+            virtual_model.display_name = Some(display_name);
+        }
+        if let Some(description) = input.description {
+            virtual_model.description = Some(description);
+        }
+        if let Some(strategy) = input.strategy {
+            virtual_model.strategy = strategy;
+        }
+        if let Some(enabled) = input.enabled {
+            virtual_model.enabled = enabled;
+        }
+        if !self.store.update_virtual_model(&virtual_model).await? {
+            return Err(AppError::NotFound(format!(
+                "virtual model '{}'",
+                input.name
+            )));
+        }
+        self.get_virtual_model(&input.name).await
+    }
+
+    pub async fn remove_credential(
+        &self,
+        provider_name: &str,
+        credential_id: &str,
+    ) -> Result<(), AppError> {
+        let provider = self.get_provider(provider_name).await?;
+        let credentials = self
+            .store
+            .list_credentials_by_provider(&provider.id)
+            .await?;
+        if !credentials
+            .iter()
+            .any(|credential| credential.id == credential_id)
+        {
+            return Err(AppError::NotFound(format!(
+                "credential '{credential_id}' on provider '{}'",
+                provider.name
+            )));
+        }
+        if !self.store.delete_credential(credential_id).await? {
+            return Err(AppError::NotFound(format!(
+                "credential '{credential_id}' on provider '{}'",
+                provider.name
+            )));
+        }
+        Ok(())
+    }
+
     pub async fn add_route_target(
         &self,
         input: AddRouteTargetInput,
@@ -1537,6 +1591,14 @@ pub struct AddVirtualModelInput {
     pub display_name: Option<String>,
     pub description: Option<String>,
     pub strategy: RoutingStrategy,
+}
+
+pub struct UpdateVirtualModelInput {
+    pub name: String,
+    pub display_name: Option<String>,
+    pub description: Option<String>,
+    pub strategy: Option<RoutingStrategy>,
+    pub enabled: Option<bool>,
 }
 
 pub struct AddRouteTargetInput {

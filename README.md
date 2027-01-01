@@ -4,10 +4,10 @@
 
 A local-first, cross-platform model API gateway and centralized model manager written in Rust.
 
-> 当前进度：M0 工程底座 + M1 OpenAI-compatible 代理闭环 + M2 多提供商/多协议与虚拟模型路由 + M3 配额、管理 API 与可观测性 + M4 内嵌管理 Web UI 第一切片。
+> 当前进度：M0 工程底座 + M1 OpenAI-compatible 代理闭环 + M2 多提供商/多协议与虚拟模型路由 + M3 配额、管理 API 与可观测性 + M4 内嵌管理 Web UI 管理闭环。
 > Web UI、协议扩展与桌面端等后续里程碑见会话规划 `plan.md` 与下文「当前范围」。
 
-## 特性（M0–M4 第一切片）
+## 特性（M0–M4 管理闭环）
 
 - **单一二进制 CLI**：`openresponsor init / doctor / serve / provider / model / virtual-model / key / usage`
 - **双协议入口**：
@@ -27,7 +27,7 @@ A local-first, cross-platform model API gateway and centralized model manager wr
 - **模型管理**：同步自动发现 + 手动添加/更新（`model update` 可修改能力、上下文窗口、最大输出、价格与启用状态），手动修改后标记为 `manual` 不被同步覆盖
 - **客户端配额**：每个 API Key 可配置 RPM、TPM、并发数、日/月成本预算、过期时间、作用域与允许模型；超限返回 429 和 `Retry-After`
 - **管理 API**：`/api/v1/*` 提供 Provider、模型、虚拟模型、路由目标、API Key、用量、请求日志、审计、清理与配置导入导出
-- **内嵌管理 Web UI（M4 第一切片）**：仪表盘、Provider 创建、模型目录、虚拟模型/路由目标查看、API Key 创建/吊销、用量与请求日志查看；静态资源直接嵌入 Rust 二进制
+- **内嵌管理 Web UI（M4 管理闭环）**：仪表盘、首次向导、Provider 测试/同步/凭据添加与删除、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 限额/预算/过期编辑与吊销、用量/日志、运行状态；静态资源直接嵌入 Rust 二进制
 - **可观测性**：管理 API 变更写入审计日志；`/metrics` 可选导出 Prometheus 指标；请求日志与用量记录支持查询和按保留天数清理
 - **安全基线**：默认仅监听 `127.0.0.1`；客户端 Key 仅存 SHA-256 哈希；上游凭据 ChaCha20-Poly1305 加密存储；默认不记录请求/响应正文
 - **用量与成本**：记录 request log 与 usage（Token、缓存 Token、推理 Token、延迟、TTFT、成本 micros，支持缓存/输入/输出分项定价）
@@ -187,7 +187,7 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 | `OPENRESPONSOR_ALLOW_ANONYMOUS_LOCALHOST` | 允许回环无 Key 访问（默认关闭，仅本地开发使用） |
 | `OPENRESPONSOR_MASTER_KEY` | base64url 编码的 32 字节 master key（`master_key_source = "env"` 或 `auto` 时生效） |
 
-### 内嵌管理 Web UI（M4 第一切片）
+### 内嵌管理 Web UI（M4 管理闭环）
 
 `[web] enabled = true`（默认）时，Gateway 在 `/` 提供管理 SPA，并在 `/assets/app.js` 和 `/assets/styles.css` 提供其静态资源。设置为 `false` 会让这些 UI 路由返回 404，不影响 OpenAI/Anthropic 代理或 `/api/v1/*` Admin API。
 
@@ -294,10 +294,10 @@ RPM、TPM、并发和预算超限均返回 HTTP 429。RPM/TPM/并发响应带 `R
 |---|---|
 | `GET /api/v1/overview` | 控制面数量、用量汇总与分组统计 |
 | `GET/POST /api/v1/providers`、`DELETE /api/v1/providers/{name}` | Provider 列表与创建/删除 |
-| `POST /api/v1/providers/{name}/credentials` | 添加提供商凭据 |
+| `POST /api/v1/providers/{name}/credentials`、`DELETE /api/v1/providers/{name}/credentials/{id}` | 添加 / 删除提供商凭据 |
 | `POST /api/v1/providers/{name}/test`、`/sync` | 测试连接或同步模型 |
 | `GET/POST/PATCH/DELETE /api/v1/models...` | 模型目录 CRUD |
-| `GET/POST/DELETE /api/v1/virtual-models...` | 虚拟模型与路由目标管理 |
+| `GET/POST/PATCH/DELETE /api/v1/virtual-models...` | 虚拟模型与路由目标管理 |
 | `GET/POST/PATCH /api/v1/keys...`、`POST /revoke` | 客户端 Key 管理；创建响应只返回一次明文 |
 | `GET /api/v1/logs`、`/usage`、`/audit` | 请求日志、用量和审计查询 |
 | `POST /api/v1/maintenance/prune` | 按天数清理请求日志和用量明细 |
@@ -338,7 +338,7 @@ enabled = true
 
 ## 当前范围与后续里程碑
 
-已完成（M0 + M1 + M2 + M3 + M4 第一切片）：
+已完成（M0 + M1 + M2 + M3 + M4 管理闭环）：
 
 - Cargo workspace：`core / config / secrets / store / protocol / provider / router / usage / gateway / app / cli / testkit`
 - 引导配置、环境覆盖、校验、平台数据目录、便携模式
@@ -351,12 +351,12 @@ enabled = true
 - API Key 作用域、模型白名单、RPM/TPM/并发/日月预算与过期时间
 - Admin API CRUD、admin token 鉴权、管理审计、请求日志/用量查询、保留期清理
 - 控制面 JSON 导出/导入与 Prometheus 指标端点
-- 内嵌管理 Web UI 静态壳、仪表盘、Provider 创建、模型目录、虚拟模型与路由目标查看、API Key 创建/吊销、用量与请求日志查看、admin token 连接状态提示
+- 内嵌管理 Web UI 静态壳、仪表盘、首次向导、Provider 测试/同步/凭据添加与删除、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 创建/编辑/吊销、用量/日志、运行状态与 admin token 连接状态提示
 - CLI、Mock 上游（OpenAI + Anthropic 协议）、单元测试与端到端集成测试、三平台 CI
 
 尚未实现（M4 后续切片及 M5+）：
 
-- Web UI 的完整编辑能力（模型编辑、虚拟模型创建/目标编辑、Provider 测试/同步、凭据轮换、设置编辑）、桌面端
+- Web UI 的控制面导出/导入、审计/清理、Provider 启停与凭据轮换/优先级编辑、桌面端
 - Gemini、Azure OpenAI、OpenAI Responses、Embeddings/Images/Audio 等端点
 - 模型内置价格目录、后台自动清理任务
 - 更复杂的路由条件（按请求参数/上下文窗口选择目标）与参数级策略

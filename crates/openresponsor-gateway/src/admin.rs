@@ -8,7 +8,7 @@ use axum::response::Response;
 use chrono::{DateTime, Utc};
 use openresponsor_app::{
     AddModelInput, AddProviderInput, AddRouteTargetInput, AddVirtualModelInput, App, AppError,
-    CreateKeyInput, SecretInput, UpdateModelInput,
+    CreateKeyInput, SecretInput, UpdateModelInput, UpdateVirtualModelInput,
 };
 use openresponsor_core::{
     new_id, now, ApiKey, AuditLog, AuthType, Budget, Credential, ErrorClass, Provider,
@@ -552,6 +552,34 @@ pub(crate) async fn add_credential(
     }
 }
 
+pub(crate) async fn delete_credential(
+    State(state): State<GatewayState>,
+    Path((name, credential_id)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    let (parts, _) = request.into_parts();
+    if let Err(failure) = require_admin(&state, &parts.headers).await {
+        return failure.into_response();
+    }
+    let client_ip = peer_ip(&parts.extensions);
+    let app = app(&state);
+    match app.remove_credential(&name, &credential_id).await {
+        Ok(()) => {
+            write_audit(
+                &state,
+                client_ip.as_deref(),
+                "credential.delete",
+                "credential",
+                Some(format!("{name}/{credential_id}")),
+                None,
+            )
+            .await;
+            json_response(200, &json!({ "deleted": credential_id, "provider": name }))
+        }
+        Err(err) => app_failure(err).into_response(),
+    }
+}
+
 pub(crate) async fn test_provider(
     State(state): State<GatewayState>,
     Path(name): Path<String>,
@@ -944,6 +972,61 @@ pub(crate) async fn delete_virtual_model(
     )
     .await;
     json_response(200, &json!({ "deleted": name }))
+}
+
+pub(crate) async fn update_virtual_model(
+    State(state): State<GatewayState>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    if let Err(failure) = require_admin(&state, &parts.headers).await {
+        return failure.into_response();
+    }
+    let client_ip = peer_ip(&parts.extensions);
+    let payload = match read_json(&state, body).await {
+        Ok(value) => value,
+        Err(failure) => return failure.into_response(),
+    };
+    let strategy = match payload.get("strategy") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_str() {
+            Some(value) => match value.parse::<RoutingStrategy>() {
+                Ok(strategy) => Some(strategy),
+                Err(err) => return bad_request(err).into_response(),
+            },
+            None => return bad_request("'strategy' must be a string.").into_response(),
+        },
+    };
+    let enabled = match opt_bool(&payload, "enabled") {
+        Ok(value) => value,
+        Err(failure) => return failure.into_response(),
+    };
+    let app = app(&state);
+    match app
+        .update_virtual_model(UpdateVirtualModelInput {
+            name,
+            display_name: opt_string(&payload, "display_name"),
+            description: opt_string(&payload, "description"),
+            strategy,
+            enabled,
+        })
+        .await
+    {
+        Ok(virtual_model) => {
+            write_audit(
+                &state,
+                client_ip.as_deref(),
+                "virtual_model.update",
+                "virtual_model",
+                Some(virtual_model.id.clone()),
+                Some(json!(virtual_model)),
+            )
+            .await;
+            json_response(200, &json!(virtual_model))
+        }
+        Err(err) => app_failure(err).into_response(),
+    }
 }
 
 pub(crate) async fn add_route_target(

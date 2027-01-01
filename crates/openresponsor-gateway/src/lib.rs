@@ -94,6 +94,10 @@ impl GatewayState {
                 "/api/v1/providers/{name}/credentials",
                 post(admin::add_credential),
             )
+            .route(
+                "/api/v1/providers/{name}/credentials/{id}",
+                delete(admin::delete_credential),
+            )
             .route("/api/v1/providers/{name}/test", post(admin::test_provider))
             .route("/api/v1/providers/{name}/sync", post(admin::sync_provider))
             .route(
@@ -110,7 +114,7 @@ impl GatewayState {
             )
             .route(
                 "/api/v1/virtual-models/{name}",
-                delete(admin::delete_virtual_model),
+                patch(admin::update_virtual_model).delete(admin::delete_virtual_model),
             )
             .route(
                 "/api/v1/virtual-models/{name}/targets",

@@ -88,6 +88,16 @@
                 </div>
               </article>
             </div>
+            <div class="card wizard-card" id="first-run-card" hidden>
+              <p class="eyebrow">First setup</p>
+              <h2>Finish the local gateway setup</h2>
+              <p class="muted">Use the existing Admin API from these guided steps to make the first provider, model route, and client key.</p>
+              <div class="wizard-steps">
+                <button class="wizard-step" type="button" data-wizard-view="providers"><strong>1. Add a provider</strong><span>Connect an upstream and store its credential.</span></button>
+                <button class="wizard-step" type="button" data-wizard-view="models"><strong>2. Add or sync models</strong><span>Build the canonical model catalog.</span></button>
+                <button class="wizard-step" type="button" data-wizard-view="keys"><strong>3. Create a client key</strong><span>Give your applications a scoped gateway key.</span></button>
+              </div>
+            </div>
           </section>
 
           <section class="view-panel" data-panel="providers">
@@ -111,7 +121,7 @@
             </div>
             <div class="card table-card">
               <table>
-                <thead><tr><th>Name</th><th>Kind</th><th>Base URL</th><th>Credentials</th><th>Status</th></tr></thead>
+                <thead><tr><th>Name</th><th>Kind</th><th>Base URL</th><th>Credentials</th><th>Status</th><th>Actions</th></tr></thead>
                 <tbody id="providers-table"></tbody>
               </table>
             </div>
@@ -127,7 +137,7 @@
             </div>
             <div class="card table-card">
               <table>
-                <thead><tr><th>Model</th><th>Provider</th><th>Capabilities</th><th>Context</th><th>Source</th><th>Status</th></tr></thead>
+                <thead><tr><th>Model</th><th>Provider</th><th>Capabilities</th><th>Context</th><th>Source</th><th>Status</th><th>Actions</th></tr></thead>
                 <tbody id="models-table"></tbody>
               </table>
             </div>
@@ -141,9 +151,19 @@
               </div>
               <button class="button secondary" type="button" data-refresh="virtual-models">Reload</button>
             </div>
+            <div class="card form-card">
+              <h3>Create virtual model</h3>
+              <form class="form-grid" id="virtual-model-form">
+                <label><span>Name</span><input name="name" required placeholder="coding" /></label>
+                <label><span>Strategy</span><select name="strategy"><option value="failover">Failover</option><option value="weighted">Weighted</option><option value="round_robin">Round robin</option></select></label>
+                <label><span>Display name</span><input name="display_name" placeholder="Coding assistant" /></label>
+                <label><span>Description</span><input name="description" placeholder="Stable coding route" /></label>
+                <div class="wide form-actions"><button class="button primary" type="submit">Create virtual model</button><span class="form-message" id="virtual-model-message"></span></div>
+              </form>
+            </div>
             <div class="card table-card">
               <table>
-                <thead><tr><th>Virtual model</th><th>Strategy</th><th>Status</th><th>Route targets</th></tr></thead>
+                <thead><tr><th>Virtual model</th><th>Strategy</th><th>Status</th><th>Route targets</th><th>Actions</th></tr></thead>
                 <tbody id="virtual-models-table"></tbody>
               </table>
             </div>
@@ -174,7 +194,7 @@
             </div>
             <div class="card table-card">
               <table>
-                <thead><tr><th>Name</th><th>Prefix</th><th>Scopes</th><th>Models</th><th>Last used</th><th>Status</th><th></th></tr></thead>
+                <thead><tr><th>Name</th><th>Prefix</th><th>Scopes</th><th>Models</th><th>Limits</th><th>Last used</th><th>Status</th><th>Actions</th></tr></thead>
                 <tbody id="keys-table"></tbody>
               </table>
             </div>
@@ -215,6 +235,15 @@
                 <h2>Settings</h2>
               </div>
             </div>
+            <div class="card runtime-card">
+              <div class="card-heading"><div><p class="eyebrow">Runtime</p><h2>Process and database status</h2></div><button class="button secondary" type="button" id="probe-runtime-button">Probe now</button></div>
+              <div class="runtime-grid">
+                <div><span>Process</span><strong id="runtime-health">Not checked</strong></div>
+                <div><span>Database</span><strong id="runtime-ready">Not checked</strong></div>
+                <div><span>Admin API</span><strong id="runtime-admin">Not checked</strong></div>
+              </div>
+              <p class="form-message" id="runtime-message"></p>
+            </div>
             <div class="card settings-list">
               <div><strong>Admin token</strong><span id="settings-token">Not connected</span></div>
               <div><strong>Web UI</strong><span>Served when <code>[web]</code> <code>enabled = true</code>. The default is enabled.</span></div>
@@ -222,6 +251,15 @@
               <div><strong>Security</strong><span>Admin requests use <code>x-admin-token</code> or <code>Authorization: Bearer</code>. This page never puts a token in source code or server logs.</span></div>
             </div>
           </section>
+        </div>
+        <div class="modal-backdrop" id="modal" hidden>
+          <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+            <div class="modal-heading"><h2 id="modal-title">Edit</h2><button class="button ghost" type="button" id="close-modal-button" aria-label="Close">Close</button></div>
+            <form id="modal-form">
+              <div id="modal-body"></div>
+              <div class="modal-actions"><span class="form-message" id="modal-message"></span><button class="button secondary" type="button" id="cancel-modal-button">Cancel</button><button class="button primary" type="submit" id="modal-submit-button">Save</button></div>
+            </form>
+          </div>
         </div>
         <div class="toast" id="toast" role="status"></div>
       </main>
