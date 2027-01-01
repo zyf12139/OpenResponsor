@@ -4,14 +4,15 @@
 
 A local-first, cross-platform model API gateway and centralized model manager written in Rust.
 
-> 当前进度：M0 工程底座 + M1 OpenAI-compatible 代理闭环 + M2 多提供商/多协议与虚拟模型路由 + M3 配额、管理 API 与可观测性 + M4 内嵌管理 Web UI 管理闭环。
+> 当前进度：M0 工程底座 + M1 OpenAI-compatible 代理闭环 + M2 多提供商/多协议与虚拟模型路由 + M3 配额、管理 API 与可观测性 + M4 内嵌管理 Web UI 管理闭环 + M5 OpenAI Responses API 第一切片。
 > Web UI、协议扩展与桌面端等后续里程碑见会话规划 `plan.md` 与下文「当前范围」。
 
-## 特性（M0–M4 管理闭环）
+## 特性（M0–M5）
 
 - **单一二进制 CLI**：`openresponsor init / doctor / serve / provider / model / virtual-model / key / usage`
-- **双协议入口**：
+- **协议入口**：
   - OpenAI-compatible：`POST /v1/chat/completions`（流式 SSE + 非流式）
+  - OpenAI Responses：`POST /v1/responses`（非流式 + 基本流式 SSE）
   - Anthropic Messages：`POST /v1/messages`（流式 SSE + 非流式）
   - `GET /v1/models` 统一返回规范模型与虚拟模型
 - **上游适配**：OpenAI、通用 OpenAI-compatible（DeepSeek/OpenRouter/vLLM 等）、Anthropic、Ollama
@@ -27,6 +28,7 @@ A local-first, cross-platform model API gateway and centralized model manager wr
 - **模型管理**：同步自动发现 + 手动添加/更新（`model update` 可修改能力、上下文窗口、最大输出、价格与启用状态），手动修改后标记为 `manual` 不被同步覆盖
 - **客户端配额**：每个 API Key 可配置 RPM、TPM、并发数、日/月成本预算、过期时间、作用域与允许模型；超限返回 429 和 `Retry-After`
 - **管理 API**：`/api/v1/*` 提供 Provider、模型、虚拟模型、路由目标、API Key、用量、请求日志、审计、清理与配置导入导出
+- **Responses 适配**：将 `input`、`instructions`、函数工具与模型参数转换为现有 Chat/Anthropic 路由请求，并将结果转换为 Responses envelope/event；不支持的字段会返回带字段名的 400
 - **内嵌管理 Web UI（M4 管理闭环）**：仪表盘、首次向导、Provider 测试/同步/启停、凭据添加/删除与优先级/启停/过期编辑、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 限额/预算/过期编辑与吊销、用量/日志/审计、控制面导出/导入、观测数据清理、运行配置摘要；静态资源直接嵌入 Rust 二进制
 - **可观测性**：管理 API 变更写入审计日志；`/metrics` 可选导出 Prometheus 指标；请求日志与用量记录支持查询和按保留天数清理
 - **安全基线**：默认仅监听 `127.0.0.1`；客户端 Key 仅存 SHA-256 哈希；上游凭据 ChaCha20-Poly1305 加密存储；默认不记录请求/响应正文
@@ -86,6 +88,24 @@ curl http://127.0.0.1:8787/v1/messages \
 ```
 
 任意入口协议可调用任意上游协议的模型（OpenAI 入口 ↔ Anthropic 上游、Anthropic 入口 ↔ OpenAI 上游），网关负责请求/响应/SSE 转换。
+
+### 使用 OpenAI Responses API
+
+Responses 请求会复用现有 API Key、模型路由、配额、用量和凭据轮换。当前支持字符串或消息数组形式的 `input`、`instructions`、函数 `tools`、`tool_choice`、`parallel_tool_calls`、`max_output_tokens`、`temperature`、`top_p`、`metadata`、`user` 和基本流式输出：
+
+```bash
+curl http://127.0.0.1:8787/v1/responses \
+  -H "Authorization: Bearer or_live_xxx" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "deepseek/deepseek-chat",
+    "instructions": "Answer briefly.",
+    "input": [{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}],
+    "max_output_tokens": 256
+  }'
+```
+
+`previous_response_id`、conversation/state persistence、reasoning 专属参数、图像输入和其他未实现字段会返回 `400 invalid_request`，错误消息会列出不支持的字段或语义；网关不会静默丢弃这些字段。
 
 ### 使用本地 Ollama
 
@@ -339,13 +359,14 @@ enabled = true
 
 ## 当前范围与后续里程碑
 
-已完成（M0 + M1 + M2 + M3 + M4 管理闭环）：
+已完成（M0 + M1 + M2 + M3 + M4 管理闭环 + M5 Responses 第一切片）：
 
 - Cargo workspace：`core / config / secrets / store / protocol / provider / router / usage / gateway / app / cli / testkit`
 - 引导配置、环境覆盖、校验、平台数据目录、便携模式
 - SQLite 迁移与 Repository：providers、credentials、models、virtual_models、route_targets、api_keys、request_logs、usage_records、audit_logs、settings
 - AEAD 加密保险库、env/file/Keychain（Win/macOS）master key、API Key 生成与哈希
-- OpenAI-compatible 与 Anthropic 双入口；OpenAI-compatible/Anthropic/Ollama 上游适配
+- OpenAI-compatible、OpenAI Responses 与 Anthropic 三类入口；OpenAI-compatible/Anthropic/Ollama 上游适配
+- OpenAI Responses `/v1/responses` 最小适配：非流式与基本 SSE、文本/多输入项/函数工具转换、鉴权与配额复用、明确拒绝未支持字段
 - 同协议透传、OpenAI ↔ Anthropic 请求/响应/SSE 双向转换（含工具调用、图片、用量映射）
 - 虚拟模型与目标管理；failover/weighted/round_robin；跨模型/提供商/协议故障转移；目标级熔断；凭据轮换与冷却
 - 能力检查与目标过滤；模型目录同步、手动添加/更新与价格元数据；用量/成本/请求日志
@@ -355,10 +376,11 @@ enabled = true
 - 内嵌管理 Web UI 静态壳、仪表盘、首次向导、Provider 测试/同步/启停、凭据添加/删除与控制项编辑、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 创建/编辑/吊销、用量/日志/审计、控制面导出/导入、观测数据清理、运行配置摘要与 admin token 连接状态提示
 - CLI、Mock 上游（OpenAI + Anthropic 协议）、单元测试与端到端集成测试
 
-尚未实现（M4 后续切片及 M5+）：
+尚未实现（M5 后续切片及 M6+）：
 
 - 桌面端
-- Gemini、Azure OpenAI、OpenAI Responses、Embeddings/Images/Audio 等端点
+- Responses 的完整状态持久化、previous response/conversation、reasoning 专属事件、图像输入与更完整的工具事件语义
+- Gemini、Azure OpenAI、Embeddings/Images/Audio 等端点
 - 模型内置价格目录、后台自动清理任务
 - 更复杂的路由条件（按请求参数/上下文窗口选择目标）与参数级策略
 

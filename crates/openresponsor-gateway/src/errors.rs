@@ -8,6 +8,7 @@ use crate::json_response;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IngressProtocol {
     OpenAiChat,
+    OpenAiResponses,
     AnthropicMessages,
 }
 
@@ -15,12 +16,9 @@ impl IngressProtocol {
     pub(crate) fn endpoint(&self) -> &'static str {
         match self {
             Self::OpenAiChat => "/v1/chat/completions",
+            Self::OpenAiResponses => "/v1/responses",
             Self::AnthropicMessages => "/v1/messages",
         }
-    }
-
-    pub(crate) fn is_anthropic(&self) -> bool {
-        matches!(self, Self::AnthropicMessages)
     }
 }
 
@@ -53,11 +51,13 @@ impl ApiFailure {
         message: impl AsRef<str>,
     ) -> Self {
         let (status, body) = match protocol {
-            IngressProtocol::OpenAiChat => openai::error_response(class, message),
+            IngressProtocol::OpenAiChat | IngressProtocol::OpenAiResponses => {
+                openai::error_response(class, message)
+            }
             IngressProtocol::AnthropicMessages => anthropic::error_response(class, message),
         };
         let error_code = match protocol {
-            IngressProtocol::OpenAiChat => body
+            IngressProtocol::OpenAiChat | IngressProtocol::OpenAiResponses => body
                 .pointer("/error/code")
                 .and_then(Value::as_str)
                 .unwrap_or("error")
@@ -90,7 +90,9 @@ impl ApiFailure {
         message: impl AsRef<str>,
     ) -> Self {
         let body = match protocol {
-            IngressProtocol::OpenAiChat => openai::error_body(message, error_type, Some(code)),
+            IngressProtocol::OpenAiChat | IngressProtocol::OpenAiResponses => {
+                openai::error_body(message, error_type, Some(code))
+            }
             IngressProtocol::AnthropicMessages => anthropic::error_body(message, error_type),
         };
         Self {

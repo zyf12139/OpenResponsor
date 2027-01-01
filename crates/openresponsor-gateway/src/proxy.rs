@@ -13,7 +13,7 @@ use openresponsor_core::{
 };
 use openresponsor_protocol::{
     anthropic, convert, openai, AnthropicPassthroughTracker, AnthropicToOpenAiStream,
-    OpenAiPassthroughTracker, OpenAiToAnthropicStream, SseTranslator,
+    OpenAiPassthroughTracker, OpenAiToAnthropicStream, ResponsesStream, SseTranslator,
 };
 use openresponsor_provider::{include_stream_usage, ChatOutcome};
 use openresponsor_router::RouteCandidate;
@@ -628,18 +628,20 @@ fn prepare_upstream_request(
     streaming: bool,
 ) -> Result<Value, String> {
     match (ingress, upstream) {
-        (IngressProtocol::OpenAiChat, UpstreamProtocol::OpenAiChat) => {
-            Ok(openai::prepare_chat_request(
-                raw,
-                &candidate.model.upstream_model_id,
-                streaming,
-                include_stream_usage(&candidate.provider) && streaming,
-            ))
-        }
-        (IngressProtocol::OpenAiChat, UpstreamProtocol::AnthropicMessages) => {
-            convert::openai_to_anthropic_request(raw, &candidate.model.upstream_model_id)
-                .map_err(|err| err.to_string())
-        }
+        (
+            IngressProtocol::OpenAiChat | IngressProtocol::OpenAiResponses,
+            UpstreamProtocol::OpenAiChat,
+        ) => Ok(openai::prepare_chat_request(
+            raw,
+            &candidate.model.upstream_model_id,
+            streaming,
+            include_stream_usage(&candidate.provider) && streaming,
+        )),
+        (
+            IngressProtocol::OpenAiChat | IngressProtocol::OpenAiResponses,
+            UpstreamProtocol::AnthropicMessages,
+        ) => convert::openai_to_anthropic_request(raw, &candidate.model.upstream_model_id)
+            .map_err(|err| err.to_string()),
         (IngressProtocol::AnthropicMessages, UpstreamProtocol::AnthropicMessages) => {
             let mut body = raw.clone();
             let Some(object) = body.as_object_mut() else {
@@ -888,6 +890,10 @@ pub(crate) async fn chat_completions(
     handle_proxy(state, IngressProtocol::OpenAiChat, request).await
 }
 
+pub(crate) async fn responses(State(state): State<GatewayState>, request: Request) -> Response {
+    handle_proxy(state, IngressProtocol::OpenAiResponses, request).await
+}
+
 pub(crate) async fn anthropic_messages(
     State(state): State<GatewayState>,
     request: Request,
@@ -975,7 +981,7 @@ async fn handle_proxy(
     };
     ctx.bytes_in = bytes.len() as i64;
 
-    let body_json: Value = match serde_json::from_slice(&bytes) {
+    let request_json: Value = match serde_json::from_slice(&bytes) {
         Ok(value) => value,
         Err(err) => {
             let failure = ApiFailure::from_class(
@@ -994,6 +1000,33 @@ async fn handle_proxy(
             .await;
             return failure.into_response();
         }
+    };
+
+    let body_json = if protocol == IngressProtocol::OpenAiResponses {
+        match openresponsor_protocol::responses::responses_to_chat_request(&request_json) {
+            Ok(value) => value,
+            Err(err) => {
+                let failure = ApiFailure::custom(
+                    protocol,
+                    400,
+                    "invalid_request_error",
+                    "invalid_request",
+                    err.to_string(),
+                );
+                record_failure(
+                    &state,
+                    &ctx,
+                    failure.status,
+                    failure.class,
+                    &failure.error_code,
+                    None,
+                )
+                .await;
+                return failure.into_response();
+            }
+        }
+    } else {
+        request_json
     };
 
     let streaming = body_json
@@ -1320,9 +1353,15 @@ async fn handle_proxy(
                         },
                     };
 
-                    let output_body = if protocol.is_anthropic()
-                        == (upstream_protocol == UpstreamProtocol::AnthropicMessages)
-                    {
+                    let same_protocol = matches!(
+                        (protocol, upstream_protocol),
+                        (IngressProtocol::OpenAiChat, UpstreamProtocol::OpenAiChat)
+                            | (
+                                IngressProtocol::AnthropicMessages,
+                                UpstreamProtocol::AnthropicMessages
+                            )
+                    );
+                    let output_body = if same_protocol {
                         body.to_vec()
                     } else {
                         let Some(upstream_json) = &parsed_upstream else {
@@ -1355,7 +1394,28 @@ async fn handle_proxy(
                                     &candidate.model.id,
                                 )
                             }
-                            _ => unreachable!("same-protocol requests pass through"),
+                            (IngressProtocol::OpenAiResponses, UpstreamProtocol::OpenAiChat) => {
+                                openresponsor_protocol::responses::chat_response_to_responses(
+                                    upstream_json,
+                                    &requested_model,
+                                    &usage,
+                                )
+                            }
+                            (
+                                IngressProtocol::OpenAiResponses,
+                                UpstreamProtocol::AnthropicMessages,
+                            ) => {
+                                let chat_response = convert::anthropic_response_to_openai(
+                                    upstream_json,
+                                    &candidate.model.id,
+                                );
+                                openresponsor_protocol::responses::chat_response_to_responses(
+                                    &chat_response,
+                                    &requested_model,
+                                    &usage,
+                                )
+                            }
+                            _ => unreachable!("unsupported protocol conversion"),
                         };
                         serde_json::to_vec(&converted).unwrap_or_else(|_| b"{}".to_vec())
                     };
@@ -1443,6 +1503,23 @@ async fn handle_proxy(
                                 Box::new(AnthropicPassthroughTracker::new(input_estimate)),
                                 true,
                             ),
+                            (IngressProtocol::OpenAiResponses, UpstreamProtocol::OpenAiChat) => (
+                                Box::new(ResponsesStream::for_openai(
+                                    input_estimate,
+                                    &candidate.model.id,
+                                )),
+                                false,
+                            ),
+                            (
+                                IngressProtocol::OpenAiResponses,
+                                UpstreamProtocol::AnthropicMessages,
+                            ) => (
+                                Box::new(ResponsesStream::for_anthropic(
+                                    input_estimate,
+                                    &candidate.model.id,
+                                )),
+                                false,
+                            ),
                             (IngressProtocol::OpenAiChat, UpstreamProtocol::AnthropicMessages) => (
                                 Box::new(AnthropicToOpenAiStream::new(
                                     input_estimate,
@@ -1506,9 +1583,17 @@ async fn handle_proxy(
 
                     // Non-retryable client errors.
                     state.inner.routing.record_success(&candidate.route_id);
-                    if protocol.is_anthropic()
-                        == (upstream_protocol == UpstreamProtocol::AnthropicMessages)
-                    {
+                    let pass_through_error = matches!(
+                        (protocol, upstream_protocol),
+                        (
+                            IngressProtocol::OpenAiChat | IngressProtocol::OpenAiResponses,
+                            UpstreamProtocol::OpenAiChat
+                        ) | (
+                            IngressProtocol::AnthropicMessages,
+                            UpstreamProtocol::AnthropicMessages
+                        )
+                    );
+                    if pass_through_error {
                         // Same protocol: pass the upstream error through unchanged.
                         let usage = TokenUsage::default();
                         let usage_record = make_usage_record(

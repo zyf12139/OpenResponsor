@@ -1703,6 +1703,205 @@ async fn embedded_web_ui_is_served_and_can_be_disabled() {
 }
 
 #[tokio::test]
+async fn responses_api_converts_inputs_tools_and_non_streaming_output() {
+    let harness = Harness::start().await;
+    harness.seed_openai_provider(&["sk-responses"], None).await;
+    let (key, _) = harness.create_key(None).await;
+    let client = harness.client();
+
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "instructions": "Be concise.",
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Hello"}]
+                },
+                {"type": "function_call_output", "call_id": "call_1", "output": {"ok": true}}
+            ],
+            "tools": [{
+                "type": "function",
+                "name": "lookup",
+                "description": "Look up a value",
+                "parameters": {"type": "object", "properties": {"key": {"type": "string"}}}
+            }],
+            "tool_choice": {"type": "function", "name": "lookup"},
+            "max_output_tokens": 64,
+            "metadata": {"test": "responses"}
+        }))
+        .send()
+        .await
+        .expect("responses request");
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.expect("responses json");
+    assert_eq!(body["object"], "response");
+    assert_eq!(body["model"], "mock/mock-model");
+    assert_eq!(body["status"], "completed");
+    assert_eq!(body["output"][0]["type"], "message");
+    assert_eq!(body["output"][0]["content"][0]["text"], "Hello from mock");
+    assert_eq!(body["usage"]["total_tokens"], 8);
+
+    let upstream = harness.mock.requests();
+    let request = upstream
+        .iter()
+        .find(|request| request.path == "/v1/chat/completions")
+        .expect("chat upstream request");
+    assert_eq!(request.body["model"], "mock-model");
+    assert_eq!(request.body["messages"][0]["role"], "system");
+    assert_eq!(request.body["messages"][1]["role"], "user");
+    assert_eq!(request.body["messages"][2]["role"], "tool");
+    assert_eq!(request.body["messages"][2]["tool_call_id"], "call_1");
+    assert_eq!(request.body["tools"][0]["function"]["name"], "lookup");
+    assert_eq!(request.body["tool_choice"]["function"]["name"], "lookup");
+    assert_eq!(request.body["max_completion_tokens"], 64);
+    assert_eq!(request.body["metadata"]["test"], "responses");
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn responses_api_converts_anthropic_upstream_response() {
+    let harness = Harness::start().await;
+    harness
+        .seed_anthropic_provider(&["sk-responses-anthropic"], None)
+        .await;
+    let (key, _) = harness.create_key(None).await;
+    let client = harness.client();
+
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": "claude/claude-mock",
+            "input": "Hello"
+        }))
+        .send()
+        .await
+        .expect("responses anthropic request");
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.expect("responses anthropic json");
+    assert_eq!(body["object"], "response");
+    assert_eq!(
+        body["output"][0]["content"][0]["text"],
+        "Hello from anthropic"
+    );
+    assert_eq!(body["usage"]["input_tokens"], 9);
+    assert_eq!(body["usage"]["output_tokens"], 5);
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn responses_api_streams_anthropic_upstream_events() {
+    let harness = Harness::start().await;
+    harness
+        .seed_anthropic_provider(&["sk-responses-anthropic-stream"], None)
+        .await;
+    let (key, _) = harness.create_key(None).await;
+    let client = harness.client();
+
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": "claude/claude-mock",
+            "input": "Hello",
+            "stream": true
+        }))
+        .send()
+        .await
+        .expect("streaming responses anthropic request");
+    assert_eq!(response.status(), 200);
+    let stream = response.text().await.expect("responses anthropic stream");
+    assert!(stream.contains("event: response.created"));
+    assert!(stream.contains("event: response.output_text.delta"));
+    assert!(stream.contains("Hello from anthropic"));
+    assert!(stream.contains("event: response.completed"));
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn responses_api_streams_events_and_requires_authentication() {
+    let harness = Harness::start().await;
+    harness
+        .seed_openai_provider(&["sk-responses-stream"], None)
+        .await;
+    let (key, _) = harness.create_key(None).await;
+    let client = harness.client();
+
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "input": "Hello",
+            "stream": true
+        }))
+        .send()
+        .await
+        .expect("responses request without auth");
+    assert_eq!(response.status(), 401);
+    let error: Value = response.json().await.expect("responses auth error");
+    assert_eq!(error["error"]["code"], "invalid_api_key");
+
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("x-api-key", &key)
+        .json(&json!({
+            "model": "mock/mock-model",
+            "input": "Hello",
+            "stream": true
+        }))
+        .send()
+        .await
+        .expect("streaming responses request");
+    assert_eq!(response.status(), 200);
+    assert!(header_value(&response, "content-type").contains("text/event-stream"));
+    let stream = response.text().await.expect("responses stream");
+    assert!(stream.contains("event: response.created"));
+    assert!(stream.contains("event: response.output_text.delta"));
+    assert!(stream.contains("Hello"));
+    assert!(stream.contains("event: response.completed"));
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn responses_api_rejects_unsupported_semantics_explicitly() {
+    let harness = Harness::start().await;
+    harness
+        .seed_openai_provider(&["sk-responses-invalid"], None)
+        .await;
+    let (key, _) = harness.create_key(None).await;
+    let client = harness.client();
+
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "input": "Hello",
+            "previous_response_id": "resp_previous"
+        }))
+        .send()
+        .await
+        .expect("unsupported responses request");
+    assert_eq!(response.status(), 400);
+    let error: Value = response.json().await.expect("unsupported responses error");
+    assert_eq!(error["error"]["code"], "invalid_request");
+    assert!(error["error"]["message"]
+        .as_str()
+        .expect("error message")
+        .contains("previous_response_id"));
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn admin_management_actions_cover_provider_model_routing_and_keys() {
     let harness = Harness::start().await;
     harness.set_admin_token("admin-secret").await;
