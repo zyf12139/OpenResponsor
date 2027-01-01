@@ -3144,6 +3144,120 @@ async fn responses_api_converts_inputs_tools_and_non_streaming_output() {
 }
 
 #[tokio::test]
+async fn responses_api_maps_reasoning_and_function_call_metadata() {
+    let harness = Harness::start().await;
+    harness
+        .seed_openai_provider(&["sk-responses-tools"], None)
+        .await;
+    harness
+        .mock
+        .set_chat_reasoning("The lookup tool is needed.");
+    harness
+        .mock
+        .set_chat_tool_call("call_lookup", "lookup", "{\"key\":\"x\"}");
+    let (key, _) = harness.create_key(None).await;
+    let client = harness.client();
+
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "input": "Look up x",
+            "reasoning": {"effort": "high", "summary": "concise"},
+            "tools": [{
+                "type": "function",
+                "name": "lookup",
+                "parameters": {"type": "object", "properties": {"key": {"type": "string"}}}
+            }]
+        }))
+        .send()
+        .await
+        .expect("responses reasoning request");
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.expect("responses reasoning json");
+    assert_eq!(body["status"], "completed");
+    assert_eq!(body["output_text"], "");
+    assert_eq!(body["reasoning_summary"], "The lookup tool is needed.");
+    assert_eq!(body["reasoning"]["effort"], "high");
+    assert_eq!(body["output"][0]["type"], "reasoning");
+    assert_eq!(body["output"][1]["type"], "function_call");
+    assert_eq!(body["output"][1]["call_id"], "call_lookup");
+    assert_eq!(body["output"][1]["name"], "lookup");
+    assert_eq!(body["output"][1]["arguments"], "{\"key\":\"x\"}");
+
+    let request = harness
+        .mock
+        .requests()
+        .into_iter()
+        .find(|request| request.path == "/v1/chat/completions")
+        .expect("reasoning upstream request");
+    assert_eq!(request.body["reasoning"]["effort"], "high");
+    assert_eq!(request.body["reasoning_effort"], "high");
+    assert_eq!(request.body["reasoning_summary"], "concise");
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn responses_api_streams_reasoning_and_function_call_events_in_order() {
+    let harness = Harness::start().await;
+    harness
+        .seed_openai_provider(&["sk-responses-tools-stream"], None)
+        .await;
+    harness.mock.set_chat_reasoning("Think before calling.");
+    harness
+        .mock
+        .set_chat_tool_call("call_stream", "lookup", "{\"key\":\"y\"}");
+    let (key, _) = harness.create_key(None).await;
+    let client = harness.client();
+
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "input": "Look up y",
+            "stream": true,
+            "reasoning": {"effort": "low", "summary": "auto"},
+            "tools": [{
+                "type": "function",
+                "name": "lookup",
+                "parameters": {"type": "object"}
+            }]
+        }))
+        .send()
+        .await
+        .expect("streaming reasoning request");
+    assert_eq!(response.status(), 200);
+    let stream = response.text().await.expect("reasoning stream");
+    let created = stream
+        .find("event: response.created")
+        .expect("created event");
+    let reasoning = stream
+        .find("event: response.reasoning_summary_text.delta")
+        .expect("reasoning delta");
+    let arguments = stream
+        .find("event: response.function_call_arguments.delta")
+        .expect("arguments delta");
+    let arguments_done = stream
+        .find("event: response.function_call_arguments.done")
+        .expect("arguments done");
+    let completed = stream
+        .find("event: response.completed")
+        .expect("completed event");
+    assert!(created < reasoning);
+    assert!(reasoning < arguments);
+    assert!(arguments < arguments_done);
+    assert!(arguments_done < completed);
+    assert!(stream.contains("\"reasoning\":{\"effort\":\"low\",\"summary\":\"auto\"}"));
+    assert!(stream.contains("\"call_id\":\"call_stream\""));
+    assert!(stream.contains("\"arguments\":\"{\\\"key\\\":\\\"y\\\"}\""));
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn responses_api_converts_anthropic_upstream_response() {
     let harness = Harness::start().await;
     harness

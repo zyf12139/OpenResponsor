@@ -140,7 +140,7 @@ Azure 复用现有 OpenAI-compatible chat、embeddings、images 和 audio 端点
 
 ### 使用 OpenAI Responses API
 
-Responses 请求会复用现有 API Key、模型路由、配额、用量和凭据轮换。当前支持字符串或消息数组形式的 `input`、`instructions`、函数 `tools`、`tool_choice`、`parallel_tool_calls`、`max_output_tokens`、`temperature`、`top_p`、`metadata`、`user` 和基本流式输出：
+Responses 请求会复用现有 API Key、模型路由、配额、用量和凭据轮换。当前支持字符串或消息数组形式的 `input`、`instructions`、函数 `tools`、`tool_choice`、`parallel_tool_calls`、`max_output_tokens`、`temperature`、`top_p`、`metadata`、`user`、`reasoning`/`reasoning_summary`、`function_call`/`function_call_output` 和基本流式输出。响应会提供稳定的 `id`、`created_at`、`status`、`incomplete_details`、`output_text`、reasoning output item，以及 function call 的非流式和 SSE 事件 envelope：
 
 ```bash
 curl http://127.0.0.1:8787/v1/responses \
@@ -154,7 +154,7 @@ curl http://127.0.0.1:8787/v1/responses \
   }'
 ```
 
-`previous_response_id`、conversation/state persistence、reasoning 专属参数、图像输入和其他未实现字段会返回 `400 invalid_request`，错误消息会列出不支持的字段或语义；网关不会静默丢弃这些字段。
+网关不持久化 Responses 状态；`previous_response_id`、`conversation` 和 `store: true` 会返回明确的 `400 invalid_request`。图像输入、其他未实现字段以及无法安全转换到目标 Provider 的 reasoning 语义也会返回明确错误，不会静默丢弃。
 
 ### 使用 OpenAI Embeddings API
 
@@ -534,7 +534,7 @@ enabled = true
 尚未实现（M5 后续切片及 M6+）：
 
 - 桌面端
-- Responses 的完整状态持久化、previous response/conversation、reasoning 专属事件、图像输入与更完整的工具事件语义
+- Responses 的完整状态持久化、previous response/conversation、图像输入与更完整的工具事件语义
 - 更完整的 Azure 专属能力发现与资源级 deployment 管理
 - 模型内置价格目录、后台自动清理任务
 - 更复杂的路由条件（按请求参数/上下文窗口选择目标）与参数级策略

@@ -30,6 +30,8 @@ struct MockConfig {
     rate_limited_secrets: Vec<String>,
     forced_error: Option<(u16, Value)>,
     model_errors: HashMap<String, (u16, Value)>,
+    chat_tool_call: Option<(String, String, String)>,
+    chat_reasoning: Option<String>,
     stream_chunk_size: usize,
     stream_delay_ms: u64,
 }
@@ -40,6 +42,8 @@ impl Default for MockConfig {
             rate_limited_secrets: Vec::new(),
             forced_error: None,
             model_errors: HashMap::new(),
+            chat_tool_call: None,
+            chat_reasoning: None,
             stream_chunk_size: 7,
             stream_delay_ms: 2,
         }
@@ -157,6 +161,28 @@ impl MockUpstream {
             .expect("mock config lock")
             .model_errors
             .clear();
+    }
+
+    pub fn set_chat_tool_call(&self, call_id: &str, name: &str, arguments: &str) {
+        self.inner
+            .config
+            .lock()
+            .expect("mock config lock")
+            .chat_tool_call = Some((call_id.to_string(), name.to_string(), arguments.to_string()));
+    }
+
+    pub fn set_chat_reasoning(&self, reasoning: &str) {
+        self.inner
+            .config
+            .lock()
+            .expect("mock config lock")
+            .chat_reasoning = Some(reasoning.to_string());
+    }
+
+    pub fn clear_chat_semantics(&self) {
+        let mut config = self.inner.config.lock().expect("mock config lock");
+        config.chat_tool_call = None;
+        config.chat_reasoning = None;
     }
 
     pub fn set_stream_timing(&self, chunk_size: usize, delay_ms: u64) {
@@ -833,6 +859,20 @@ async fn chat_handler(
     if streaming {
         stream_response(&model, &body_json, &config)
     } else {
+        let mut message = json!({"role": "assistant", "content": "Hello from mock"});
+        let mut finish_reason = "stop";
+        if let Some(reasoning) = &config.chat_reasoning {
+            message["reasoning_content"] = Value::String(reasoning.clone());
+        }
+        if let Some((call_id, name, arguments)) = &config.chat_tool_call {
+            message["content"] = Value::Null;
+            message["tool_calls"] = json!([{
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": arguments}
+            }]);
+            finish_reason = "tool_calls";
+        }
         json_response(
             200,
             json!({
@@ -842,8 +882,8 @@ async fn chat_handler(
                 "model": model,
                 "choices": [{
                     "index": 0,
-                    "message": {"role": "assistant", "content": "Hello from mock"},
-                    "finish_reason": "stop"
+                    "message": message,
+                    "finish_reason": finish_reason
                 }],
                 "usage": {
                     "prompt_tokens": 5,
@@ -1008,18 +1048,71 @@ fn stream_response(model: &str, request: &Value, config: &MockConfig) -> Respons
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    let mut payloads = vec![
-        format!(
+    let mut payloads = vec![format!(
+        "data: {}\n\n",
+        json!({
+            "id": "chatcmpl-mock",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": model,
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]
+        })
+    )];
+    if let Some(reasoning) = &config.chat_reasoning {
+        payloads.push(format!(
             "data: {}\n\n",
             json!({
                 "id": "chatcmpl-mock",
                 "object": "chat.completion.chunk",
                 "created": 0,
                 "model": model,
-                "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]
+                "choices": [{"index": 0, "delta": {"reasoning_content": reasoning}, "finish_reason": null}]
             })
-        ),
-        format!(
+        ));
+    }
+    if let Some((call_id, name, arguments)) = &config.chat_tool_call {
+        let split_at = arguments.len() / 2;
+        let (first, second) = arguments.split_at(split_at);
+        payloads.push(format!(
+            "data: {}\n\n",
+            json!({
+                "id": "chatcmpl-mock",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": model,
+                "choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": first}
+                }]}, "finish_reason": null}]
+            })
+        ));
+        payloads.push(format!(
+            "data: {}\n\n",
+            json!({
+                "id": "chatcmpl-mock",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": model,
+                "choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0,
+                    "function": {"arguments": second}
+                }]}, "finish_reason": null}]
+            })
+        ));
+        payloads.push(format!(
+            "data: {}\n\n",
+            json!({
+                "id": "chatcmpl-mock",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": model,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+            })
+        ));
+    } else {
+        payloads.push(format!(
             "data: {}\n\n",
             json!({
                 "id": "chatcmpl-mock",
@@ -1028,8 +1121,8 @@ fn stream_response(model: &str, request: &Value, config: &MockConfig) -> Respons
                 "model": model,
                 "choices": [{"index": 0, "delta": {"content": "Hello"}, "finish_reason": null}]
             })
-        ),
-        format!(
+        ));
+        payloads.push(format!(
             "data: {}\n\n",
             json!({
                 "id": "chatcmpl-mock",
@@ -1038,8 +1131,8 @@ fn stream_response(model: &str, request: &Value, config: &MockConfig) -> Respons
                 "model": model,
                 "choices": [{"index": 0, "delta": {"content": " world"}, "finish_reason": null}]
             })
-        ),
-        format!(
+        ));
+        payloads.push(format!(
             "data: {}\n\n",
             json!({
                 "id": "chatcmpl-mock",
@@ -1048,8 +1141,8 @@ fn stream_response(model: &str, request: &Value, config: &MockConfig) -> Respons
                 "model": model,
                 "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
             })
-        ),
-    ];
+        ));
+    }
     if include_usage {
         payloads.push(format!(
             "data: {}\n\n",

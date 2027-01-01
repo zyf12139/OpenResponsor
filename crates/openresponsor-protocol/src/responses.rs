@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use openresponsor_core::TokenUsage;
 use serde_json::{json, Map, Value};
@@ -15,12 +15,17 @@ const SUPPORTED_FIELDS: &[&str] = &[
     "max_output_tokens",
     "model",
     "parallel_tool_calls",
+    "reasoning",
+    "reasoning_summary",
     "stream",
+    "store",
     "temperature",
     "tool_choice",
     "tools",
     "top_p",
     "user",
+    "previous_response_id",
+    "conversation",
 ];
 
 fn conversion_error(message: impl Into<String>) -> ConversionError {
@@ -34,6 +39,125 @@ fn require_string(object: &Map<String, Value>, name: &str) -> Result<String, Con
         .map(ToString::to_string)
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| conversion_error(format!("'{name}' must be a non-empty string")))
+}
+
+const REASONING_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
+const REASONING_SUMMARIES: &[&str] = &["auto", "concise", "detailed", "none"];
+
+fn validate_enum_string(
+    value: &Value,
+    field: &str,
+    allowed: &[&str],
+) -> Result<String, ConversionError> {
+    let value = value
+        .as_str()
+        .ok_or_else(|| conversion_error(format!("'{field}' must be a string")))?;
+    if !allowed.contains(&value) {
+        return Err(conversion_error(format!(
+            "'{field}' must be one of: {}",
+            allowed.join(", ")
+        )));
+    }
+    Ok(value.to_string())
+}
+
+fn validate_reasoning_fields(
+    object: &Map<String, Value>,
+) -> Result<Option<Value>, ConversionError> {
+    let reasoning = match object.get("reasoning") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let reasoning = value
+                .as_object()
+                .ok_or_else(|| conversion_error("'reasoning' must be an object or null"))?;
+            for key in reasoning.keys() {
+                if key != "effort" && key != "summary" {
+                    return Err(conversion_error(format!(
+                        "unsupported Responses reasoning field '{key}'"
+                    )));
+                }
+            }
+            let mut normalized = Map::new();
+            if let Some(effort) = reasoning.get("effort") {
+                if !effort.is_null() {
+                    normalized.insert(
+                        "effort".to_string(),
+                        Value::String(validate_enum_string(
+                            effort,
+                            "reasoning.effort",
+                            REASONING_EFFORTS,
+                        )?),
+                    );
+                }
+            }
+            if let Some(summary) = reasoning.get("summary") {
+                if !summary.is_null() {
+                    normalized.insert(
+                        "summary".to_string(),
+                        Value::String(validate_enum_string(
+                            summary,
+                            "reasoning.summary",
+                            REASONING_SUMMARIES,
+                        )?),
+                    );
+                }
+            }
+            Some(Value::Object(normalized))
+        }
+    };
+
+    let top_level_summary = match object.get("reasoning_summary") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(Value::String(validate_enum_string(
+            value,
+            "reasoning_summary",
+            REASONING_SUMMARIES,
+        )?)),
+    };
+
+    if let (Some(Value::Object(reasoning)), Some(summary)) = (&reasoning, &top_level_summary) {
+        if let Some(existing) = reasoning.get("summary") {
+            if existing != summary {
+                return Err(conversion_error(
+                    "'reasoning.summary' and 'reasoning_summary' must match",
+                ));
+            }
+        }
+    }
+
+    match (reasoning, top_level_summary) {
+        (Some(Value::Object(mut reasoning)), Some(summary)) => {
+            reasoning.entry("summary".to_string()).or_insert(summary);
+            Ok(Some(Value::Object(reasoning)))
+        }
+        (Some(value), None) => Ok(Some(value)),
+        (None, Some(summary)) => Ok(Some(json!({"summary": summary}))),
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => Err(conversion_error("'reasoning' must be an object or null")),
+    }
+}
+
+fn validate_state_fields(object: &Map<String, Value>) -> Result<(), ConversionError> {
+    for name in ["previous_response_id", "conversation"] {
+        if let Some(value) = object.get(name) {
+            if !value.is_null() {
+                return Err(conversion_error(format!(
+                    "Responses state field '{name}' is not supported; this gateway does not persist response state"
+                )));
+            }
+        }
+    }
+    if let Some(store) = object.get("store") {
+        let store = store
+            .as_bool()
+            .ok_or_else(|| conversion_error("'store' must be a boolean"))?;
+        if store {
+            return Err(conversion_error(
+                "Responses state field 'store' is not supported; this gateway does not persist response state",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn content_to_chat(value: &Value) -> Result<Value, ConversionError> {
@@ -295,6 +419,8 @@ pub fn responses_to_chat_request(responses: &Value) -> Result<Value, ConversionE
             unsupported.join(", ")
         )));
     }
+    validate_state_fields(object)?;
+    let reasoning = validate_reasoning_fields(object)?;
 
     let model = require_string(object, "model")?;
     let input = object
@@ -357,6 +483,15 @@ pub fn responses_to_chat_request(responses: &Value) -> Result<Value, ConversionE
             .ok_or_else(|| conversion_error("'max_output_tokens' must be a positive integer"))?;
         chat.insert("max_completion_tokens".to_string(), json!(value));
     }
+    if let Some(reasoning) = reasoning {
+        if let Some(effort) = reasoning.get("effort") {
+            chat.insert("reasoning_effort".to_string(), effort.clone());
+        }
+        if let Some(summary) = reasoning.get("summary") {
+            chat.insert("reasoning_summary".to_string(), summary.clone());
+        }
+        chat.insert("reasoning".to_string(), reasoning);
+    }
 
     Ok(Value::Object(chat))
 }
@@ -370,6 +505,60 @@ fn text_from_content(content: Option<&Value>) -> String {
             .collect(),
         _ => String::new(),
     }
+}
+
+fn value_to_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(values) => values.iter().map(value_to_text).collect(),
+        Value::Object(object) => {
+            for key in ["text", "summary", "content", "reasoning_summary"] {
+                if let Some(value) = object.get(key) {
+                    let text = value_to_text(value);
+                    if !text.is_empty() {
+                        return text;
+                    }
+                }
+            }
+            String::new()
+        }
+        _ => String::new(),
+    }
+}
+
+fn reasoning_text_from_message(message: &Value) -> String {
+    for key in ["reasoning_content", "reasoning_summary", "reasoning"] {
+        if let Some(value) = message.get(key) {
+            let text = value_to_text(value);
+            if !text.is_empty() {
+                return text;
+            }
+        }
+    }
+    String::new()
+}
+
+fn response_reasoning_options(request: Option<&Value>) -> Value {
+    let mut options = Map::new();
+    let Some(object) = request.and_then(Value::as_object) else {
+        return json!({"effort": null, "summary": null});
+    };
+    if let Some(reasoning) = object.get("reasoning").and_then(Value::as_object) {
+        if let Some(effort) = reasoning.get("effort") {
+            options.insert("effort".to_string(), effort.clone());
+        }
+        if let Some(summary) = reasoning.get("summary") {
+            options.insert("summary".to_string(), summary.clone());
+        }
+    }
+    if let Some(summary) = object.get("reasoning_summary") {
+        options
+            .entry("summary".to_string())
+            .or_insert_with(|| summary.clone());
+    }
+    options.entry("effort".to_string()).or_insert(Value::Null);
+    options.entry("summary".to_string()).or_insert(Value::Null);
+    Value::Object(options)
 }
 
 fn response_usage(usage: &TokenUsage) -> Value {
@@ -388,6 +577,17 @@ pub fn chat_response_to_responses(
     requested_model: &str,
     usage: &TokenUsage,
 ) -> Value {
+    chat_response_to_responses_with_request(chat, requested_model, usage, None)
+}
+
+/// Convert a Chat Completions response into an OpenAI Responses envelope while
+/// retaining request-level reasoning metadata.
+pub fn chat_response_to_responses_with_request(
+    chat: &Value,
+    requested_model: &str,
+    usage: &TokenUsage,
+    request: Option<&Value>,
+) -> Value {
     let source_id = chat.get("id").and_then(Value::as_str).unwrap_or("response");
     let id = if source_id.starts_with("resp_") {
         source_id.to_string()
@@ -399,13 +599,27 @@ pub fn chat_response_to_responses(
         .and_then(Value::as_i64)
         .unwrap_or_else(unix_now);
     let mut output = Vec::new();
+    let mut output_text = String::new();
+    let mut reasoning_summary = String::new();
     let mut status = "completed";
     let mut incomplete_details = Value::Null;
 
     if let Some(choices) = chat.get("choices").and_then(Value::as_array) {
         for (index, choice) in choices.iter().enumerate() {
             let message = choice.get("message").cloned().unwrap_or(Value::Null);
+            let reasoning_text = reasoning_text_from_message(&message);
+            if !reasoning_text.is_empty() {
+                reasoning_summary.push_str(&reasoning_text);
+                output.push(json!({
+                    "type": "reasoning",
+                    "id": format!("rs_{id}_{index}"),
+                    "status": "completed",
+                    "summary": [{"type": "summary_text", "text": reasoning_text}],
+                    "content": [],
+                }));
+            }
             let text = text_from_content(message.get("content"));
+            output_text.push_str(&text);
             let tool_calls = message
                 .get("tool_calls")
                 .and_then(Value::as_array)
@@ -446,16 +660,23 @@ pub fn chat_response_to_responses(
                     .unwrap_or_else(|| "{}".to_string());
                 output.push(json!({
                     "type": "function_call",
-                    "id": format!("fc_{id}_{tool_index}"),
+                    "id": format!("fc_{id}_{index}_{tool_index}"),
                     "call_id": call_id,
                     "name": name,
                     "arguments": arguments,
                     "status": "completed",
                 }));
             }
-            if choice.get("finish_reason").and_then(Value::as_str) == Some("length") {
-                status = "incomplete";
-                incomplete_details = json!({"reason": "max_output_tokens"});
+            match choice.get("finish_reason").and_then(Value::as_str) {
+                Some("length") => {
+                    status = "incomplete";
+                    incomplete_details = json!({"reason": "max_output_tokens"});
+                }
+                Some("content_filter") => {
+                    status = "incomplete";
+                    incomplete_details = json!({"reason": "content_filter"});
+                }
+                _ => {}
             }
         }
     }
@@ -468,7 +689,17 @@ pub fn chat_response_to_responses(
         "incomplete_details": incomplete_details,
         "model": requested_model,
         "output": output,
-        "parallel_tool_calls": true,
+        "output_text": output_text,
+        "reasoning": response_reasoning_options(request),
+        "reasoning_summary": if reasoning_summary.is_empty() {
+            Value::Null
+        } else {
+            Value::String(reasoning_summary)
+        },
+        "parallel_tool_calls": chat
+            .get("parallel_tool_calls")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
         "usage": response_usage(usage),
     })
 }
@@ -488,6 +719,7 @@ fn frame_data(frame: &[u8]) -> Option<String> {
 #[derive(Debug, Clone)]
 struct ToolCallState {
     id: String,
+    item_id: String,
     name: String,
     arguments: String,
     output_index: usize,
@@ -507,50 +739,166 @@ pub struct ResponsesStream {
     started: bool,
     message_started: bool,
     text: String,
-    tool_calls: HashMap<usize, ToolCallState>,
+    reasoning_text: String,
+    tool_calls: BTreeMap<usize, ToolCallState>,
+    request: Option<Value>,
+    next_output_index: usize,
+    message_output_index: Option<usize>,
+    reasoning_output_index: Option<usize>,
     finish_reason: Option<String>,
     done: bool,
 }
 
 impl ResponsesStream {
     pub fn for_openai(input_estimate: i64, model_hint: &str) -> Self {
+        Self::for_openai_with_request(input_estimate, model_hint, None)
+    }
+
+    pub fn for_openai_with_request(
+        input_estimate: i64,
+        model_hint: &str,
+        request: Option<&Value>,
+    ) -> Self {
+        Self::new(
+            StreamSource::OpenAi(UsageAccumulator::new(input_estimate)),
+            model_hint,
+            request,
+        )
+    }
+
+    fn new(source: StreamSource, model_hint: &str, request: Option<&Value>) -> Self {
+        let created_at = unix_now();
         Self {
-            source: StreamSource::OpenAi(UsageAccumulator::new(input_estimate)),
-            response_id: format!("resp_{}_{}", model_hint.replace('/', "_"), unix_now()),
+            source,
+            response_id: format!("resp_{}_{}", model_hint.replace('/', "_"), created_at),
             model: model_hint.to_string(),
-            created_at: unix_now(),
+            created_at,
             started: false,
             message_started: false,
             text: String::new(),
-            tool_calls: HashMap::new(),
+            reasoning_text: String::new(),
+            tool_calls: BTreeMap::new(),
+            request: request.cloned(),
+            next_output_index: 0,
+            message_output_index: None,
+            reasoning_output_index: None,
             finish_reason: None,
             done: false,
         }
     }
 
     pub fn for_anthropic(input_estimate: i64, model_hint: &str) -> Self {
-        Self {
-            source: StreamSource::Anthropic(AnthropicToOpenAiStream::new(
-                input_estimate,
-                model_hint,
-            )),
-            response_id: format!("resp_{}_{}", model_hint.replace('/', "_"), unix_now()),
-            model: model_hint.to_string(),
-            created_at: unix_now(),
-            started: false,
-            message_started: false,
-            text: String::new(),
-            tool_calls: HashMap::new(),
-            finish_reason: None,
-            done: false,
-        }
+        Self::for_anthropic_with_request(input_estimate, model_hint, None)
     }
 
-    fn usage_now(&self) -> TokenUsage {
-        match &self.source {
-            StreamSource::OpenAi(tracker) => tracker.current_usage(),
-            StreamSource::Anthropic(translator) => translator.usage().unwrap_or_default(),
+    pub fn for_anthropic_with_request(
+        input_estimate: i64,
+        model_hint: &str,
+        request: Option<&Value>,
+    ) -> Self {
+        Self::new(
+            StreamSource::Anthropic(AnthropicToOpenAiStream::new(input_estimate, model_hint)),
+            model_hint,
+            request,
+        )
+    }
+
+    fn message_item_id(&self) -> String {
+        format!("msg_{}_0", self.response_id)
+    }
+
+    fn reasoning_item_id(&self) -> String {
+        format!("rs_{}_0", self.response_id)
+    }
+
+    fn function_item_id(&self, index: usize) -> String {
+        format!("fc_{}_0_{index}", self.response_id)
+    }
+
+    fn allocate_output_index(&mut self) -> usize {
+        let index = self.next_output_index;
+        self.next_output_index += 1;
+        index
+    }
+
+    fn ensure_reasoning_started(&mut self, out: &mut Vec<Vec<u8>>) {
+        self.ensure_started(out);
+        if self.reasoning_output_index.is_some() {
+            return;
         }
+        let output_index = self.allocate_output_index();
+        self.reasoning_output_index = Some(output_index);
+        out.push(event_frame(
+            "response.output_item.added",
+            &json!({
+                "type": "response.output_item.added",
+                "output_index": output_index,
+                "item": {
+                    "type": "reasoning",
+                    "id": self.reasoning_item_id(),
+                    "status": "in_progress",
+                    "summary": [],
+                    "content": [],
+                },
+            }),
+        ));
+    }
+
+    fn consume_reasoning_delta(&mut self, delta: &Value, out: &mut Vec<Vec<u8>>) {
+        let text = ["reasoning_content", "reasoning_summary", "reasoning"]
+            .iter()
+            .find_map(|key| delta.get(*key).map(value_to_text))
+            .unwrap_or_default();
+        if text.is_empty() {
+            return;
+        }
+        self.ensure_reasoning_started(out);
+        self.reasoning_text.push_str(&text);
+        out.push(event_frame(
+            "response.reasoning_summary_text.delta",
+            &json!({
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": self.reasoning_item_id(),
+                "output_index": self.reasoning_output_index,
+                "summary_index": 0,
+                "delta": text,
+            }),
+        ));
+    }
+
+    fn message_output_item(&self) -> Value {
+        json!({
+            "type": "message",
+            "id": self.message_item_id(),
+            "status": "completed",
+            "role": "assistant",
+            "content": if self.text.is_empty() {
+                json!([])
+            } else {
+                json!([{"type": "output_text", "text": self.text, "annotations": []}])
+            },
+        })
+    }
+
+    fn reasoning_output_item(&self) -> Value {
+        json!({
+            "type": "reasoning",
+            "id": self.reasoning_item_id(),
+            "status": "completed",
+            "summary": [{"type": "summary_text", "text": self.reasoning_text}],
+            "content": [],
+        })
+    }
+
+    fn function_output_item(&self, call: &ToolCallState) -> Value {
+        json!({
+            "type": "function_call",
+            "id": call.item_id,
+            "call_id": call.id,
+            "name": call.name,
+            "arguments": call.arguments,
+            "status": "completed",
+        })
     }
 
     fn response_skeleton(&self, status: &str) -> Value {
@@ -562,6 +910,9 @@ impl ResponsesStream {
             "incomplete_details": null,
             "model": self.model,
             "output": [],
+            "output_text": "",
+            "reasoning": response_reasoning_options(self.request.as_ref()),
+            "reasoning_summary": null,
             "parallel_tool_calls": true,
             "usage": Value::Null,
         })
@@ -584,14 +935,16 @@ impl ResponsesStream {
             return;
         }
         self.message_started = true;
+        let output_index = self.allocate_output_index();
+        self.message_output_index = Some(output_index);
         out.push(event_frame(
             "response.output_item.added",
             &json!({
                 "type": "response.output_item.added",
-                "output_index": 0,
+                "output_index": output_index,
                 "item": {
                     "type": "message",
-                    "id": format!("msg_{}", self.response_id),
+                    "id": self.message_item_id(),
                     "status": "in_progress",
                     "role": "assistant",
                     "content": [],
@@ -600,21 +953,30 @@ impl ResponsesStream {
         ));
     }
 
+    fn usage_now(&self) -> TokenUsage {
+        match &self.source {
+            StreamSource::OpenAi(tracker) => tracker.current_usage(),
+            StreamSource::Anthropic(translator) => translator.usage().unwrap_or_default(),
+        }
+    }
+
     fn consume_chat_chunk(&mut self, chunk: &Value, out: &mut Vec<Vec<u8>>) {
         let Some(choice) = chunk.pointer("/choices/0") else {
             return;
         };
         let delta = choice.get("delta").cloned().unwrap_or(Value::Null);
+        self.consume_reasoning_delta(&delta, out);
         if let Some(text) = delta.get("content").and_then(Value::as_str) {
             if !text.is_empty() {
                 self.ensure_message_started(out);
                 self.text.push_str(text);
+                let output_index = self.message_output_index.unwrap_or(0);
                 out.push(event_frame(
                     "response.output_text.delta",
                     &json!({
                         "type": "response.output_text.delta",
-                        "item_id": format!("msg_{}", self.response_id),
-                        "output_index": 0,
+                        "item_id": self.message_item_id(),
+                        "output_index": output_index,
                         "content_index": 0,
                         "delta": text,
                     }),
@@ -628,7 +990,7 @@ impl ResponsesStream {
                     .get("index")
                     .and_then(Value::as_u64)
                     .unwrap_or(self.tool_calls.len() as u64) as usize;
-                let entry = self.tool_calls.entry(index).or_insert_with(|| {
+                if !self.tool_calls.contains_key(&index) {
                     let id = call
                         .get("id")
                         .and_then(Value::as_str)
@@ -639,7 +1001,8 @@ impl ResponsesStream {
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string();
-                    let output_index = index + 1;
+                    let output_index = self.allocate_output_index();
+                    let item_id = self.function_item_id(index);
                     out.push(event_frame(
                         "response.output_item.added",
                         &json!({
@@ -647,7 +1010,7 @@ impl ResponsesStream {
                             "output_index": output_index,
                             "item": {
                                 "type": "function_call",
-                                "id": format!("fc_{}_{}", self.response_id, index),
+                                "id": item_id,
                                 "call_id": id,
                                 "name": name,
                                 "arguments": "",
@@ -655,13 +1018,21 @@ impl ResponsesStream {
                             },
                         }),
                     ));
-                    ToolCallState {
-                        id,
-                        name,
-                        arguments: String::new(),
-                        output_index,
-                    }
-                });
+                    self.tool_calls.insert(
+                        index,
+                        ToolCallState {
+                            id,
+                            item_id,
+                            name,
+                            arguments: String::new(),
+                            output_index,
+                        },
+                    );
+                }
+                let entry = self
+                    .tool_calls
+                    .get_mut(&index)
+                    .expect("tool call inserted above");
                 if let Some(id) = call.get("id").and_then(Value::as_str) {
                     entry.id = id.to_string();
                 }
@@ -671,12 +1042,14 @@ impl ResponsesStream {
                 if let Some(arguments) = call.pointer("/function/arguments").and_then(Value::as_str)
                 {
                     entry.arguments.push_str(arguments);
+                    let output_index = entry.output_index;
+                    let item_id = entry.item_id.clone();
                     out.push(event_frame(
                         "response.function_call_arguments.delta",
                         &json!({
                             "type": "response.function_call_arguments.delta",
-                            "item_id": format!("fc_{}_{}", self.response_id, index),
-                            "output_index": entry.output_index,
+                            "item_id": item_id,
+                            "output_index": output_index,
                             "delta": arguments,
                         }),
                     ));
@@ -692,33 +1065,68 @@ impl ResponsesStream {
         if self.done {
             return;
         }
-        self.ensure_message_started(out);
-        if !self.text.is_empty() {
+        self.ensure_started(out);
+        if !self.reasoning_text.is_empty() {
+            let output_index = self.reasoning_output_index.unwrap_or(0);
             out.push(event_frame(
-                "response.output_text.done",
+                "response.reasoning_summary_text.done",
                 &json!({
-                    "type": "response.output_text.done",
-                    "item_id": format!("msg_{}", self.response_id),
-                    "output_index": 0,
-                    "content_index": 0,
-                    "text": self.text,
+                    "type": "response.reasoning_summary_text.done",
+                    "item_id": self.reasoning_item_id(),
+                    "output_index": output_index,
+                    "summary_index": 0,
+                    "text": self.reasoning_text,
+                }),
+            ));
+            out.push(event_frame(
+                "response.output_item.done",
+                &json!({
+                    "type": "response.output_item.done",
+                    "output_index": output_index,
+                    "item": self.reasoning_output_item(),
+                }),
+            ));
+        }
+        if self.tool_calls.is_empty() || !self.text.is_empty() {
+            self.ensure_message_started(out);
+            let output_index = self.message_output_index.unwrap_or(0);
+            if !self.text.is_empty() {
+                out.push(event_frame(
+                    "response.output_text.done",
+                    &json!({
+                        "type": "response.output_text.done",
+                        "item_id": self.message_item_id(),
+                        "output_index": output_index,
+                        "content_index": 0,
+                        "text": self.text,
+                    }),
+                ));
+            }
+            out.push(event_frame(
+                "response.output_item.done",
+                &json!({
+                    "type": "response.output_item.done",
+                    "output_index": output_index,
+                    "item": self.message_output_item(),
                 }),
             ));
         }
         for call in self.tool_calls.values() {
             out.push(event_frame(
+                "response.function_call_arguments.done",
+                &json!({
+                    "type": "response.function_call_arguments.done",
+                    "item_id": call.item_id,
+                    "output_index": call.output_index,
+                    "arguments": call.arguments,
+                }),
+            ));
+            out.push(event_frame(
                 "response.output_item.done",
                 &json!({
                     "type": "response.output_item.done",
                     "output_index": call.output_index,
-                    "item": {
-                        "type": "function_call",
-                        "id": format!("fc_{}_{}", self.response_id, call.output_index - 1),
-                        "call_id": call.id,
-                        "name": call.name,
-                        "arguments": call.arguments,
-                        "status": "completed",
-                    },
+                    "item": self.function_output_item(call),
                 }),
             ));
         }
@@ -738,6 +1146,10 @@ impl ResponsesStream {
                 .collect();
             json!({"role": "assistant", "content": Value::Null, "tool_calls": calls})
         };
+        let mut message = message;
+        if !self.reasoning_text.is_empty() {
+            message["reasoning_content"] = Value::String(self.reasoning_text.clone());
+        }
         let finish_reason = self.finish_reason.as_deref().unwrap_or("stop");
         let chat = json!({
             "id": self.response_id,
@@ -749,7 +1161,12 @@ impl ResponsesStream {
                 "finish_reason": finish_reason,
             }],
         });
-        let response = chat_response_to_responses(&chat, &self.model, &self.usage_now());
+        let response = chat_response_to_responses_with_request(
+            &chat,
+            &self.model,
+            &self.usage_now(),
+            self.request.as_ref(),
+        );
         out.push(event_frame(
             "response.completed",
             &json!({"type": "response.completed", "response": response}),
@@ -864,6 +1281,138 @@ mod tests {
         }))
         .expect_err("unsupported field");
         assert!(error.0.contains("previous_response_id"));
+    }
+
+    #[test]
+    fn validates_reasoning_and_rejects_state_persistence() {
+        let chat = responses_to_chat_request(&json!({
+            "model": "gpt-4.1",
+            "input": "Think carefully",
+            "reasoning": {"effort": "high", "summary": "concise"},
+            "reasoning_summary": "concise",
+            "store": false
+        }))
+        .expect("reasoning conversion");
+        assert_eq!(chat["reasoning"]["effort"], "high");
+        assert_eq!(chat["reasoning"]["summary"], "concise");
+        assert_eq!(chat["reasoning_effort"], "high");
+        assert_eq!(chat["reasoning_summary"], "concise");
+
+        let error = responses_to_chat_request(&json!({
+            "model": "gpt-4.1",
+            "input": "Hello",
+            "conversation": "conv_1"
+        }))
+        .expect_err("state persistence must be rejected");
+        assert!(error.0.contains("does not persist response state"));
+    }
+
+    #[test]
+    fn maps_reasoning_function_calls_and_response_metadata() {
+        let response = chat_response_to_responses(
+            &json!({
+                "id": "chatcmpl-tool",
+                "created": 42,
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "reasoning_content": "I should call the tool.",
+                        "tool_calls": [{
+                            "id": "call_lookup",
+                            "type": "function",
+                            "function": {"name": "lookup", "arguments": "{\"key\":\"x\"}"}
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            }),
+            "gpt-4.1",
+            &TokenUsage {
+                input_tokens: 5,
+                output_tokens: 7,
+                cached_input_tokens: 0,
+                reasoning_tokens: 3,
+                estimated: false,
+            },
+        );
+        assert_eq!(response["id"], "resp_chatcmpl-tool");
+        assert_eq!(response["created_at"], 42);
+        assert_eq!(response["status"], "completed");
+        assert_eq!(response["output_text"], "");
+        assert_eq!(response["reasoning_summary"], "I should call the tool.");
+        assert_eq!(response["output"][0]["type"], "reasoning");
+        assert_eq!(response["output"][1]["type"], "function_call");
+        assert_eq!(response["output"][1]["call_id"], "call_lookup");
+        assert_eq!(response["output"][1]["arguments"], "{\"key\":\"x\"}");
+        assert_eq!(
+            response["usage"]["output_tokens_details"]["reasoning_tokens"],
+            3
+        );
+    }
+
+    #[test]
+    fn streams_reasoning_and_function_call_events_in_order() {
+        let request = json!({
+            "model": "gpt-4.1",
+            "input": "Call lookup",
+            "reasoning": {"effort": "low", "summary": "auto"}
+        });
+        let mut stream =
+            ResponsesStream::for_openai_with_request(4, "mock/mock-model", Some(&request));
+        let mut output = String::new();
+        for data in [
+            json!({
+                "choices": [{"index": 0, "delta": {"reasoning_content": "Think"}, "finish_reason": null}]
+            }),
+            json!({
+                "choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "call_lookup",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": "{\"key\":"}
+                }]}, "finish_reason": null}]
+            }),
+            json!({
+                "choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0,
+                    "function": {"arguments": "\"x\"}"}
+                }]}, "finish_reason": "tool_calls"}]
+            }),
+        ] {
+            for frame in stream.on_event(&SseEvent {
+                data: data.to_string(),
+                ..SseEvent::default()
+            }) {
+                output.push_str(std::str::from_utf8(&frame).expect("UTF-8 event"));
+            }
+        }
+        for frame in stream.on_event(&SseEvent {
+            data: "[DONE]".to_string(),
+            ..SseEvent::default()
+        }) {
+            output.push_str(std::str::from_utf8(&frame).expect("UTF-8 event"));
+        }
+        let created = output
+            .find("event: response.created")
+            .expect("created event");
+        let reasoning = output
+            .find("event: response.reasoning_summary_text.delta")
+            .expect("reasoning event");
+        let arguments = output
+            .find("event: response.function_call_arguments.delta")
+            .expect("arguments event");
+        let arguments_done = output
+            .find("event: response.function_call_arguments.done")
+            .expect("arguments done event");
+        let completed = output
+            .find("event: response.completed")
+            .expect("completed event");
+        assert!(created < reasoning);
+        assert!(reasoning < arguments);
+        assert!(arguments < arguments_done);
+        assert!(arguments_done < completed);
+        assert!(output.contains("\"reasoning\":{\"effort\":\"low\",\"summary\":\"auto\"}"));
     }
 
     #[test]

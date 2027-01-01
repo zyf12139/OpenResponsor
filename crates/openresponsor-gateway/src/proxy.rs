@@ -683,8 +683,20 @@ fn prepare_upstream_request(
         (
             IngressProtocol::OpenAiChat | IngressProtocol::OpenAiResponses,
             UpstreamProtocol::AnthropicMessages,
-        ) => convert::openai_to_anthropic_request(raw, &candidate.model.upstream_model_id)
-            .map_err(|err| err.to_string()),
+        ) => {
+            if raw.get("reasoning").is_some_and(|value| !value.is_null())
+                || raw
+                    .get("reasoning_summary")
+                    .is_some_and(|value| !value.is_null())
+            {
+                return Err(
+                    "Responses reasoning fields are not supported when routing to an Anthropic provider"
+                        .to_string(),
+                );
+            }
+            convert::openai_to_anthropic_request(raw, &candidate.model.upstream_model_id)
+                .map_err(|err| err.to_string())
+        }
         (IngressProtocol::AnthropicMessages, UpstreamProtocol::AnthropicMessages) => {
             let mut body = raw.clone();
             let Some(object) = body.as_object_mut() else {
@@ -1979,7 +1991,7 @@ async fn handle_proxy(
             }
         }
     } else {
-        request_json
+        request_json.clone()
     };
 
     let streaming = body_json
@@ -2358,10 +2370,11 @@ async fn handle_proxy(
                                 )
                             }
                             (IngressProtocol::OpenAiResponses, UpstreamProtocol::OpenAiChat) => {
-                                openresponsor_protocol::responses::chat_response_to_responses(
+                                openresponsor_protocol::responses::chat_response_to_responses_with_request(
                                     upstream_json,
                                     &requested_model,
                                     &usage,
+                                    Some(&request_json),
                                 )
                             }
                             (
@@ -2372,10 +2385,11 @@ async fn handle_proxy(
                                     upstream_json,
                                     &candidate.model.id,
                                 );
-                                openresponsor_protocol::responses::chat_response_to_responses(
+                                openresponsor_protocol::responses::chat_response_to_responses_with_request(
                                     &chat_response,
                                     &requested_model,
                                     &usage,
+                                    Some(&request_json),
                                 )
                             }
                             _ => unreachable!("unsupported protocol conversion"),
@@ -2467,9 +2481,10 @@ async fn handle_proxy(
                                 true,
                             ),
                             (IngressProtocol::OpenAiResponses, UpstreamProtocol::OpenAiChat) => (
-                                Box::new(ResponsesStream::for_openai(
+                                Box::new(ResponsesStream::for_openai_with_request(
                                     input_estimate,
                                     &candidate.model.id,
+                                    Some(&request_json),
                                 )),
                                 false,
                             ),
@@ -2477,9 +2492,10 @@ async fn handle_proxy(
                                 IngressProtocol::OpenAiResponses,
                                 UpstreamProtocol::AnthropicMessages,
                             ) => (
-                                Box::new(ResponsesStream::for_anthropic(
+                                Box::new(ResponsesStream::for_anthropic_with_request(
                                     input_estimate,
                                     &candidate.model.id,
+                                    Some(&request_json),
                                 )),
                                 false,
                             ),
