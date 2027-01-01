@@ -1645,6 +1645,64 @@ async fn tpm_and_concurrency_limits_reject_requests() {
 }
 
 #[tokio::test]
+async fn embedded_web_ui_is_served_and_can_be_disabled() {
+    let harness = Harness::start().await;
+    let client = harness.client();
+
+    let response = client
+        .get(format!("{}/", harness.base_url))
+        .send()
+        .await
+        .expect("web index");
+    assert_eq!(response.status(), 200);
+    assert!(header_value(&response, "content-type").contains("text/html"));
+    let index = response.text().await.expect("web index body");
+    assert!(index.contains("OpenResponsor Control Plane"));
+    assert!(!index.contains("admin-secret"));
+
+    let response = client
+        .get(format!("{}/assets/app.js", harness.base_url))
+        .send()
+        .await
+        .expect("web app javascript");
+    assert_eq!(response.status(), 200);
+    assert!(header_value(&response, "content-type").contains("text/javascript"));
+    assert!(response
+        .text()
+        .await
+        .expect("web app javascript body")
+        .contains("/api/v1/overview"));
+
+    harness.shutdown().await;
+
+    let mut config = BootstrapConfig::default();
+    config.web.enabled = false;
+    let harness = Harness::start_with_config(config).await;
+
+    let response = client
+        .get(format!("{}/", harness.base_url))
+        .send()
+        .await
+        .expect("disabled web index");
+    assert_eq!(response.status(), 404);
+
+    let response = client
+        .get(format!("{}/assets/styles.css", harness.base_url))
+        .send()
+        .await
+        .expect("disabled web stylesheet");
+    assert_eq!(response.status(), 404);
+
+    let response = client
+        .get(format!("{}/healthz", harness.base_url))
+        .send()
+        .await
+        .expect("healthz with disabled web");
+    assert_eq!(response.status(), 200);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn admin_api_audit_export_import_and_metrics_work() {
     let mut config = BootstrapConfig::default();
     config.metrics.enabled = true;

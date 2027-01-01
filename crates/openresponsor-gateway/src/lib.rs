@@ -4,6 +4,7 @@ mod errors;
 mod metrics;
 mod proxy;
 mod streaming;
+mod web;
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -76,6 +77,9 @@ impl GatewayState {
         Router::new()
             .route("/healthz", get(healthz))
             .route("/readyz", get(readyz))
+            .route("/", get(web::index))
+            .route("/assets/app.js", get(web::app_js))
+            .route("/assets/styles.css", get(web::styles_css))
             .route("/metrics", get(admin::metrics))
             .route("/v1/models", get(proxy::list_models))
             .route("/v1/chat/completions", post(proxy::chat_completions))

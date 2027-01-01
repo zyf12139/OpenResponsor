@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>OpenResponsor Control Plane</title>
+    <link rel="stylesheet" href="/assets/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-mark">OR</div>
+          <div>
+            <strong>OpenResponsor</strong>
+            <span>Control plane</span>
+          </div>
+        </div>
+        <nav class="nav" aria-label="Primary">
+          <button class="nav-item active" data-view="dashboard">Dashboard</button>
+          <button class="nav-item" data-view="providers">Providers</button>
+          <button class="nav-item" data-view="models">Models</button>
+          <button class="nav-item" data-view="virtual-models">Virtual models</button>
+          <button class="nav-item" data-view="keys">API keys</button>
+          <button class="nav-item" data-view="usage">Usage &amp; logs</button>
+          <button class="nav-item" data-view="settings">Settings</button>
+        </nav>
+        <div class="sidebar-foot">
+          <span class="status-dot" id="connection-dot"></span>
+          <span id="connection-label">Not connected</span>
+        </div>
+      </aside>
+
+      <main class="main">
+        <header class="topbar">
+          <div>
+            <p class="eyebrow">M4 management workspace</p>
+            <h1 id="view-title">Dashboard</h1>
+            <p class="muted" id="view-subtitle">A live view of your gateway control plane.</p>
+          </div>
+          <div class="topbar-actions">
+            <button class="button secondary" id="refresh-button" type="button">Refresh</button>
+            <button class="button ghost" id="logout-button" type="button">Log out</button>
+          </div>
+        </header>
+
+        <section class="token-card" id="token-card">
+          <div>
+            <p class="eyebrow">Admin access</p>
+            <h2 id="token-heading">Connect this browser to the gateway</h2>
+            <p class="muted" id="token-help">
+              Enter the admin token printed once by <code>openresponsor init</code>. The token is kept in this browser tab only.
+            </p>
+          </div>
+          <form class="token-form" id="token-form">
+            <label>
+              <span>Admin token</span>
+              <input id="admin-token" name="admin-token" type="password" autocomplete="current-password" placeholder="or_admin_..." />
+            </label>
+            <button class="button primary" type="submit">Connect</button>
+          </form>
+          <p class="form-message" id="token-message" role="status"></p>
+        </section>
+
+        <div class="view-stack">
+          <section class="view-panel active" data-panel="dashboard">
+            <div class="card-grid" id="overview-cards"></div>
+            <div class="two-column">
+              <article class="card">
+                <div class="card-heading">
+                  <div>
+                    <p class="eyebrow">Usage</p>
+                    <h2>All time summary</h2>
+                  </div>
+                </div>
+                <div class="metric-list" id="overview-usage"></div>
+              </article>
+              <article class="card">
+                <div class="card-heading">
+                  <div>
+                    <p class="eyebrow">Status</p>
+                    <h2>Gateway readiness</h2>
+                  </div>
+                </div>
+                <div class="status-summary" id="gateway-status">
+                  Connect with an admin token to load status.
+                </div>
+              </article>
+            </div>
+          </section>
+
+          <section class="view-panel" data-panel="providers">
+            <div class="section-heading">
+              <div>
+                <p class="eyebrow">Upstream connections</p>
+                <h2>Providers</h2>
+              </div>
+              <button class="button secondary" type="button" data-refresh="providers">Reload</button>
+            </div>
+            <div class="card form-card">
+              <h3>Add provider</h3>
+              <form class="form-grid" id="provider-form">
+                <label><span>Name</span><input name="name" required placeholder="openai-main" /></label>
+                <label><span>Kind</span><select name="kind"><option value="openai_compatible">OpenAI compatible</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="ollama">Ollama</option></select></label>
+                <label class="wide"><span>Base URL</span><input name="base_url" type="url" required placeholder="https://api.example.com/v1" /></label>
+                <label><span>Auth type</span><select name="auth_type"><option value="bearer">Bearer</option><option value="header">Header</option><option value="none">None</option></select></label>
+                <label><span>Credential secret</span><input name="credential_secret" type="password" autocomplete="off" placeholder="Optional" /></label>
+                <div class="wide form-actions"><button class="button primary" type="submit">Create provider</button><span class="form-message" id="provider-message"></span></div>
+              </form>
+            </div>
+            <div class="card table-card">
+              <table>
+                <thead><tr><th>Name</th><th>Kind</th><th>Base URL</th><th>Credentials</th><th>Status</th></tr></thead>
+                <tbody id="providers-table"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="view-panel" data-panel="models">
+            <div class="section-heading">
+              <div>
+                <p class="eyebrow">Catalog</p>
+                <h2>Models</h2>
+              </div>
+              <button class="button secondary" type="button" data-refresh="models">Reload</button>
+            </div>
+            <div class="card table-card">
+              <table>
+                <thead><tr><th>Model</th><th>Provider</th><th>Capabilities</th><th>Context</th><th>Source</th><th>Status</th></tr></thead>
+                <tbody id="models-table"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="view-panel" data-panel="virtual-models">
+            <div class="section-heading">
+              <div>
+                <p class="eyebrow">Routing</p>
+                <h2>Virtual models and route targets</h2>
+              </div>
+              <button class="button secondary" type="button" data-refresh="virtual-models">Reload</button>
+            </div>
+            <div class="card table-card">
+              <table>
+                <thead><tr><th>Virtual model</th><th>Strategy</th><th>Status</th><th>Route targets</th></tr></thead>
+                <tbody id="virtual-models-table"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="view-panel" data-panel="keys">
+            <div class="section-heading">
+              <div>
+                <p class="eyebrow">Client access</p>
+                <h2>API keys</h2>
+              </div>
+              <button class="button secondary" type="button" data-refresh="keys">Reload</button>
+            </div>
+            <div class="card form-card">
+              <h3>Create API key</h3>
+              <p class="muted">The plaintext key is shown once. Store it securely before leaving this page.</p>
+              <form class="form-grid" id="key-form">
+                <label><span>Name</span><input name="name" required placeholder="local-development" /></label>
+                <label><span>Scopes</span><input name="scopes" placeholder="models,chat" /></label>
+                <label class="wide"><span>Allowed models</span><input name="allowed_models" placeholder="Leave empty for all models, or use provider/*" /></label>
+                <div class="wide form-actions"><button class="button primary" type="submit">Create API key</button><span class="form-message" id="key-message"></span></div>
+              </form>
+              <div class="secret-reveal" id="new-key-secret" hidden>
+                <span>New key, shown once</span>
+                <code></code>
+                <button class="button secondary" type="button" id="copy-key-button">Copy</button>
+              </div>
+            </div>
+            <div class="card table-card">
+              <table>
+                <thead><tr><th>Name</th><th>Prefix</th><th>Scopes</th><th>Models</th><th>Last used</th><th>Status</th><th></th></tr></thead>
+                <tbody id="keys-table"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="view-panel" data-panel="usage">
+            <div class="section-heading">
+              <div>
+                <p class="eyebrow">Observability</p>
+                <h2>Usage and request logs</h2>
+              </div>
+              <button class="button secondary" type="button" data-refresh="usage">Reload</button>
+            </div>
+            <div class="card-grid compact" id="usage-cards"></div>
+            <div class="two-column">
+              <article class="card table-card">
+                <div class="card-heading"><h3>By model</h3></div>
+                <table><thead><tr><th>Model</th><th>Requests</th><th>Tokens</th><th>Cost</th></tr></thead><tbody id="usage-model-table"></tbody></table>
+              </article>
+              <article class="card table-card">
+                <div class="card-heading"><h3>By API key</h3></div>
+                <table><thead><tr><th>Key</th><th>Requests</th><th>Tokens</th><th>Cost</th></tr></thead><tbody id="usage-key-table"></tbody></table>
+              </article>
+            </div>
+            <div class="card table-card">
+              <div class="card-heading"><h3>Recent requests</h3></div>
+              <table>
+                <thead><tr><th>Time</th><th>Method</th><th>Path</th><th>Model</th><th>Status</th><th>Latency</th></tr></thead>
+                <tbody id="logs-table"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="view-panel" data-panel="settings">
+            <div class="section-heading">
+              <div>
+                <p class="eyebrow">Gateway configuration</p>
+                <h2>Settings</h2>
+              </div>
+            </div>
+            <div class="card settings-list">
+              <div><strong>Admin token</strong><span id="settings-token">Not connected</span></div>
+              <div><strong>Web UI</strong><span>Served when <code>[web]</code> <code>enabled = true</code>. The default is enabled.</span></div>
+              <div><strong>Initialization</strong><span>If the gateway reports that the admin token is not configured, stop the server, run <code>openresponsor init</code>, store the one-time token, and start <code>openresponsor serve</code> again.</span></div>
+              <div><strong>Security</strong><span>Admin requests use <code>x-admin-token</code> or <code>Authorization: Bearer</code>. This page never puts a token in source code or server logs.</span></div>
+            </div>
+          </section>
+        </div>
+        <div class="toast" id="toast" role="status"></div>
+      </main>
+    </div>
+    <script src="/assets/app.js" defer></script>
+  </body>
+</html>
