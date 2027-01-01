@@ -21,6 +21,11 @@ pub trait SseTranslator: Send {
     /// Current usage estimate/measurement.
     fn usage(&self) -> Option<TokenUsage>;
 
+    /// Completed Responses envelope when this translator produces one.
+    fn completed_response(&self) -> Option<Value> {
+        None
+    }
+
     /// Whether a terminal marker (`[DONE]`, `message_stop`, ...) has been produced.
     fn done(&self) -> bool {
         false

@@ -44,6 +44,13 @@ fn require_string(object: &Map<String, Value>, name: &str) -> Result<String, Con
 const REASONING_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
 const REASONING_SUMMARIES: &[&str] = &["auto", "concise", "detailed", "none"];
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResponsesStateRequest {
+    pub store: bool,
+    pub previous_response_id: Option<String>,
+    pub conversation: Option<String>,
+}
+
 fn validate_enum_string(
     value: &Value,
     field: &str,
@@ -137,27 +144,55 @@ fn validate_reasoning_fields(
     }
 }
 
-fn validate_state_fields(object: &Map<String, Value>) -> Result<(), ConversionError> {
-    for name in ["previous_response_id", "conversation"] {
-        if let Some(value) = object.get(name) {
-            if !value.is_null() {
-                return Err(conversion_error(format!(
-                    "Responses state field '{name}' is not supported; this gateway does not persist response state"
-                )));
-            }
-        }
-    }
-    if let Some(store) = object.get("store") {
-        let store = store
+fn parse_state_fields(
+    object: &Map<String, Value>,
+) -> Result<ResponsesStateRequest, ConversionError> {
+    let previous_response_id = match object.get("previous_response_id") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    conversion_error("'previous_response_id' must be a non-empty string or null")
+                })?
+                .to_string(),
+        ),
+    };
+    let conversation = match object.get("conversation") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    conversion_error("'conversation' must be a non-empty string or null")
+                })?
+                .to_string(),
+        ),
+    };
+    let store = match object.get("store") {
+        None => false,
+        Some(value) => value
             .as_bool()
-            .ok_or_else(|| conversion_error("'store' must be a boolean"))?;
-        if store {
-            return Err(conversion_error(
-                "Responses state field 'store' is not supported; this gateway does not persist response state",
-            ));
-        }
-    }
-    Ok(())
+            .ok_or_else(|| conversion_error("'store' must be a boolean"))?,
+    };
+    Ok(ResponsesStateRequest {
+        store,
+        previous_response_id,
+        conversation,
+    })
+}
+
+pub fn parse_response_state_request(
+    responses: &Value,
+) -> Result<ResponsesStateRequest, ConversionError> {
+    let object = responses
+        .as_object()
+        .ok_or_else(|| conversion_error("request body must be an object"))?;
+    parse_state_fields(object)
 }
 
 fn content_to_chat(value: &Value) -> Result<Value, ConversionError> {
@@ -419,7 +454,7 @@ pub fn responses_to_chat_request(responses: &Value) -> Result<Value, ConversionE
             unsupported.join(", ")
         )));
     }
-    validate_state_fields(object)?;
+    let _state = parse_state_fields(object)?;
     let reasoning = validate_reasoning_fields(object)?;
 
     let model = require_string(object, "model")?;
@@ -704,6 +739,81 @@ pub fn chat_response_to_responses_with_request(
     })
 }
 
+/// Convert persisted Responses output items into an assistant Chat message.
+///
+/// This keeps only normalized assistant content and tool calls for a future
+/// `previous_response_id` continuation; request bodies are not retained here.
+pub fn response_to_chat_messages(response: &Value) -> Value {
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    let mut tool_calls = Vec::new();
+    let mut message_seen = false;
+
+    if let Some(output) = response.get("output").and_then(Value::as_array) {
+        for item in output {
+            match item.get("type").and_then(Value::as_str) {
+                Some("message") => {
+                    message_seen = true;
+                    if let Some(content) = item.get("content").and_then(Value::as_array) {
+                        for part in content {
+                            if let Some(part_text) = part.get("text").and_then(Value::as_str) {
+                                text.push_str(part_text);
+                            }
+                        }
+                    }
+                }
+                Some("reasoning") => {
+                    if let Some(summary) = item.get("summary").and_then(Value::as_array) {
+                        for part in summary {
+                            if let Some(part_text) = part.get("text").and_then(Value::as_str) {
+                                reasoning.push_str(part_text);
+                            }
+                        }
+                    }
+                }
+                Some("function_call") => {
+                    let call_id = item
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
+                    let arguments = item
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| json!("{}"));
+                    tool_calls.push(json!({
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": if arguments.is_string() {
+                                arguments
+                            } else {
+                                Value::String(arguments.to_string())
+                            },
+                        },
+                    }));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if !message_seen && tool_calls.is_empty() && reasoning.is_empty() {
+        return Value::Array(Vec::new());
+    }
+
+    let mut message = if tool_calls.is_empty() {
+        json!({"role": "assistant", "content": text})
+    } else {
+        json!({"role": "assistant", "content": Value::Null, "tool_calls": tool_calls})
+    };
+    if !reasoning.is_empty() {
+        message["reasoning_content"] = Value::String(reasoning);
+    }
+    Value::Array(vec![message])
+}
+
 fn event_frame(event: &str, value: &Value) -> Vec<u8> {
     format!("event: {event}\ndata: {value}\n\n").into_bytes()
 }
@@ -746,6 +856,7 @@ pub struct ResponsesStream {
     message_output_index: Option<usize>,
     reasoning_output_index: Option<usize>,
     finish_reason: Option<String>,
+    completed_response: Option<Value>,
     done: bool,
 }
 
@@ -783,6 +894,7 @@ impl ResponsesStream {
             message_output_index: None,
             reasoning_output_index: None,
             finish_reason: None,
+            completed_response: None,
             done: false,
         }
     }
@@ -1167,6 +1279,7 @@ impl ResponsesStream {
             &self.usage_now(),
             self.request.as_ref(),
         );
+        self.completed_response = Some(response.clone());
         out.push(event_frame(
             "response.completed",
             &json!({"type": "response.completed", "response": response}),
@@ -1224,6 +1337,10 @@ impl SseTranslator for ResponsesStream {
         Some(self.usage_now())
     }
 
+    fn completed_response(&self) -> Option<Value> {
+        self.completed_response.clone()
+    }
+
     fn done(&self) -> bool {
         self.done
     }
@@ -1273,18 +1390,18 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_fields_with_names() {
+    fn rejects_invalid_state_fields_with_names() {
         let error = responses_to_chat_request(&json!({
             "model": "gpt-4.1",
             "input": "Hi",
-            "previous_response_id": "resp_old"
+            "previous_response_id": 42
         }))
-        .expect_err("unsupported field");
+        .expect_err("invalid state field");
         assert!(error.0.contains("previous_response_id"));
     }
 
     #[test]
-    fn validates_reasoning_and_rejects_state_persistence() {
+    fn validates_reasoning_and_state_persistence_fields() {
         let chat = responses_to_chat_request(&json!({
             "model": "gpt-4.1",
             "input": "Think carefully",
@@ -1298,13 +1415,31 @@ mod tests {
         assert_eq!(chat["reasoning_effort"], "high");
         assert_eq!(chat["reasoning_summary"], "concise");
 
-        let error = responses_to_chat_request(&json!({
+        let state = parse_response_state_request(&json!({
             "model": "gpt-4.1",
-            "input": "Hello",
-            "conversation": "conv_1"
+            "input": "Continue",
+            "previous_response_id": "resp_old",
+            "conversation": "conv_1",
+            "store": true
         }))
-        .expect_err("state persistence must be rejected");
-        assert!(error.0.contains("does not persist response state"));
+        .expect("state fields");
+        assert_eq!(state.previous_response_id.as_deref(), Some("resp_old"));
+        assert_eq!(state.conversation.as_deref(), Some("conv_1"));
+        assert!(state.store);
+    }
+
+    #[test]
+    fn rebuilds_chat_message_from_persisted_response_output() {
+        let messages = response_to_chat_messages(&json!({
+            "output": [
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Think"}]},
+                {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{\"q\":\"x\"}"}
+            ]
+        }));
+        assert_eq!(messages[0]["role"], "assistant");
+        assert_eq!(messages[0]["content"], Value::Null);
+        assert_eq!(messages[0]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(messages[0]["reasoning_content"], "Think");
     }
 
     #[test]

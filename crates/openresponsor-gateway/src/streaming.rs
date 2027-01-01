@@ -17,13 +17,16 @@ use tokio::sync::OwnedSemaphorePermit;
 use tracing::{debug, warn};
 
 use crate::metrics::Metrics;
-use crate::proxy::{make_request_log, make_usage_record, LogContext};
+use crate::proxy::{
+    build_response_state, make_request_log, make_usage_record, LogContext, ResponseStateContext,
+};
 use crate::GatewayState;
 
 pub(crate) struct StreamLimits {
     concurrency_permit: Option<OwnedSemaphorePermit>,
     tpm_reservation: Option<TpmReservation>,
     metrics: Arc<Metrics>,
+    response_state_context: Option<ResponseStateContext>,
 }
 
 pub(crate) struct StreamGuard {
@@ -41,6 +44,7 @@ pub(crate) struct StreamGuard {
     status: i32,
     error_class: Option<ErrorClass>,
     error_code: Option<String>,
+    response_state_context: Option<ResponseStateContext>,
     finished: bool,
     _concurrency_permit: Option<OwnedSemaphorePermit>,
     tpm_reservation: Option<TpmReservation>,
@@ -76,6 +80,7 @@ impl StreamGuard {
             status,
             error_class: None,
             error_code: None,
+            response_state_context: limits.response_state_context,
             finished: false,
             _concurrency_permit: limits.concurrency_permit,
             tpm_reservation: limits.tpm_reservation,
@@ -165,6 +170,10 @@ impl StreamGuard {
         self.translator.usage().unwrap_or_default()
     }
 
+    fn completed_response(&self) -> Option<serde_json::Value> {
+        self.translator.completed_response()
+    }
+
     fn snapshot(
         &self,
     ) -> (
@@ -233,6 +242,7 @@ pub(crate) struct StreamResponseParams {
     pub passthrough: bool,
     pub concurrency_permit: Option<OwnedSemaphorePermit>,
     pub tpm_reservation: Option<TpmReservation>,
+    pub response_state_context: Option<ResponseStateContext>,
 }
 
 pub(crate) fn stream_response(
@@ -249,6 +259,7 @@ pub(crate) fn stream_response(
         passthrough,
         concurrency_permit,
         tpm_reservation,
+        response_state_context,
     } = params;
     let model_id = ctx.resolved_model.clone().unwrap_or_default();
     let provider_name = ctx.provider_name.clone().unwrap_or_default();
@@ -268,6 +279,7 @@ pub(crate) fn stream_response(
                 concurrency_permit,
                 tpm_reservation,
                 metrics,
+                response_state_context,
             },
         );
         while let Some(item) = upstream.next().await {
@@ -284,9 +296,34 @@ pub(crate) fn stream_response(
                 }
             }
         }
-        if guard.error_class.is_none() {
-            for bytes in guard.finish() {
+        let completed_response = if guard.error_class.is_none() {
+            let frames = guard.finish();
+            let completed_response = guard.completed_response();
+            for bytes in frames {
                 yield Ok::<Bytes, std::io::Error>(bytes);
+            }
+            completed_response
+        } else {
+            None
+        };
+        if let (Some(context), Some(response)) =
+            (guard.response_state_context.as_ref(), completed_response)
+        {
+            match build_response_state(context, &response) {
+                Ok(response_state) => {
+                    if let Err(err) = guard.store.insert_response_state(&response_state).await {
+                        warn!(
+                            request_id = %guard.ctx.request_id,
+                            "failed to persist completed Responses state: {err}"
+                        );
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        request_id = %guard.ctx.request_id,
+                        "failed to build completed Responses state: {err}"
+                    );
+                }
             }
         }
         let (usage_record, log) = guard.snapshot();

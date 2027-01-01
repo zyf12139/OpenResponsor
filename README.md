@@ -154,7 +154,7 @@ curl http://127.0.0.1:8787/v1/responses \
   }'
 ```
 
-网关不持久化 Responses 状态；`previous_response_id`、`conversation` 和 `store: true` 会返回明确的 `400 invalid_request`。图像输入、其他未实现字段以及无法安全转换到目标 Provider 的 reasoning 语义也会返回明确错误，不会静默丢弃。
+Responses 状态默认不保存；`store: true` 会在成功的非流式响应完成后保存规范化消息和 Responses envelope，流式响应只在完整收到上游结束事件后保存。保存记录按 API Key 隔离，支持同一 API Key 的 `previous_response_id` 链和字符串 `conversation`，跨 Key、过期或不存在的响应返回稳定的 `404 response_not_found`。状态记录默认按 `logging.retention_days`（默认 30 天）保留，`openresponsor prune` 和 `POST /api/v1/maintenance/prune` 会同时清理过期响应状态；普通请求日志不会保存原始 Responses body。图像输入、其他未实现字段以及无法安全转换到目标 Provider 的 reasoning 语义仍会返回明确错误，不会静默丢弃。
 
 ### 使用 OpenAI Embeddings API
 
@@ -534,7 +534,7 @@ enabled = true
 尚未实现（M5 后续切片及 M6+）：
 
 - 桌面端
-- Responses 的完整状态持久化、previous response/conversation、图像输入与更完整的工具事件语义
+- Responses 的更完整状态语义、图像输入与更完整的工具事件语义
 - 更完整的 Azure 专属能力发现与资源级 deployment 管理
 - 模型内置价格目录、后台自动清理任务
 - 更复杂的路由条件（按请求参数/上下文窗口选择目标）与参数级策略

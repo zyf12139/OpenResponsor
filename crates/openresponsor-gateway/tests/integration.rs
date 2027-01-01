@@ -8,7 +8,7 @@ use openresponsor_core::{
 };
 use openresponsor_gateway::{serve, GatewayState};
 use openresponsor_secrets::{generate_api_key, hash_secret, Vault};
-use openresponsor_store::Store;
+use openresponsor_store::{ResponseState, Store};
 use openresponsor_testkit::MockUpstream;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
@@ -3144,6 +3144,270 @@ async fn responses_api_converts_inputs_tools_and_non_streaming_output() {
 }
 
 #[tokio::test]
+async fn responses_api_persists_store_true_and_resumes_same_key_context() {
+    let harness = Harness::start().await;
+    harness
+        .seed_openai_provider(&["sk-responses-state"], None)
+        .await;
+    let (key, api_key) = harness.create_key(None).await;
+    let (other_key, other_api_key) = harness.create_key(None).await;
+    let client = harness.client();
+
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "input": "First turn",
+            "conversation": "conv-1",
+            "store": true
+        }))
+        .send()
+        .await
+        .expect("stored responses request");
+    assert_eq!(response.status(), 200);
+    let first: Value = response.json().await.expect("stored response json");
+    let first_id = first["id"]
+        .as_str()
+        .expect("stored response id")
+        .to_string();
+
+    let stored_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM response_states WHERE id = ? AND api_key_id = ?")
+            .bind(&first_id)
+            .bind(&api_key.id)
+            .fetch_one(harness.store.pool())
+            .await
+            .expect("stored response count");
+    assert_eq!(stored_count, 1);
+
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "input": "Second turn",
+            "previous_response_id": first_id,
+            "conversation": "conv-1"
+        }))
+        .send()
+        .await
+        .expect("continued responses request");
+    assert_eq!(response.status(), 200);
+    let second: Value = response.json().await.expect("continued response json");
+    assert_eq!(second["status"], "completed");
+
+    let request = harness
+        .mock
+        .requests()
+        .into_iter()
+        .rfind(|request| request.path == "/v1/chat/completions")
+        .expect("continued upstream request");
+    assert_eq!(request.body["messages"].as_array().map(Vec::len), Some(3));
+    assert_eq!(request.body["messages"][0]["content"], "First turn");
+    assert_eq!(request.body["messages"][1]["role"], "assistant");
+    assert_eq!(request.body["messages"][1]["content"], "Hello from mock");
+    assert_eq!(request.body["messages"][2]["content"], "Second turn");
+
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "input": "No persistence",
+            "store": false
+        }))
+        .send()
+        .await
+        .expect("non-stored responses request");
+    assert_eq!(response.status(), 200);
+    let count_after_false: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM response_states WHERE api_key_id = ?")
+            .bind(&api_key.id)
+            .fetch_one(harness.store.pool())
+            .await
+            .expect("non-stored response count");
+    assert_eq!(count_after_false, 1);
+
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {other_key}"))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "input": "Cross key",
+            "previous_response_id": first_id
+        }))
+        .send()
+        .await
+        .expect("cross-key response request");
+    assert_eq!(response.status(), 404);
+    let error: Value = response.json().await.expect("cross-key response error");
+    assert_eq!(error["error"]["code"], "response_not_found");
+    assert!(!error["error"]["message"]
+        .as_str()
+        .expect("cross-key error message")
+        .contains(&other_api_key.id));
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn responses_api_rejects_malformed_and_expired_state() {
+    let harness = Harness::start().await;
+    harness
+        .seed_openai_provider(&["sk-responses-state-errors"], None)
+        .await;
+    let (key, api_key) = harness.create_key(None).await;
+    let client = harness.client();
+
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "input": "Bad state",
+            "previous_response_id": 42
+        }))
+        .send()
+        .await
+        .expect("malformed state request");
+    assert_eq!(response.status(), 400);
+    let error: Value = response.json().await.expect("malformed state error");
+    assert_eq!(error["error"]["code"], "invalid_request");
+
+    let expired_at = now() - chrono::Duration::days(1);
+    harness
+        .store
+        .insert_response_state(&ResponseState {
+            id: "resp_expired".to_string(),
+            api_key_id: api_key.id,
+            created_at: expired_at,
+            model: "mock/mock-model".to_string(),
+            status: "completed".to_string(),
+            previous_response_id: None,
+            conversation_id: None,
+            output: json!({"id": "resp_expired"}),
+            messages: json!([{"role": "user", "content": "old"}]),
+            expires_at: expired_at,
+        })
+        .await
+        .expect("insert expired state");
+
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "input": "Expired state",
+            "previous_response_id": "resp_expired"
+        }))
+        .send()
+        .await
+        .expect("expired state request");
+    assert_eq!(response.status(), 404);
+    let error: Value = response.json().await.expect("expired state error");
+    assert_eq!(error["error"]["code"], "response_not_found");
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn responses_api_persists_completed_stream_only() {
+    let harness = Harness::start().await;
+    harness
+        .seed_openai_provider(&["sk-responses-state-stream"], None)
+        .await;
+    let (key, api_key) = harness.create_key(None).await;
+    let client = harness.client();
+
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "input": "Stream and store",
+            "stream": true,
+            "store": true
+        }))
+        .send()
+        .await
+        .expect("stored stream request");
+    assert_eq!(response.status(), 200);
+    let stream = response.text().await.expect("stored stream body");
+    assert!(stream.contains("event: response.completed"));
+    let stored_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM response_states WHERE api_key_id = ?")
+            .bind(&api_key.id)
+            .fetch_one(harness.store.pool())
+            .await
+            .expect("stored stream count");
+    assert_eq!(stored_count, 1);
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn responses_api_does_not_persist_cancelled_or_failed_stream() {
+    let harness = Harness::start().await;
+    harness
+        .seed_openai_provider(&["sk-responses-state-abort"], None)
+        .await;
+    let (key, api_key) = harness.create_key(None).await;
+    let client = harness.client();
+
+    harness.mock.set_stream_timing(1, 200);
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "input": "Cancel this stream",
+            "stream": true,
+            "store": true
+        }))
+        .send()
+        .await
+        .expect("cancelled stream request");
+    assert_eq!(response.status(), 200);
+    drop(response);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let cancelled_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM response_states WHERE api_key_id = ?")
+            .bind(&api_key.id)
+            .fetch_one(harness.store.pool())
+            .await
+            .expect("cancelled stream count");
+    assert_eq!(cancelled_count, 0);
+
+    harness
+        .mock
+        .force_error(502, json!({"error": {"message": "upstream failed"}}));
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "input": "Fail this stream",
+            "stream": true,
+            "store": true
+        }))
+        .send()
+        .await
+        .expect("failed stream request");
+    assert_eq!(response.status(), 502);
+    let failed_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM response_states WHERE api_key_id = ?")
+            .bind(&api_key.id)
+            .fetch_one(harness.store.pool())
+            .await
+            .expect("failed stream count");
+    assert_eq!(failed_count, 0);
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn responses_api_maps_reasoning_and_function_call_metadata() {
     let harness = Harness::start().await;
     harness
@@ -3379,7 +3643,7 @@ async fn responses_api_rejects_unsupported_semantics_explicitly() {
         .json(&json!({
             "model": "mock/mock-model",
             "input": "Hello",
-            "previous_response_id": "resp_previous"
+            "previous_response_id": 42
         }))
         .send()
         .await

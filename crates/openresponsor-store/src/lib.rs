@@ -55,6 +55,21 @@ pub struct UsageBreakdownRow {
 pub struct PruneStats {
     pub request_logs_deleted: u64,
     pub usage_records_deleted: u64,
+    pub response_states_deleted: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResponseState {
+    pub id: String,
+    pub api_key_id: String,
+    pub created_at: DateTime<Utc>,
+    pub model: String,
+    pub status: String,
+    pub previous_response_id: Option<String>,
+    pub conversation_id: Option<String>,
+    pub output: serde_json::Value,
+    pub messages: serde_json::Value,
+    pub expires_at: DateTime<Utc>,
 }
 
 impl Store {
@@ -770,6 +785,64 @@ impl Store {
         Ok(())
     }
 
+    // ----- Responses state -----
+
+    pub async fn insert_response_state(&self, state: &ResponseState) -> Result<(), StoreError> {
+        if !state.messages.is_array() {
+            return Err(StoreError::InvalidData(
+                "response state messages must be an array".to_string(),
+            ));
+        }
+        let output_json = serde_json::to_string(&state.output)?;
+        let messages_json = serde_json::to_string(&state.messages)?;
+        sqlx::query(
+            "INSERT INTO response_states
+             (id, api_key_id, created_at, model, status, previous_response_id, conversation_id, output_json, messages_json, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&state.id)
+        .bind(&state.api_key_id)
+        .bind(state.created_at)
+        .bind(&state.model)
+        .bind(&state.status)
+        .bind(&state.previous_response_id)
+        .bind(&state.conversation_id)
+        .bind(output_json)
+        .bind(messages_json)
+        .bind(state.expires_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Load a response only when it belongs to the requesting API key and has not expired.
+    pub async fn get_response_state(
+        &self,
+        id: &str,
+        api_key_id: &str,
+    ) -> Result<Option<ResponseState>, StoreError> {
+        let row = sqlx::query_as::<_, ResponseStateRow>(
+            "SELECT id, api_key_id, created_at, model, status, previous_response_id,
+                    conversation_id, output_json, messages_json, expires_at
+             FROM response_states
+             WHERE id = ? AND api_key_id = ? AND expires_at > ?",
+        )
+        .bind(id)
+        .bind(api_key_id)
+        .bind(now())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(ResponseState::try_from).transpose()
+    }
+
+    pub async fn delete_expired_response_states(&self) -> Result<u64, StoreError> {
+        let result = sqlx::query("DELETE FROM response_states WHERE expires_at <= ?")
+            .bind(now())
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected())
+    }
+
     // ----- observability -----
 
     pub async fn insert_request_log(&self, log: &RequestLog) -> Result<(), StoreError> {
@@ -1075,9 +1148,10 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()
     }
 
-    /// Delete request logs and usage records older than `retention_days` days.
+    /// Delete observability records older than `retention_days` and expired response states.
     pub async fn prune_observability(&self, retention_days: u32) -> Result<PruneStats, StoreError> {
-        let cutoff = now() - chrono::Duration::days(retention_days as i64);
+        let current = now();
+        let cutoff = current - chrono::Duration::days(retention_days as i64);
         let logs = sqlx::query("DELETE FROM request_logs WHERE created_at < ?")
             .bind(cutoff)
             .execute(&self.pool)
@@ -1086,9 +1160,54 @@ impl Store {
             .bind(cutoff)
             .execute(&self.pool)
             .await?;
+        let response_states = sqlx::query("DELETE FROM response_states WHERE expires_at <= ?")
+            .bind(current)
+            .execute(&self.pool)
+            .await?;
         Ok(PruneStats {
             request_logs_deleted: logs.rows_affected(),
             usage_records_deleted: usage.rows_affected(),
+            response_states_deleted: response_states.rows_affected(),
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct ResponseStateRow {
+    id: String,
+    api_key_id: String,
+    created_at: DateTime<Utc>,
+    model: String,
+    status: String,
+    previous_response_id: Option<String>,
+    conversation_id: Option<String>,
+    output_json: String,
+    messages_json: String,
+    expires_at: DateTime<Utc>,
+}
+
+impl TryFrom<ResponseStateRow> for ResponseState {
+    type Error = StoreError;
+
+    fn try_from(row: ResponseStateRow) -> Result<Self, Self::Error> {
+        let output = serde_json::from_str(&row.output_json)?;
+        let messages: serde_json::Value = serde_json::from_str(&row.messages_json)?;
+        if !messages.is_array() {
+            return Err(StoreError::InvalidData(
+                "response state messages must be an array".to_string(),
+            ));
+        }
+        Ok(Self {
+            id: row.id,
+            api_key_id: row.api_key_id,
+            created_at: row.created_at,
+            model: row.model,
+            status: row.status,
+            previous_response_id: row.previous_response_id,
+            conversation_id: row.conversation_id,
+            output,
+            messages,
+            expires_at: row.expires_at,
         })
     }
 }
@@ -1711,6 +1830,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn response_state_is_scoped_and_expires() {
+        let store = Store::in_memory().await.expect("store");
+        let key = sample_api_key();
+        store.insert_api_key(&key).await.expect("insert key");
+        let mut other_key = sample_api_key();
+        other_key.id = new_id();
+        other_key.key_hash = "hash-2".to_string();
+        store
+            .insert_api_key(&other_key)
+            .await
+            .expect("insert other key");
+
+        let current = now();
+        let state = ResponseState {
+            id: "resp_state_1".to_string(),
+            api_key_id: key.id.clone(),
+            created_at: current,
+            model: "openai-main/gpt-4.1".to_string(),
+            status: "completed".to_string(),
+            previous_response_id: None,
+            conversation_id: Some("conv-1".to_string()),
+            output: json!({"id": "resp_state_1", "status": "completed"}),
+            messages: json!([{"role": "user", "content": "hello"}]),
+            expires_at: current + chrono::Duration::days(30),
+        };
+        store
+            .insert_response_state(&state)
+            .await
+            .expect("insert response state");
+        assert_eq!(
+            store
+                .get_response_state(&state.id, &key.id)
+                .await
+                .expect("get response state")
+                .expect("state exists")
+                .conversation_id
+                .as_deref(),
+            Some("conv-1")
+        );
+        assert!(store
+            .get_response_state(&state.id, &other_key.id)
+            .await
+            .expect("cross-key lookup")
+            .is_none());
+
+        let expired = ResponseState {
+            id: "resp_state_expired".to_string(),
+            expires_at: current - chrono::Duration::seconds(1),
+            ..state.clone()
+        };
+        store
+            .insert_response_state(&expired)
+            .await
+            .expect("insert expired state");
+        assert!(store
+            .get_response_state(&expired.id, &key.id)
+            .await
+            .expect("expired lookup")
+            .is_none());
+        assert_eq!(
+            store
+                .delete_expired_response_states()
+                .await
+                .expect("delete expired"),
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn api_key_update_and_observability_queries_roundtrip() {
         let store = Store::in_memory().await.expect("store");
         let mut key = sample_api_key();
@@ -1854,9 +2042,25 @@ mod tests {
         assert_eq!(audits[0].action, "api_key.update");
         assert_eq!(audits[0].after, audit.after);
 
+        store
+            .insert_response_state(&ResponseState {
+                id: "expired-for-prune".to_string(),
+                api_key_id: key.id.clone(),
+                created_at: old,
+                model: "openai-main/old".to_string(),
+                status: "completed".to_string(),
+                previous_response_id: None,
+                conversation_id: None,
+                output: json!({"id": "expired-for-prune"}),
+                messages: json!([{"role": "user", "content": "old"}]),
+                expires_at: old,
+            })
+            .await
+            .expect("insert expired response state");
         let pruned = store.prune_observability(30).await.expect("prune");
         assert_eq!(pruned.request_logs_deleted, 1);
         assert_eq!(pruned.usage_records_deleted, 1);
+        assert_eq!(pruned.response_states_deleted, 1);
         assert_eq!(store.usage_summary().await.expect("summary").requests, 1);
         assert_eq!(
             store

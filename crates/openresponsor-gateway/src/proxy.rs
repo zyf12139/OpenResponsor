@@ -21,6 +21,7 @@ use openresponsor_provider::{
     SpeechOutcome,
 };
 use openresponsor_router::RouteCandidate;
+use openresponsor_store::ResponseState;
 use openresponsor_usage::compute_cost;
 use serde_json::{json, Value};
 use tokio::sync::OwnedSemaphorePermit;
@@ -52,6 +53,58 @@ pub(crate) struct LogContext {
     pub user_agent: Option<String>,
     pub bytes_in: i64,
     pub started: Instant,
+}
+
+#[derive(Clone)]
+pub(crate) struct ResponseStateContext {
+    pub api_key_id: String,
+    pub model: String,
+    pub previous_response_id: Option<String>,
+    pub conversation_id: Option<String>,
+    pub messages: Value,
+    pub expires_at: DateTime<Utc>,
+}
+
+pub(crate) fn build_response_state(
+    context: &ResponseStateContext,
+    response: &Value,
+) -> Result<ResponseState, String> {
+    let id = response
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "completed Responses response is missing an id".to_string())?;
+    let status = response
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("completed")
+        .to_string();
+    let mut messages = context
+        .messages
+        .as_array()
+        .cloned()
+        .ok_or_else(|| "normalized Responses messages must be an array".to_string())?;
+    if let Some(assistant_messages) =
+        openresponsor_protocol::responses::response_to_chat_messages(response).as_array()
+    {
+        messages.extend(assistant_messages.iter().cloned());
+    }
+    Ok(ResponseState {
+        id: id.to_string(),
+        api_key_id: context.api_key_id.clone(),
+        created_at: response
+            .get("created_at")
+            .and_then(Value::as_i64)
+            .and_then(|timestamp| Utc.timestamp_opt(timestamp, 0).single())
+            .unwrap_or_else(now),
+        model: context.model.clone(),
+        status,
+        previous_response_id: context.previous_response_id.clone(),
+        conversation_id: context.conversation_id.clone(),
+        output: response.clone(),
+        messages: Value::Array(messages),
+        expires_at: context.expires_at,
+    })
 }
 
 pub(crate) fn make_usage_record(
@@ -1967,7 +2020,166 @@ async fn handle_proxy(
         }
     };
 
-    let body_json = if protocol == IngressProtocol::OpenAiResponses {
+    let state_request = if protocol == IngressProtocol::OpenAiResponses {
+        match openresponsor_protocol::responses::parse_response_state_request(&request_json) {
+            Ok(value) => value,
+            Err(err) => {
+                let failure = ApiFailure::custom(
+                    protocol,
+                    400,
+                    "invalid_request_error",
+                    "invalid_request",
+                    err.to_string(),
+                );
+                record_failure(
+                    &state,
+                    &ctx,
+                    failure.status,
+                    failure.class,
+                    &failure.error_code,
+                    None,
+                )
+                .await;
+                return failure.into_response();
+            }
+        }
+    } else {
+        openresponsor_protocol::responses::ResponsesStateRequest::default()
+    };
+
+    if protocol == IngressProtocol::OpenAiResponses
+        && (state_request.store
+            || state_request.previous_response_id.is_some()
+            || state_request.conversation.is_some())
+        && auth.api_key_id.is_none()
+    {
+        let failure = ApiFailure::custom(
+            protocol,
+            400,
+            "invalid_request_error",
+            "invalid_request",
+            "Responses state requires an API key; anonymous requests cannot persist or resume response state.",
+        );
+        record_failure(
+            &state,
+            &ctx,
+            failure.status,
+            failure.class,
+            &failure.error_code,
+            None,
+        )
+        .await;
+        return failure.into_response();
+    }
+
+    let previous_state = if let Some(previous_response_id) = &state_request.previous_response_id {
+        let Some(api_key_id) = auth.api_key_id.as_deref() else {
+            let failure = ApiFailure::custom(
+                protocol,
+                400,
+                "invalid_request_error",
+                "invalid_request",
+                "Responses state requires an API key.",
+            );
+            record_failure(
+                &state,
+                &ctx,
+                failure.status,
+                failure.class,
+                &failure.error_code,
+                None,
+            )
+            .await;
+            return failure.into_response();
+        };
+        match state
+            .inner
+            .store
+            .get_response_state(previous_response_id, api_key_id)
+            .await
+        {
+            Ok(Some(previous)) => Some(previous),
+            Ok(None) => {
+                let failure = ApiFailure::custom(
+                    protocol,
+                    404,
+                    "invalid_request_error",
+                    "response_not_found",
+                    "Response not found for this API key.",
+                );
+                record_failure(
+                    &state,
+                    &ctx,
+                    failure.status,
+                    failure.class,
+                    &failure.error_code,
+                    None,
+                )
+                .await;
+                return failure.into_response();
+            }
+            Err(err) => {
+                error!("failed to load Responses state: {err}");
+                let failure =
+                    ApiFailure::internal(protocol, "Failed to load Responses response state.");
+                record_failure(
+                    &state,
+                    &ctx,
+                    failure.status,
+                    failure.class,
+                    &failure.error_code,
+                    None,
+                )
+                .await;
+                return failure.into_response();
+            }
+        }
+    } else {
+        None
+    };
+
+    if let (Some(conversation), Some(previous)) = (&state_request.conversation, &previous_state) {
+        if previous.conversation_id.as_deref() != Some(conversation.as_str()) {
+            let failure = ApiFailure::custom(
+                protocol,
+                404,
+                "invalid_request_error",
+                "response_not_found",
+                "Response not found for this API key and conversation.",
+            );
+            record_failure(
+                &state,
+                &ctx,
+                failure.status,
+                failure.class,
+                &failure.error_code,
+                None,
+            )
+            .await;
+            return failure.into_response();
+        }
+    }
+    if state_request.conversation.is_some() && !state_request.store && previous_state.is_none() {
+        let failure = ApiFailure::custom(
+            protocol,
+            400,
+            "invalid_request_error",
+            "invalid_request",
+            "'conversation' requires 'store' to be true when no previous response is supplied.",
+        );
+        record_failure(
+            &state,
+            &ctx,
+            failure.status,
+            failure.class,
+            &failure.error_code,
+            None,
+        )
+        .await;
+        return failure.into_response();
+    }
+
+    let mut body_json = if protocol == IngressProtocol::OpenAiResponses {
         match openresponsor_protocol::responses::responses_to_chat_request(&request_json) {
             Ok(value) => value,
             Err(err) => {
@@ -1993,6 +2205,40 @@ async fn handle_proxy(
     } else {
         request_json.clone()
     };
+
+    if let Some(previous) = &previous_state {
+        let Some(current_messages) = body_json.get("messages").and_then(Value::as_array).cloned()
+        else {
+            let failure =
+                ApiFailure::internal(protocol, "Failed to normalize Responses message state.");
+            record_failure(
+                &state,
+                &ctx,
+                failure.status,
+                failure.class,
+                &failure.error_code,
+                None,
+            )
+            .await;
+            return failure.into_response();
+        };
+        let Some(mut merged_messages) = previous.messages.as_array().cloned() else {
+            let failure =
+                ApiFailure::internal(protocol, "Stored Responses message state is invalid.");
+            record_failure(
+                &state,
+                &ctx,
+                failure.status,
+                failure.class,
+                &failure.error_code,
+                None,
+            )
+            .await;
+            return failure.into_response();
+        };
+        merged_messages.extend(current_messages);
+        body_json["messages"] = Value::Array(merged_messages);
+    }
 
     let streaming = body_json
         .get("stream")
@@ -2061,6 +2307,59 @@ async fn handle_proxy(
         .await;
         return failure.into_response();
     }
+
+    let response_state_context = if protocol == IngressProtocol::OpenAiResponses
+        && state_request.store
+    {
+        let Some(api_key_id) = auth.api_key_id.clone() else {
+            let failure = ApiFailure::custom(
+                protocol,
+                400,
+                "invalid_request_error",
+                "invalid_request",
+                "Responses state requires an API key.",
+            );
+            record_failure(
+                &state,
+                &ctx,
+                failure.status,
+                failure.class,
+                &failure.error_code,
+                None,
+            )
+            .await;
+            return failure.into_response();
+        };
+        let Some(messages) = body_json.get("messages").cloned() else {
+            let failure =
+                ApiFailure::internal(protocol, "Failed to normalize Responses message state.");
+            record_failure(
+                &state,
+                &ctx,
+                failure.status,
+                failure.class,
+                &failure.error_code,
+                None,
+            )
+            .await;
+            return failure.into_response();
+        };
+        Some(ResponseStateContext {
+            api_key_id,
+            model: requested_model.clone(),
+            previous_response_id: state_request.previous_response_id.clone(),
+            conversation_id: state_request.conversation.clone().or_else(|| {
+                previous_state
+                    .as_ref()
+                    .and_then(|state| state.conversation_id.clone())
+            }),
+            messages,
+            expires_at: now()
+                + chrono::Duration::days(state.inner.config.logging.retention_days.max(1) as i64),
+        })
+    } else {
+        None
+    };
 
     if let Err(failure) = enforce_budget(&state, protocol, &auth, &ctx).await {
         return failure.into_response();
@@ -2397,6 +2696,72 @@ async fn handle_proxy(
                         serde_json::to_vec(&converted).unwrap_or_else(|_| b"{}".to_vec())
                     };
 
+                    if let Some(response_state_context) = &response_state_context {
+                        let response_value = match serde_json::from_slice::<Value>(&output_body) {
+                            Ok(value) => value,
+                            Err(err) => {
+                                error!("failed to normalize Responses state output: {err}");
+                                let failure = ApiFailure::internal(
+                                    protocol,
+                                    "Failed to normalize the Responses response state.",
+                                );
+                                record_failure(
+                                    &state,
+                                    &ctx,
+                                    failure.status,
+                                    failure.class,
+                                    &failure.error_code,
+                                    Some(status as i32),
+                                )
+                                .await;
+                                return failure.into_response();
+                            }
+                        };
+                        let response_state =
+                            match build_response_state(response_state_context, &response_value) {
+                                Ok(state) => state,
+                                Err(message) => {
+                                    error!("failed to build Responses state: {message}");
+                                    let failure = ApiFailure::internal(
+                                        protocol,
+                                        "Failed to build the Responses response state.",
+                                    );
+                                    record_failure(
+                                        &state,
+                                        &ctx,
+                                        failure.status,
+                                        failure.class,
+                                        &failure.error_code,
+                                        Some(status as i32),
+                                    )
+                                    .await;
+                                    return failure.into_response();
+                                }
+                            };
+                        if let Err(err) = state
+                            .inner
+                            .store
+                            .insert_response_state(&response_state)
+                            .await
+                        {
+                            error!("failed to persist Responses state: {err}");
+                            let failure = ApiFailure::internal(
+                                protocol,
+                                "Failed to persist the Responses response state.",
+                            );
+                            record_failure(
+                                &state,
+                                &ctx,
+                                failure.status,
+                                failure.class,
+                                &failure.error_code,
+                                Some(status as i32),
+                            )
+                            .await;
+                            return failure.into_response();
+                        }
+                    }
+
                     let cost = compute_cost(candidate.model.pricing.as_ref(), &usage);
                     if let Some(reservation) = tpm_reservation.take() {
                         reservation.settle(usage.total().max(0) as u64);
@@ -2544,6 +2909,7 @@ async fn handle_proxy(
                             passthrough,
                             concurrency_permit: concurrency_permit.take(),
                             tpm_reservation: tpm_reservation.take(),
+                            response_state_context: response_state_context.clone(),
                         },
                     );
                 }

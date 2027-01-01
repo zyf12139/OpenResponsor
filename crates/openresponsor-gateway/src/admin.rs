@@ -1688,7 +1688,7 @@ pub(crate) async fn prune(State(state): State<GatewayState>, request: Request) -
                 "maintenance.prune",
                 "observability",
                 None,
-                Some(json!({ "days": days, "request_logs_deleted": stats.request_logs_deleted, "usage_records_deleted": stats.usage_records_deleted })),
+                Some(json!({ "days": days, "request_logs_deleted": stats.request_logs_deleted, "usage_records_deleted": stats.usage_records_deleted, "response_states_deleted": stats.response_states_deleted })),
             )
             .await;
             json_response(
@@ -1697,6 +1697,7 @@ pub(crate) async fn prune(State(state): State<GatewayState>, request: Request) -
                     "days": days,
                     "request_logs_deleted": stats.request_logs_deleted,
                     "usage_records_deleted": stats.usage_records_deleted,
+                    "response_states_deleted": stats.response_states_deleted,
                 }),
             )
         }

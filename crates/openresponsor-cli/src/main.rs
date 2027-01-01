@@ -1262,11 +1262,12 @@ async fn cmd_prune(loaded: LoadedConfig, days: Option<u32>, json: bool) -> Resul
             "retention_days": retention_days,
             "request_logs_deleted": stats.request_logs_deleted,
             "usage_records_deleted": stats.usage_records_deleted,
+            "response_states_deleted": stats.response_states_deleted,
         }))?;
     } else {
         println!(
-            "Pruned records older than {retention_days} day(s): {} request log(s), {} usage record(s).",
-            stats.request_logs_deleted, stats.usage_records_deleted
+            "Pruned records older than {retention_days} day(s): {} request log(s), {} usage record(s), {} response state(s).",
+            stats.request_logs_deleted, stats.usage_records_deleted, stats.response_states_deleted
         );
     }
     Ok(0)
