@@ -134,8 +134,13 @@
                 <p class="eyebrow">Catalog</p>
                 <h2>Models</h2>
               </div>
-              <button class="button secondary" type="button" data-refresh="models">Reload</button>
+              <div class="action-list">
+                <button class="button secondary" type="button" data-refresh="models">Reload</button>
+                <button class="button secondary" type="button" data-model-catalog-action="probe">Probe catalog</button>
+                <button class="button primary" type="button" data-model-catalog-action="apply">Apply catalog</button>
+              </div>
             </div>
+            <p class="form-message" id="model-catalog-message"></p>
             <div class="card table-card">
               <table>
                 <thead><tr><th>Model</th><th>Provider</th><th>Capabilities</th><th>Context</th><th>Source</th><th>Status</th><th>Actions</th></tr></thead>

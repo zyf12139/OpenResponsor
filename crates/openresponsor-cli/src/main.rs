@@ -177,6 +177,11 @@ enum ModelCommand {
         #[arg(long)]
         provider: Option<String>,
     },
+    /// Apply the local built-in metadata catalog without changing manual models
+    Catalog {
+        #[command(subcommand)]
+        command: ModelCatalogCommand,
+    },
     /// List models in the catalog
     List {
         #[arg(long)]
@@ -240,6 +245,20 @@ enum ModelCommand {
         cached_input_price: Option<f64>,
         #[arg(long)]
         currency: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ModelCatalogCommand {
+    /// Apply catalog capabilities and metadata to discovered models
+    Apply {
+        #[arg(long)]
+        provider: Option<String>,
+    },
+    /// Probe provider model-list endpoints and report catalog matches
+    Probe {
+        #[arg(long)]
+        provider: Option<String>,
     },
 }
 
@@ -722,6 +741,55 @@ async fn cmd_model(loaded: LoadedConfig, command: ModelCommand, json: bool) -> R
             }
             Ok(if had_error { 1 } else { 0 })
         }
+        ModelCommand::Catalog { command } => match command {
+            ModelCatalogCommand::Apply { provider } => {
+                let result = app.apply_model_catalog(provider.as_deref()).await?;
+                if json {
+                    print_json(&result)?;
+                } else {
+                    println!(
+                        "Catalog {}: scanned {}, matched {}, updated {}, skipped manual {}, unknown {}.",
+                        result.catalog_version,
+                        result.scanned,
+                        result.matched,
+                        result.updated,
+                        result.skipped_manual,
+                        result.unknown
+                    );
+                }
+                Ok(0)
+            }
+            ModelCatalogCommand::Probe { provider } => {
+                let results = app.probe_model_catalog(provider.as_deref()).await?;
+                if json {
+                    print_json(&json!({
+                        "catalog_version": openresponsor_core::MODEL_CATALOG_VERSION,
+                        "results": results,
+                    }))?;
+                } else if results.is_empty() {
+                    println!("No providers configured.");
+                } else {
+                    for result in results {
+                        println!("Provider '{}' ({})", result.provider, result.provider_kind);
+                        for model in result.models {
+                            match model.preset_id {
+                                Some(preset) => println!(
+                                    "  - {}: {} ({})",
+                                    model.upstream_model_id,
+                                    preset,
+                                    model.family.unwrap_or_else(|| "known".to_string())
+                                ),
+                                None => println!(
+                                    "  - {}: unknown (no built-in preset)",
+                                    model.upstream_model_id
+                                ),
+                            }
+                        }
+                    }
+                }
+                Ok(0)
+            }
+        },
         ModelCommand::List { provider } => {
             let models = app.list_models(provider.as_deref()).await?;
             if json {

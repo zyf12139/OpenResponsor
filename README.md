@@ -31,13 +31,15 @@ A local-first, cross-platform model API gateway and centralized model manager wr
   - 目标级熔断（连续失败 3 次后冷却 30 秒，冷却后自动探测恢复）
 - **凭据管理**：同一 Provider 多凭据按优先级排序；401/403/429/5xx/超时自动切换下一条凭据并冷却
 - **能力检查**：按模型能力（`streaming`、`tools`、`vision`、`embeddings`、`images`、`audio`）过滤或拒绝请求；虚拟模型自动跳过不具备所需能力的目标
-- **模型管理**：同步自动发现 + 手动添加/更新（`model update` 可修改能力、上下文窗口、最大输出、价格与启用状态），手动修改后标记为 `manual` 不被同步覆盖
+- **模型管理**：同步自动发现 + 本地版本化内置目录富化 + 手动添加/更新（`model update` 可修改能力、上下文窗口、最大输出、价格与启用状态），手动修改后标记为 `manual` 不被同步覆盖；未知模型保持 `discovered` 且不虚构价格
 - **客户端配额**：每个 API Key 可配置 RPM、TPM、并发数、日/月成本预算、过期时间、作用域与允许模型；超限返回 429 和 `Retry-After`
 - **管理 API**：`/api/v1/*` 提供 Provider、模型、虚拟模型、路由目标、API Key、用量、请求日志、审计、清理与配置导入导出
 - **Responses 适配**：将 `input`、`instructions`、函数工具与模型参数转换为现有 Chat/Anthropic 路由请求，并将结果转换为 Responses envelope/event；不支持的字段会返回带字段名的 400
 - **Gemini 适配**：原生 `generateContent`/`streamGenerateContent`、文本/多轮消息、system instruction、函数声明、usage metadata 和上游错误映射；模型同步读取 Gemini `models` API 并保存为 `<provider>/<model>` 规范 ID
 - **内嵌管理 Web UI（M4 管理闭环）**：仪表盘、首次向导、Provider 测试/同步/启停、凭据添加/删除与优先级/启停/过期编辑、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 限额/预算/过期编辑与吊销、用量/日志/审计、控制面导出/导入、观测数据清理、运行配置摘要；静态资源直接嵌入 Rust 二进制
 - **可观测性**：管理 API 变更写入审计日志；`/metrics` 可选导出 Prometheus 指标；请求日志与用量记录支持查询和按保留天数清理
+
+内置模型目录版本为 `builtin-1`，随二进制发布，不访问在线价格服务。它覆盖常见 OpenAI、Anthropic、Gemini 模型族以及严格按已知部署名匹配的 Azure OpenAI 条目；价格字段的单位是货币单位/百万 Token，当前目录只为少数明确价格写入 USD，其他条目标记为未知。目录应用只更新 `discovered`/`builtin` 模型，保留 `manual` 模型的全部修改。Azure deployment 名称通常是租户自定义值，未精确匹配目录时不会套用 OpenAI 价格或能力。
 - **安全基线**：默认仅监听 `127.0.0.1`；客户端 Key 仅存 SHA-256 哈希；上游凭据 ChaCha20-Poly1305 加密存储；默认不记录请求/响应正文
 - **用量与成本**：记录 request log 与 usage（Token、缓存 Token、推理 Token、延迟、TTFT、成本 micros，支持缓存/输入/输出分项定价）
 - **跨平台**：Windows / macOS / Linux；纯 Rust TLS（rustls）+ 内置 SQLite；无 OpenSSL 系统依赖
@@ -56,6 +58,10 @@ openresponsor --data-dir ./data provider add \
 
 # 3. 同步远端模型（模型发现）
 openresponsor --data-dir ./data model sync --provider deepseek
+
+# 3a. 查看远端模型的本地目录匹配，并应用已知能力/价格
+openresponsor --data-dir ./data model catalog probe --provider deepseek
+openresponsor --data-dir ./data model catalog apply --provider deepseek
 
 # 4. 创建客户端 API Key（明文仅展示一次）
 openresponsor --data-dir ./data key create --name dev --allowed-models "deepseek/*"
@@ -323,6 +329,8 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 | `provider credential-add --provider --label [--api-key-env V] [--priority]` | 为已有提供商添加凭据（优先级数字越小越先尝试） |
 | `provider list` / `provider test <name>` / `provider remove <name>` | 查看 / 测试远端模型列表 / 删除提供商（级联凭据、模型与路由目标） |
 | `model sync [--provider]` | 从提供商发现模型并 upsert（不覆盖 `manual` 模型） |
+| `model catalog probe [--provider]` | 只调用 Provider 的模型列表接口，报告本地目录匹配，不发送用户 prompt |
+| `model catalog apply [--provider]` | 应用版本化本地目录到已发现模型；跳过 `manual`，未知模型不写入价格 |
 | `model list [--provider]` | 查看模型目录 |
 | `model add --provider --upstream-id [--context-window] [--input-price/--output-price/--cached-input-price]` | 手动添加模型与价格（货币单位/百万 Token） |
 | `model update --id [--enabled] [--tools] [--vision] [--streaming] [--context-window] [--max-output-tokens] [--input-price/--output-price/--cached-input-price]` | 更新模型能力、价格、上下文与启用状态（标记为 `manual`） |
@@ -342,6 +350,8 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 
 全局参数：`--data-dir <DIR>`、`--config <FILE>`、`--json`（脚本友好输出）。
 所有密钥参数都支持 `--api-key-env <ENV>` 以避免出现在 shell 历史/进程列表中；`--api-key` 仅用于本地便利。
+
+管理 API 也提供 `POST /api/v1/model-catalog/probe` 和 `POST /api/v1/model-catalog/apply`，请求体可选 `{"provider":"name"}`。`probe` 是只读操作；`apply` 返回目录版本、匹配、更新、跳过手工模型和未知模型计数。
 
 ## 配置
 

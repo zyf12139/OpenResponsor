@@ -122,6 +122,14 @@ impl GatewayState {
                 patch(admin::update_model).delete(admin::delete_model),
             )
             .route(
+                "/api/v1/model-catalog/apply",
+                post(admin::apply_model_catalog),
+            )
+            .route(
+                "/api/v1/model-catalog/probe",
+                post(admin::probe_model_catalog),
+            )
+            .route(
                 "/api/v1/virtual-models",
                 get(admin::list_virtual_models).post(admin::create_virtual_model),
             )

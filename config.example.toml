@@ -30,6 +30,10 @@ enabled = true
 [metrics]
 enabled = false
 
+# Model metadata catalog is local and versioned in the binary (`builtin-1`).
+# `model catalog probe` only calls provider model-list endpoints; it never sends user prompts.
+# `model catalog apply` enriches discovered models and never overwrites manual models.
+
 # Azure OpenAI providers are stored in SQLite, for example:
 # provider add --name azure --kind azure_openai \
 #   --base-url https://my-resource.openai.azure.com \

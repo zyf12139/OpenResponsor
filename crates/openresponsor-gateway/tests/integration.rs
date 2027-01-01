@@ -3947,6 +3947,76 @@ async fn admin_management_actions_cover_provider_model_routing_and_keys() {
 }
 
 #[tokio::test]
+async fn admin_model_catalog_apply_and_probe_are_local_and_manual_safe() {
+    let harness = Harness::start().await;
+    harness.set_admin_token("admin-catalog-token").await;
+    let (provider, _) = harness.seed_openai_provider(&["sk-catalog"], None).await;
+    let ts = now();
+    harness
+        .store
+        .insert_model(&Model {
+            id: "mock/gpt-4.1".to_string(),
+            provider_id: provider.id.clone(),
+            upstream_model_id: "gpt-4.1".to_string(),
+            display_name: Some("GPT-4.1".to_string()),
+            capabilities: Capabilities::default(),
+            context_window: None,
+            max_output_tokens: None,
+            pricing: None,
+            enabled: true,
+            source: ModelSource::Discovered,
+            metadata: json!({}),
+            created_at: ts,
+            updated_at: ts,
+        })
+        .await
+        .expect("insert discovered model");
+    let client = harness.client();
+
+    let response = client
+        .post(format!("{}/api/v1/model-catalog/apply", harness.base_url))
+        .header("x-admin-token", "admin-catalog-token")
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("apply catalog");
+    assert_eq!(response.status(), 200);
+    let applied: Value = response.json().await.expect("catalog apply response");
+    assert_eq!(
+        applied["catalog_version"],
+        openresponsor_core::MODEL_CATALOG_VERSION
+    );
+    assert_eq!(applied["matched"], 1);
+    assert_eq!(applied["updated"], 1);
+
+    let model = harness
+        .store
+        .get_model("mock/gpt-4.1")
+        .await
+        .expect("get catalog model")
+        .expect("catalog model exists");
+    assert_eq!(model.source, ModelSource::Builtin);
+    assert_eq!(model.pricing.expect("catalog pricing").currency, "USD");
+
+    let response = client
+        .post(format!("{}/api/v1/model-catalog/probe", harness.base_url))
+        .header("x-admin-token", "admin-catalog-token")
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("probe catalog");
+    assert_eq!(response.status(), 200);
+    let probed: Value = response.json().await.expect("catalog probe response");
+    assert_eq!(
+        probed["catalog_version"],
+        openresponsor_core::MODEL_CATALOG_VERSION
+    );
+    assert!(probed["results"].is_array());
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn admin_api_audit_export_import_and_metrics_work() {
     let mut config = BootstrapConfig::default();
     config.metrics.enabled = true;

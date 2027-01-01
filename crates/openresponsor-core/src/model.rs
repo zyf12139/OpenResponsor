@@ -189,7 +189,7 @@ impl fmt::Debug for Credential {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Capabilities {
     pub chat: bool,

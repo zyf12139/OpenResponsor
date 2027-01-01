@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use openresponsor_config::{BootstrapConfig, ConfigError, LoadedConfig};
 use openresponsor_core::{
-    new_id, now, ApiKey, AuditLog, AuthType, Budget, Capabilities, Credential, MasterKeySource,
-    Model, ModelSource, Pricing, Provider, ProviderKind, ProviderSettings, RequestLog, RouteTarget,
-    RoutingStrategy, UsageSummary, VirtualModel,
+    find_model_preset, new_id, now, ApiKey, AuditLog, AuthType, Budget, Capabilities, Credential,
+    MasterKeySource, Model, ModelPreset, ModelSource, Pricing, Provider, ProviderKind,
+    ProviderSettings, RequestLog, RouteTarget, RoutingStrategy, UsageSummary, VirtualModel,
+    MODEL_CATALOG_VERSION,
 };
 use openresponsor_provider::{ProviderClient, ProviderError, UpstreamTimeouts};
 use openresponsor_secrets::{
@@ -86,6 +87,41 @@ fn discovered_capabilities(model_id: &str, metadata: &Value) -> Capabilities {
     } else {
         Capabilities::default()
     }
+}
+
+fn catalog_metadata(metadata: Value, preset: Option<&ModelPreset>) -> Value {
+    let mut object = match metadata {
+        Value::Object(object) => object,
+        other => {
+            let mut object = serde_json::Map::new();
+            object.insert("upstream_metadata".to_string(), other);
+            object
+        }
+    };
+    object.insert(
+        "catalog_version".to_string(),
+        Value::String(MODEL_CATALOG_VERSION.to_string()),
+    );
+    if let Some(preset) = preset {
+        object.insert(
+            "catalog_preset".to_string(),
+            Value::String(preset.id.clone()),
+        );
+        object.insert(
+            "catalog_family".to_string(),
+            Value::String(preset.family.clone()),
+        );
+        object.insert(
+            "catalog_pricing_source".to_string(),
+            Value::String(preset.pricing_source.clone()),
+        );
+    } else {
+        object.insert(
+            "catalog_status".to_string(),
+            Value::String("unknown".to_string()),
+        );
+    }
+    Value::Object(object)
 }
 
 #[derive(Debug, Error)]
@@ -688,18 +724,27 @@ impl App {
                 let ts = now();
                 let remote_id = remote.id;
                 let metadata = remote.metadata;
+                let preset = find_model_preset(provider.kind, &remote_id);
+                let enriched_metadata = catalog_metadata(metadata, preset.as_ref());
                 let model = Model {
                     id: format!("{}/{}", provider.name, remote_id),
                     provider_id: provider.id.clone(),
                     upstream_model_id: remote_id.clone(),
                     display_name: remote.display_name.or(Some(remote_id.clone())),
-                    capabilities: discovered_capabilities(&remote_id, &metadata),
-                    context_window: None,
-                    max_output_tokens: None,
-                    pricing: None,
+                    capabilities: preset
+                        .as_ref()
+                        .map(|item| item.capabilities.clone())
+                        .unwrap_or_else(|| discovered_capabilities(&remote_id, &enriched_metadata)),
+                    context_window: preset.as_ref().and_then(|item| item.context_window),
+                    max_output_tokens: preset.as_ref().and_then(|item| item.max_output_tokens),
+                    pricing: preset.as_ref().and_then(|item| item.pricing.clone()),
                     enabled: true,
-                    source: ModelSource::Discovered,
-                    metadata,
+                    source: if preset.is_some() {
+                        ModelSource::Builtin
+                    } else {
+                        ModelSource::Discovered
+                    },
+                    metadata: enriched_metadata,
                     created_at: ts,
                     updated_at: ts,
                 };
@@ -722,6 +767,84 @@ impl App {
                 discovered,
                 stored,
                 error,
+            });
+        }
+        Ok(results)
+    }
+
+    pub async fn apply_model_catalog(
+        &self,
+        provider_name: Option<&str>,
+    ) -> Result<ModelCatalogApplyResult, AppError> {
+        let providers = match provider_name {
+            Some(name) => vec![self.get_provider(name).await?],
+            None => self.list_providers().await?,
+        };
+        let mut result = ModelCatalogApplyResult {
+            catalog_version: MODEL_CATALOG_VERSION.to_string(),
+            scanned: 0,
+            matched: 0,
+            updated: 0,
+            skipped_manual: 0,
+            unknown: 0,
+        };
+        for provider in providers {
+            let models = self.list_models(Some(&provider.name)).await?;
+            for mut model in models {
+                result.scanned += 1;
+                if model.source == ModelSource::Manual {
+                    result.skipped_manual += 1;
+                    continue;
+                }
+                let Some(preset) = find_model_preset(provider.kind, &model.upstream_model_id)
+                else {
+                    result.unknown += 1;
+                    continue;
+                };
+                result.matched += 1;
+                model.capabilities = preset.capabilities.clone();
+                model.context_window = preset.context_window.or(model.context_window);
+                model.max_output_tokens = preset.max_output_tokens.or(model.max_output_tokens);
+                model.pricing = preset.pricing.clone().or(model.pricing);
+                model.source = ModelSource::Builtin;
+                model.metadata = catalog_metadata(model.metadata, Some(&preset));
+                if self.store.update_model(&model).await? {
+                    result.updated += 1;
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    pub async fn probe_model_catalog(
+        &self,
+        provider_name: Option<&str>,
+    ) -> Result<Vec<ModelCatalogProbeResult>, AppError> {
+        let providers = match provider_name {
+            Some(name) => vec![self.get_provider(name).await?],
+            None => self.list_providers().await?,
+        };
+        let client = self.provider_client()?;
+        let mut results = Vec::new();
+        for provider in providers {
+            let secret = self.provider_secret(&provider).await?;
+            let remote_models = client.list_models(&provider, secret.as_deref()).await?;
+            let models = remote_models
+                .into_iter()
+                .map(|remote| {
+                    let preset = find_model_preset(provider.kind, &remote.id);
+                    ModelCatalogProbeModel {
+                        upstream_model_id: remote.id,
+                        preset_id: preset.as_ref().map(|item| item.id.clone()),
+                        family: preset.as_ref().map(|item| item.family.clone()),
+                        known: preset.is_some(),
+                    }
+                })
+                .collect();
+            results.push(ModelCatalogProbeResult {
+                provider: provider.name,
+                provider_kind: provider.kind,
+                models,
             });
         }
         Ok(results)
@@ -1725,6 +1848,31 @@ pub struct SyncResult {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ModelCatalogApplyResult {
+    pub catalog_version: String,
+    pub scanned: usize,
+    pub matched: usize,
+    pub updated: usize,
+    pub skipped_manual: usize,
+    pub unknown: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ModelCatalogProbeModel {
+    pub upstream_model_id: String,
+    pub preset_id: Option<String>,
+    pub family: Option<String>,
+    pub known: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ModelCatalogProbeResult {
+    pub provider: String,
+    pub provider_kind: ProviderKind,
+    pub models: Vec<ModelCatalogProbeModel>,
+}
+
 pub struct CreateKeyInput {
     pub name: String,
     pub allowed_models: Option<Vec<String>>,
@@ -2164,11 +2312,122 @@ mod tests {
             .expect("speech model");
         assert!(speech.capabilities.audio);
         assert!(!speech.capabilities.chat);
-        assert!(models.iter().all(|m| m.source == ModelSource::Discovered));
+        assert_eq!(
+            models
+                .iter()
+                .find(|model| model.id == "mock/mock-model")
+                .expect("unknown model")
+                .source,
+            ModelSource::Discovered
+        );
+        assert!(models.iter().all(|model| {
+            if model.id == "mock/mock-model" || model.id == "mock/mock-model-2" {
+                model.source == ModelSource::Discovered
+            } else {
+                model.source == ModelSource::Builtin
+            }
+        }));
 
         let tested = app.test_provider("mock").await.expect("test provider");
         assert!(!tested.is_empty());
         mock.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn model_catalog_enriches_discovered_models_and_preserves_manual_models() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let loaded = loaded_with_file_key(dir.path());
+        init(loaded.clone()).await.expect("init");
+        let app = App::open(loaded).await.expect("open");
+        let provider = app
+            .add_provider(
+                AddProviderInput {
+                    name: "openai".to_string(),
+                    kind: ProviderKind::OpenAi,
+                    display_name: None,
+                    base_url: "https://api.openai.com/v1".to_string(),
+                    auth_type: AuthType::Bearer,
+                    auth_header: None,
+                    headers: BTreeMap::new(),
+                    api_version: None,
+                },
+                None,
+            )
+            .await
+            .expect("provider");
+        let ts = now();
+        for (upstream_id, source, pricing) in [
+            ("gpt-4.1", ModelSource::Discovered, None),
+            ("future-model", ModelSource::Discovered, None),
+            (
+                "gpt-4o",
+                ModelSource::Manual,
+                Some(Pricing {
+                    currency: "EUR".to_string(),
+                    input_per_million: 9.0,
+                    output_per_million: 10.0,
+                    cached_input_per_million: None,
+                }),
+            ),
+        ] {
+            app.store
+                .insert_model(&Model {
+                    id: format!("openai/{upstream_id}"),
+                    provider_id: provider.id.clone(),
+                    upstream_model_id: upstream_id.to_string(),
+                    display_name: Some(upstream_id.to_string()),
+                    capabilities: Capabilities::default(),
+                    context_window: None,
+                    max_output_tokens: None,
+                    pricing,
+                    enabled: true,
+                    source,
+                    metadata: json!({}),
+                    created_at: ts,
+                    updated_at: ts,
+                })
+                .await
+                .expect("model");
+        }
+
+        let result = app.apply_model_catalog(None).await.expect("apply catalog");
+        assert_eq!(result.catalog_version, MODEL_CATALOG_VERSION);
+        assert_eq!(result.scanned, 3);
+        assert_eq!(result.matched, 1);
+        assert_eq!(result.updated, 1);
+        assert_eq!(result.skipped_manual, 1);
+        assert_eq!(result.unknown, 1);
+
+        let builtin = app
+            .store
+            .get_model("openai/gpt-4.1")
+            .await
+            .expect("get builtin")
+            .expect("builtin exists");
+        assert_eq!(builtin.source, ModelSource::Builtin);
+        assert_eq!(builtin.context_window, Some(128_000));
+        assert_eq!(
+            builtin.pricing.expect("builtin pricing").input_per_million,
+            2.0
+        );
+
+        let manual = app
+            .store
+            .get_model("openai/gpt-4o")
+            .await
+            .expect("get manual")
+            .expect("manual exists");
+        assert_eq!(manual.source, ModelSource::Manual);
+        assert_eq!(manual.pricing.expect("manual pricing").currency, "EUR");
+
+        let unknown = app
+            .store
+            .get_model("openai/future-model")
+            .await
+            .expect("get unknown")
+            .expect("unknown exists");
+        assert_eq!(unknown.pricing, None);
+        assert_eq!(unknown.source, ModelSource::Discovered);
     }
 
     #[tokio::test]

@@ -1034,6 +1034,65 @@ pub(crate) async fn delete_model(
     json_response(200, &json!({ "deleted": model_id }))
 }
 
+pub(crate) async fn apply_model_catalog(
+    State(state): State<GatewayState>,
+    request: Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    if let Err(failure) = require_admin(&state, &parts.headers).await {
+        return failure.into_response();
+    }
+    let client_ip = peer_ip(&parts.extensions);
+    let payload = match read_json(&state, body).await {
+        Ok(value) => value,
+        Err(failure) => return failure.into_response(),
+    };
+    let provider = opt_string(&payload, "provider");
+    let app = app(&state);
+    match app.apply_model_catalog(provider.as_deref()).await {
+        Ok(result) => {
+            let value = serde_json::to_value(&result).unwrap_or(Value::Null);
+            write_audit(
+                &state,
+                client_ip.as_deref(),
+                "model_catalog.apply",
+                "model_catalog",
+                provider,
+                Some(value.clone()),
+            )
+            .await;
+            json_response(200, &value)
+        }
+        Err(err) => app_failure(err).into_response(),
+    }
+}
+
+pub(crate) async fn probe_model_catalog(
+    State(state): State<GatewayState>,
+    request: Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    if let Err(failure) = require_admin(&state, &parts.headers).await {
+        return failure.into_response();
+    }
+    let payload = match read_json(&state, body).await {
+        Ok(value) => value,
+        Err(failure) => return failure.into_response(),
+    };
+    let provider = opt_string(&payload, "provider");
+    let app = app(&state);
+    match app.probe_model_catalog(provider.as_deref()).await {
+        Ok(results) => json_response(
+            200,
+            &json!({
+                "catalog_version": openresponsor_core::MODEL_CATALOG_VERSION,
+                "results": results,
+            }),
+        ),
+        Err(err) => app_failure(err).into_response(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Virtual models and route targets
 // ---------------------------------------------------------------------------

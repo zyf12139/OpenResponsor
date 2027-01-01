@@ -228,6 +228,33 @@
     }).join("") : emptyRow(7, "No models in the catalog.");
   }
 
+  async function modelCatalogAction(action) {
+    setMessage("model-catalog-message", action === "apply" ? "Applying built-in catalog..." : "Probing provider model lists...");
+    try {
+      const response = await api(`/api/v1/model-catalog/${action}`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      if (action === "apply") {
+        const result = response || {};
+        setMessage(
+          "model-catalog-message",
+          `Catalog ${result.catalog_version || ""}: updated ${formatNumber(result.updated || 0)}, skipped ${formatNumber(result.skipped_manual || 0)} manual, unknown ${formatNumber(result.unknown || 0)}.`,
+          "success",
+        );
+        toast("Model catalog applied");
+        await loadModels();
+      } else {
+        const results = response.results || [];
+        const discovered = results.reduce((count, item) => count + (item.models || []).length, 0);
+        const known = results.reduce((count, item) => count + (item.models || []).filter((model) => model.known).length, 0);
+        setMessage("model-catalog-message", `Probe found ${formatNumber(discovered)} model(s); ${formatNumber(known)} matched built-in presets.`, "success");
+      }
+    } catch (error) {
+      setMessage("model-catalog-message", error.message, "error");
+    }
+  }
+
   async function loadVirtualModels() {
     const response = await api("/api/v1/virtual-models");
     state.virtualModels = response.data || [];
@@ -841,6 +868,7 @@
       }
     });
     $$("[data-refresh]").forEach((button) => button.addEventListener("click", () => loadView(button.dataset.refresh)));
+    $$("[data-model-catalog-action]").forEach((button) => button.addEventListener("click", () => modelCatalogAction(button.dataset.modelCatalogAction)));
     $("#providers-table").addEventListener("click", async (event) => {
       const button = event.target.closest("button[data-provider-action]");
       if (!button) return;

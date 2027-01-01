@@ -364,6 +364,11 @@ impl Store {
     /// Insert or refresh a discovered model, never overwriting manual overrides.
     pub async fn upsert_discovered_model(&self, model: &Model) -> Result<(), StoreError> {
         let capabilities_json = serde_json::to_string(&model.capabilities)?;
+        let pricing_json = model
+            .pricing
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         let metadata_json = serde_json::to_string(&model.metadata)?;
         sqlx::query(
             "INSERT INTO models
@@ -372,6 +377,9 @@ impl Store {
              ON CONFLICT(provider_id, upstream_model_id) DO UPDATE SET
                  display_name = excluded.display_name,
                  capabilities_json = excluded.capabilities_json,
+                 context_window = excluded.context_window,
+                 max_output_tokens = excluded.max_output_tokens,
+                 pricing_json = excluded.pricing_json,
                  metadata_json = excluded.metadata_json,
                  source = excluded.source,
                  updated_at = excluded.updated_at
@@ -384,7 +392,7 @@ impl Store {
         .bind(capabilities_json)
         .bind(model.context_window.map(|v| v as i64))
         .bind(model.max_output_tokens.map(|v| v as i64))
-        .bind(Option::<String>::None)
+        .bind(pricing_json)
         .bind(model.enabled)
         .bind(model.source.as_str())
         .bind(metadata_json)
@@ -457,7 +465,7 @@ impl Store {
             .transpose()?;
         let metadata_json = serde_json::to_string(&model.metadata)?;
         let result = sqlx::query(
-            "UPDATE models SET display_name = ?, capabilities_json = ?, context_window = ?, max_output_tokens = ?, pricing_json = ?, enabled = ?, metadata_json = ?, updated_at = ? WHERE id = ?",
+            "UPDATE models SET display_name = ?, capabilities_json = ?, context_window = ?, max_output_tokens = ?, pricing_json = ?, enabled = ?, source = ?, metadata_json = ?, updated_at = ? WHERE id = ?",
         )
         .bind(&model.display_name)
         .bind(capabilities_json)
@@ -465,6 +473,7 @@ impl Store {
         .bind(model.max_output_tokens.map(|v| v as i64))
         .bind(pricing_json)
         .bind(model.enabled)
+        .bind(model.source.as_str())
         .bind(metadata_json)
         .bind(now())
         .bind(&model.id)
