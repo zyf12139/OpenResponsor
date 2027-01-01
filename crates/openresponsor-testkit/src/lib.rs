@@ -70,6 +70,7 @@ impl MockUpstream {
             .route("/v1/models", get(models_handler))
             .route("/v1/chat/completions", post(chat_handler))
             .route("/v1/embeddings", post(embeddings_handler))
+            .route("/v1/images/generations", post(images_handler))
             .route("/v1/messages", post(anthropic_handler))
             .route("/v1beta/models", get(gemini_models_handler))
             .route("/v1beta/{*path}", post(gemini_path_handler))
@@ -209,7 +210,8 @@ async fn models_handler(State(inner): State<Arc<MockInner>>, headers: HeaderMap)
             "data": [
                 {"id": "mock-model", "object": "model", "created": 0, "owned_by": "mock"},
                 {"id": "mock-model-2", "object": "model", "created": 0, "owned_by": "mock"},
-                {"id": "text-embedding-3-small", "object": "model", "created": 0, "owned_by": "mock"}
+                {"id": "text-embedding-3-small", "object": "model", "created": 0, "owned_by": "mock"},
+                {"id": "dall-e-3", "object": "model", "created": 0, "owned_by": "mock"}
             ]
         }),
     )
@@ -265,6 +267,63 @@ async fn embeddings_handler(
                 "prompt_tokens": 7,
                 "total_tokens": 7
             }
+        }),
+    )
+}
+
+async fn images_handler(
+    State(inner): State<Arc<MockInner>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let body_json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let authorization = header_string(&headers, AUTHORIZATION.as_str());
+    let api_key_header = header_string(&headers, "x-api-key");
+    inner.requests.lock().expect("lock").push(RecordedRequest {
+        method: "POST".to_string(),
+        path: "/v1/images/generations".to_string(),
+        authorization,
+        api_key_header,
+        body: body_json.clone(),
+    });
+    let config = inner.config.lock().expect("lock").clone();
+    if let Some((status, body)) = &config.forced_error {
+        return json_response(*status, body.clone());
+    }
+    let model = body_json
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("dall-e-3")
+        .to_string();
+    if let Some((status, body)) = config.model_errors.get(&model) {
+        return json_response(*status, body.clone());
+    }
+    let count = body_json.get("n").and_then(Value::as_u64).unwrap_or(1) as usize;
+    let response_format = body_json
+        .get("response_format")
+        .and_then(Value::as_str)
+        .unwrap_or("url");
+    let data: Vec<Value> = (0..count)
+        .map(|index| {
+            if response_format == "b64_json" {
+                json!({
+                    "b64_json": format!("ZmFrZS1pbWFnZS0{index}"),
+                    "revised_prompt": body_json.get("prompt").cloned().unwrap_or(Value::Null),
+                })
+            } else {
+                json!({
+                    "url": format!("https://example.test/generated/{index}.png"),
+                    "revised_prompt": body_json.get("prompt").cloned().unwrap_or(Value::Null),
+                })
+            }
+        })
+        .collect();
+    json_response(
+        200,
+        json!({
+            "created": 0,
+            "data": data,
+            "model": model
         }),
     )
 }

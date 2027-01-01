@@ -194,6 +194,7 @@ pub struct Capabilities {
     pub structured_output: bool,
     pub reasoning: bool,
     pub embeddings: bool,
+    pub images: bool,
 }
 
 impl Default for Capabilities {
@@ -208,6 +209,7 @@ impl Default for Capabilities {
             structured_output: true,
             reasoning: false,
             embeddings: false,
+            images: false,
         }
     }
 }

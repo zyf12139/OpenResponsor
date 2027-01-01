@@ -4,7 +4,7 @@
 
 A local-first, cross-platform model API gateway and centralized model manager written in Rust.
 
-> 当前进度：M0 工程底座 + M1 OpenAI-compatible 代理闭环 + M2 多提供商/多协议与虚拟模型路由 + M3 配额、管理 API 与可观测性 + M4 内嵌管理 Web UI 管理闭环 + M5 Responses、Gemini Provider 与 Embeddings 第一切片。
+> 当前进度：M0 工程底座 + M1 OpenAI-compatible 代理闭环 + M2 多提供商/多协议与虚拟模型路由 + M3 配额、管理 API 与可观测性 + M4 内嵌管理 Web UI 管理闭环 + M5 Responses、Gemini Provider、Embeddings 与 Images 第一切片。
 > Web UI、协议扩展与桌面端等后续里程碑见会话规划 `plan.md` 与下文「当前范围」。
 
 ## 特性（M0–M5）
@@ -14,6 +14,7 @@ A local-first, cross-platform model API gateway and centralized model manager wr
   - OpenAI-compatible：`POST /v1/chat/completions`（流式 SSE + 非流式）
   - OpenAI Responses：`POST /v1/responses`（非流式 + 基本流式 SSE）
   - OpenAI Embeddings：`POST /v1/embeddings`（字符串/字符串数组输入）
+  - OpenAI Images：`POST /v1/images/generations`（JSON 生成）
   - Anthropic Messages：`POST /v1/messages`（流式 SSE + 非流式）
   - `GET /v1/models` 统一返回规范模型与虚拟模型
 - **上游适配**：OpenAI、通用 OpenAI-compatible（DeepSeek/OpenRouter/vLLM 等）、Anthropic、Google Gemini、Ollama
@@ -25,7 +26,7 @@ A local-first, cross-platform model API gateway and centralized model manager wr
   - 跨模型、跨提供商、跨协议故障转移
   - 目标级熔断（连续失败 3 次后冷却 30 秒，冷却后自动探测恢复）
 - **凭据管理**：同一 Provider 多凭据按优先级排序；401/403/429/5xx/超时自动切换下一条凭据并冷却
-- **能力检查**：按模型能力（`streaming`、`tools`、`vision`、`embeddings`）过滤或拒绝请求；虚拟模型自动跳过不具备所需能力的目标
+- **能力检查**：按模型能力（`streaming`、`tools`、`vision`、`embeddings`、`images`）过滤或拒绝请求；虚拟模型自动跳过不具备所需能力的目标
 - **模型管理**：同步自动发现 + 手动添加/更新（`model update` 可修改能力、上下文窗口、最大输出、价格与启用状态），手动修改后标记为 `manual` 不被同步覆盖
 - **客户端配额**：每个 API Key 可配置 RPM、TPM、并发数、日/月成本预算、过期时间、作用域与允许模型；超限返回 429 和 `Retry-After`
 - **管理 API**：`/api/v1/*` 提供 Provider、模型、虚拟模型、路由目标、API Key、用量、请求日志、审计、清理与配置导入导出
@@ -146,6 +147,28 @@ curl http://127.0.0.1:8787/v1/embeddings \
 ```
 
 当前支持 `model`、字符串或字符串数组形式的 `input`、`encoding_format`（`float`/`base64`）、正整数 `dimensions` 和字符串 `user`。其他字段、空输入、非字符串数组项与无效参数返回 `400 invalid_request`；Anthropic 与 Gemini Provider 不提供此 OpenAI-compatible 端点。
+
+### 使用 OpenAI Images API
+
+Images 生成复用现有 API Key、模型白名单、虚拟模型路由、凭据轮换、限流、预算、用量与请求日志。OpenAI-compatible Provider 的模型同步会把 `dall-e`、`image-generation`、`image_gen` 或 `imagen` 模型标记为 `images` 能力。
+
+```bash
+curl http://127.0.0.1:8787/v1/images/generations \
+  -H "Authorization: Bearer or_live_xxx" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "openai/dall-e-3",
+    "prompt": "A red kite over a lake",
+    "n": 2,
+    "size": "1024x1024",
+    "quality": "standard",
+    "style": "vivid",
+    "response_format": "url",
+    "user": "demo"
+  }'
+```
+
+当前支持 `model`、`prompt`、`n`（1–10）、`size`、`quality`（`standard`/`hd`）、`style`（`vivid`/`natural`）、`response_format`（`url`/`b64_json`）和字符串 `user`。上游 `data[]` 中的 `url`、`b64_json` 与其他 OpenAI 字段会保留；未知字段、multipart image edit/variation 和流式语义返回 `400 invalid_request`。Anthropic 与 Gemini Provider 不提供此端点。
 
 ### 使用本地 Ollama
 
@@ -399,16 +422,17 @@ enabled = true
 
 ## 当前范围与后续里程碑
 
-已完成（M0 + M1 + M2 + M3 + M4 管理闭环 + M5 Responses、Gemini Provider 与 Embeddings 第一切片）：
+已完成（M0 + M1 + M2 + M3 + M4 管理闭环 + M5 Responses、Gemini Provider、Embeddings 与 Images 第一切片）：
 
 - Cargo workspace：`core / config / secrets / store / protocol / provider / router / usage / gateway / app / cli / testkit`
 - 引导配置、环境覆盖、校验、平台数据目录、便携模式
 - SQLite 迁移与 Repository：providers、credentials、models、virtual_models、route_targets、api_keys、request_logs、usage_records、audit_logs、settings
 - AEAD 加密保险库、env/file/Keychain（Win/macOS）master key、API Key 生成与哈希
-- OpenAI-compatible、OpenAI Responses 与 Anthropic 三类入口；OpenAI-compatible/Anthropic/Gemini/Ollama 上游适配
+- OpenAI Chat、Responses、Embeddings、Images 与 Anthropic 入口；OpenAI-compatible/Anthropic/Gemini/Ollama 上游适配
 - OpenAI Responses `/v1/responses` 最小适配：非流式与基本 SSE、文本/多输入项/函数工具转换、鉴权与配额复用、明确拒绝未支持字段
 - Gemini 原生 Provider：`models` 发现、`generateContent`/`streamGenerateContent`、文本/多轮/system instruction/函数工具转换、usage metadata、认证与错误映射
 - OpenAI Embeddings `/v1/embeddings` 最小适配：单字符串/字符串数组、encoding format、dimensions、usage、模型能力发现、鉴权/路由/限流/预算/凭据轮换与错误透传
+- OpenAI Images `/v1/images/generations` 最小适配：JSON prompt/size/quality/style/n/response_format/user、URL/base64 响应、模型能力发现、鉴权/路由/限流/预算/凭据轮换与错误透传
 - 同协议透传、OpenAI ↔ Anthropic 请求/响应/SSE 双向转换（含工具调用、图片、用量映射）
 - 虚拟模型与目标管理；failover/weighted/round_robin；跨模型/提供商/协议故障转移；目标级熔断；凭据轮换与冷却
 - 能力检查与目标过滤；模型目录同步、手动添加/更新与价格元数据；用量/成本/请求日志
@@ -422,7 +446,7 @@ enabled = true
 
 - 桌面端
 - Responses 的完整状态持久化、previous response/conversation、reasoning 专属事件、图像输入与更完整的工具事件语义
-- Azure OpenAI、Images/Audio 等端点
+- Azure OpenAI、Image edit/variation、Audio 等端点
 - 模型内置价格目录、后台自动清理任务
 - 更复杂的路由条件（按请求参数/上下文窗口选择目标）与参数级策略
 

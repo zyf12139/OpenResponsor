@@ -154,7 +154,8 @@ impl Harness {
         pricing: Option<Pricing>,
     ) -> Model {
         let ts = now();
-        let capabilities = if upstream_id.to_ascii_lowercase().contains("embedding") {
+        let upstream_lower = upstream_id.to_ascii_lowercase();
+        let capabilities = if upstream_lower.contains("embedding") {
             Capabilities {
                 chat: false,
                 streaming: false,
@@ -163,6 +164,22 @@ impl Harness {
                 structured_output: false,
                 reasoning: false,
                 embeddings: true,
+                images: false,
+            }
+        } else if upstream_lower.contains("dall-e")
+            || upstream_lower.contains("image-generation")
+            || upstream_lower.contains("image_gen")
+            || upstream_lower.contains("imagen")
+        {
+            Capabilities {
+                chat: false,
+                streaming: false,
+                tools: false,
+                vision: false,
+                structured_output: false,
+                reasoning: false,
+                embeddings: false,
+                images: true,
             }
         } else {
             Capabilities::default()
@@ -464,6 +481,171 @@ async fn post_embeddings(
         .send()
         .await
         .expect("send embeddings request")
+}
+
+async fn post_images(
+    client: &reqwest::Client,
+    base_url: &str,
+    key: &str,
+    body: &Value,
+) -> reqwest::Response {
+    client
+        .post(format!("{base_url}/v1/images/generations"))
+        .header("authorization", format!("Bearer {key}"))
+        .json(body)
+        .send()
+        .await
+        .expect("send image generation request")
+}
+
+#[tokio::test]
+async fn image_generation_supports_urls_base64_and_errors() {
+    let harness = Harness::start().await;
+    let client = harness.client();
+    let (provider, _chat_model) = harness
+        .seed_openai_provider(&["sk-test"], Some(pricing(2.0, 0.0)))
+        .await;
+    let image_model = harness
+        .add_model(&provider, "dall-e-3", Some(pricing(2.0, 0.0)))
+        .await;
+    let (key, _) = harness.create_key(None).await;
+
+    let response = post_images(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": image_model.id.clone(),
+            "prompt": "a red kite over a lake",
+            "n": 2,
+            "size": "1024x1024",
+            "quality": "hd",
+            "style": "vivid",
+            "response_format": "url",
+            "user": "integration-test"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let request_id = header_value(&response, "x-request-id");
+    let body: Value = response.json().await.expect("image response");
+    assert_eq!(body["data"].as_array().expect("image data").len(), 2);
+    assert!(body["data"][0]["url"].as_str().is_some());
+    let upstream = harness
+        .mock
+        .requests()
+        .into_iter()
+        .find(|request| request.path == "/v1/images/generations")
+        .expect("image upstream request");
+    assert_eq!(upstream.body["model"], "dall-e-3");
+    assert_eq!(upstream.body["prompt"], "a red kite over a lake");
+    assert_eq!(upstream.body["n"], 2);
+    assert_eq!(upstream.body["quality"], "hd");
+    assert_eq!(upstream.body["style"], "vivid");
+    assert_eq!(upstream.body["response_format"], "url");
+    let usage = harness
+        .usage_row(&request_id)
+        .await
+        .expect("image usage row");
+    assert_eq!(usage.0, 200);
+    assert!(usage.2 > 0);
+    assert!(usage.8.is_none());
+    assert_eq!(
+        harness
+            .usage_meta(&request_id)
+            .await
+            .expect("image usage metadata")
+            .0,
+        "/v1/images/generations"
+    );
+
+    let response = post_images(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": image_model.id.clone(),
+            "prompt": "a blue kite",
+            "n": 2,
+            "response_format": "b64_json"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.expect("base64 image response");
+    assert_eq!(body["data"].as_array().expect("base64 image data").len(), 2);
+    assert!(body["data"][0]["b64_json"].as_str().is_some());
+
+    let before = harness.mock.request_count();
+    let response = post_images(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": image_model.id.clone(),
+            "prompt": "a green kite",
+            "stream": true
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+    let body: Value = response
+        .json()
+        .await
+        .expect("unsupported image field error");
+    assert_eq!(body["error"]["code"], "invalid_request");
+    assert_eq!(harness.mock.request_count(), before);
+
+    let response = post_images(
+        &client,
+        &harness.base_url,
+        "sk-missing",
+        &json!({"model": image_model.id.clone(), "prompt": "a kite"}),
+    )
+    .await;
+    assert_eq!(response.status(), 401);
+
+    let response = post_images(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({"prompt": "a kite"}),
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+
+    let response = post_images(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({"model": "mock/does-not-exist", "prompt": "a kite"}),
+    )
+    .await;
+    assert_eq!(response.status(), 404);
+
+    harness.mock.force_error_for_model(
+        "dall-e-3",
+        400,
+        json!({
+            "error": {
+                "message": "bad image request",
+                "type": "invalid_request_error",
+                "code": "bad_input"
+            }
+        }),
+    );
+    let response = post_images(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({"model": image_model.id, "prompt": "a kite"}),
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+    let body: Value = response.json().await.expect("image upstream error");
+    assert_eq!(body["error"]["code"], "bad_input");
+
+    harness.shutdown().await;
 }
 
 #[tokio::test]

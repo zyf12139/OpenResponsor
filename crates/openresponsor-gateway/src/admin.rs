@@ -853,7 +853,11 @@ pub(crate) async fn create_model(State(state): State<GatewayState>, request: Req
         Ok(value) => value,
         Err(failure) => return failure.into_response(),
     };
-    let model = if tools.is_some() || vision.is_some() || streaming.is_some() {
+    let images = match opt_bool(&payload, "images") {
+        Ok(value) => value,
+        Err(failure) => return failure.into_response(),
+    };
+    let model = if tools.is_some() || vision.is_some() || streaming.is_some() || images.is_some() {
         match app
             .update_model(UpdateModelInput {
                 model_id: model.id.clone(),
@@ -862,6 +866,7 @@ pub(crate) async fn create_model(State(state): State<GatewayState>, request: Req
                 tools,
                 vision,
                 streaming,
+                images,
                 context_window: None,
                 max_output_tokens: None,
                 input_price_per_million: None,
@@ -920,6 +925,10 @@ pub(crate) async fn update_model(
             Err(failure) => return failure.into_response(),
         },
         streaming: match opt_bool(&payload, "streaming") {
+            Ok(value) => value,
+            Err(failure) => return failure.into_response(),
+        },
+        images: match opt_bool(&payload, "images") {
             Ok(value) => value,
             Err(failure) => return failure.into_response(),
         },

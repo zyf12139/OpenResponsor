@@ -31,6 +31,22 @@ fn discovered_capabilities(model_id: &str, metadata: &Value) -> Capabilities {
             structured_output: false,
             reasoning: false,
             embeddings: true,
+            images: false,
+        }
+    } else if searchable.contains("dall-e")
+        || searchable.contains("image-generation")
+        || searchable.contains("image_gen")
+        || searchable.contains("imagen")
+    {
+        Capabilities {
+            chat: false,
+            streaming: false,
+            tools: false,
+            vision: false,
+            structured_output: false,
+            reasoning: false,
+            embeddings: false,
+            images: true,
         }
     } else {
         Capabilities::default()
@@ -1558,6 +1574,9 @@ impl App {
         if let Some(streaming) = input.streaming {
             model.capabilities.streaming = streaming;
         }
+        if let Some(images) = input.images {
+            model.capabilities.images = images;
+        }
         if let Some(context_window) = input.context_window {
             if context_window == 0 {
                 return Err(AppError::InvalidInput(
@@ -1712,6 +1731,7 @@ pub struct UpdateModelInput {
     pub tools: Option<bool>,
     pub vision: Option<bool>,
     pub streaming: Option<bool>,
+    pub images: Option<bool>,
     pub context_window: Option<u32>,
     pub max_output_tokens: Option<u32>,
     pub input_price_per_million: Option<f64>,
@@ -2062,6 +2082,12 @@ mod tests {
             .expect("embedding model");
         assert!(embedding.capabilities.embeddings);
         assert!(!embedding.capabilities.chat);
+        let image = models
+            .iter()
+            .find(|m| m.id == "mock/dall-e-3")
+            .expect("image model");
+        assert!(image.capabilities.images);
+        assert!(!image.capabilities.chat);
         assert!(models.iter().all(|m| m.source == ModelSource::Discovered));
 
         let tested = app.test_provider("mock").await.expect("test provider");
@@ -2252,6 +2278,7 @@ mod tests {
                 tools: Some(false),
                 vision: Some(false),
                 streaming: Some(true),
+                images: None,
                 context_window: Some(128_000),
                 max_output_tokens: Some(16_384),
                 input_price_per_million: Some(2.0),
@@ -2277,6 +2304,7 @@ mod tests {
                 tools: None,
                 vision: None,
                 streaming: None,
+                images: None,
                 context_window: None,
                 max_output_tokens: None,
                 input_price_per_million: Some(-1.0),
