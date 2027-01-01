@@ -195,6 +195,8 @@ pub struct Capabilities {
     pub reasoning: bool,
     pub embeddings: bool,
     pub images: bool,
+    pub image_edit: bool,
+    pub image_variation: bool,
     pub audio: bool,
 }
 
@@ -211,6 +213,8 @@ impl Default for Capabilities {
             reasoning: false,
             embeddings: false,
             images: false,
+            image_edit: false,
+            image_variation: false,
             audio: false,
         }
     }

@@ -857,6 +857,14 @@ pub(crate) async fn create_model(State(state): State<GatewayState>, request: Req
         Ok(value) => value,
         Err(failure) => return failure.into_response(),
     };
+    let image_edit = match opt_bool(&payload, "image_edit") {
+        Ok(value) => value,
+        Err(failure) => return failure.into_response(),
+    };
+    let image_variation = match opt_bool(&payload, "image_variation") {
+        Ok(value) => value,
+        Err(failure) => return failure.into_response(),
+    };
     let audio = match opt_bool(&payload, "audio") {
         Ok(value) => value,
         Err(failure) => return failure.into_response(),
@@ -865,6 +873,8 @@ pub(crate) async fn create_model(State(state): State<GatewayState>, request: Req
         || vision.is_some()
         || streaming.is_some()
         || images.is_some()
+        || image_edit.is_some()
+        || image_variation.is_some()
         || audio.is_some()
     {
         match app
@@ -876,6 +886,8 @@ pub(crate) async fn create_model(State(state): State<GatewayState>, request: Req
                 vision,
                 streaming,
                 images,
+                image_edit,
+                image_variation,
                 audio,
                 context_window: None,
                 max_output_tokens: None,
@@ -939,6 +951,14 @@ pub(crate) async fn update_model(
             Err(failure) => return failure.into_response(),
         },
         images: match opt_bool(&payload, "images") {
+            Ok(value) => value,
+            Err(failure) => return failure.into_response(),
+        },
+        image_edit: match opt_bool(&payload, "image_edit") {
+            Ok(value) => value,
+            Err(failure) => return failure.into_response(),
+        },
+        image_variation: match opt_bool(&payload, "image_variation") {
             Ok(value) => value,
             Err(failure) => return failure.into_response(),
         },

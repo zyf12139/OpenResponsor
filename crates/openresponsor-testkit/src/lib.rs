@@ -71,6 +71,8 @@ impl MockUpstream {
             .route("/v1/chat/completions", post(chat_handler))
             .route("/v1/embeddings", post(embeddings_handler))
             .route("/v1/images/generations", post(images_handler))
+            .route("/v1/images/edits", post(image_edits_handler))
+            .route("/v1/images/variations", post(image_variations_handler))
             .route(
                 "/v1/audio/transcriptions",
                 post(audio_transcriptions_handler),
@@ -297,6 +299,7 @@ async fn images_handler(
     if let Some((status, body)) = &config.forced_error {
         return json_response(*status, body.clone());
     }
+
     let model = body_json
         .get("model")
         .and_then(Value::as_str)
@@ -333,6 +336,91 @@ async fn images_handler(
             "model": model
         }),
     )
+}
+
+async fn image_edits_handler(
+    State(inner): State<Arc<MockInner>>,
+    headers: HeaderMap,
+    multipart: Multipart,
+) -> Response {
+    image_multipart_handler(inner, headers, multipart, "/v1/images/edits", true).await
+}
+
+async fn image_variations_handler(
+    State(inner): State<Arc<MockInner>>,
+    headers: HeaderMap,
+    multipart: Multipart,
+) -> Response {
+    image_multipart_handler(inner, headers, multipart, "/v1/images/variations", false).await
+}
+
+async fn image_multipart_handler(
+    inner: Arc<MockInner>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+    path: &str,
+    edit: bool,
+) -> Response {
+    let mut body = serde_json::Map::new();
+    while let Ok(Some(field)) = multipart.next_field().await {
+        let name = field.name().unwrap_or_default().to_string();
+        if matches!(name.as_str(), "image" | "mask") {
+            let filename = field.file_name().unwrap_or_default().to_string();
+            let content_type = field.content_type().map(ToString::to_string);
+            let bytes = field.bytes().await.unwrap_or_default();
+            body.insert(
+                name,
+                json!({
+                    "filename": filename,
+                    "content_type": content_type,
+                    "bytes": bytes.len()
+                }),
+            );
+        } else if let Ok(value) = field.text().await {
+            body.insert(name, Value::String(value));
+        }
+    }
+    let body_json = Value::Object(body);
+    let authorization = header_string(&headers, AUTHORIZATION.as_str());
+    let api_key_header = header_string(&headers, "x-api-key");
+    inner.requests.lock().expect("lock").push(RecordedRequest {
+        method: "POST".to_string(),
+        path: path.to_string(),
+        authorization,
+        api_key_header,
+        body: body_json.clone(),
+    });
+    let config = inner.config.lock().expect("lock").clone();
+    if let Some((status, body)) = &config.forced_error {
+        return json_response(*status, body.clone());
+    }
+    let model = body_json
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("dall-e-2")
+        .to_string();
+    if let Some((status, body)) = config.model_errors.get(&model) {
+        return json_response(*status, body.clone());
+    }
+    let count = body_json
+        .get("n")
+        .and_then(Value::as_str)
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(1);
+    let response_format = body_json
+        .get("response_format")
+        .and_then(Value::as_str)
+        .unwrap_or("url");
+    let data: Vec<Value> = (0..count)
+        .map(|index| {
+            if response_format == "b64_json" {
+                json!({"b64_json": format!("ZmFrZS1pbWFnZS0{index}")})
+            } else {
+                json!({"url": format!("https://example.test/{}/{}.png", if edit { "edited" } else { "variation" }, index)})
+            }
+        })
+        .collect();
+    json_response(200, json!({"created": 0, "data": data, "model": model}))
 }
 
 async fn audio_transcriptions_handler(

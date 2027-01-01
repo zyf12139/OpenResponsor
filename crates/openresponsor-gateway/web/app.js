@@ -215,7 +215,7 @@
     state.models = response.data || [];
     $("#models-table").innerHTML = state.models.length ? state.models.map((model) => {
       const capabilities = model.capabilities || {};
-      const enabledCapabilities = ["chat", "streaming", "tools", "vision", "embeddings", "images", "audio"].filter((name) => capabilities[name]).join(", ");
+      const enabledCapabilities = ["chat", "streaming", "tools", "vision", "embeddings", "images", "image_edit", "image_variation", "audio"].filter((name) => capabilities[name]).join(", ");
       return `<tr>
         <td><strong>${escapeHtml(model.display_name || model.id)}</strong><div class="muted"><code>${escapeHtml(model.id)}</code></div></td>
         <td>${escapeHtml(model.id.split("/")[0] || "")}</td>
@@ -523,6 +523,8 @@
         <label><span>Vision</span><select name="vision"><option value="true" ${model.capabilities?.vision ? "selected" : ""}>Enabled</option><option value="false" ${!model.capabilities?.vision ? "selected" : ""}>Disabled</option></select></label>
         <label><span>Streaming</span><select name="streaming"><option value="true" ${model.capabilities?.streaming ? "selected" : ""}>Enabled</option><option value="false" ${!model.capabilities?.streaming ? "selected" : ""}>Disabled</option></select></label>
         <label><span>Audio transcription</span><select name="audio"><option value="true" ${model.capabilities?.audio ? "selected" : ""}>Enabled</option><option value="false" ${!model.capabilities?.audio ? "selected" : ""}>Disabled</option></select></label>
+        <label><span>Image edit</span><select name="image_edit"><option value="true" ${model.capabilities?.image_edit ? "selected" : ""}>Enabled</option><option value="false" ${!model.capabilities?.image_edit ? "selected" : ""}>Disabled</option></select></label>
+        <label><span>Image variation</span><select name="image_variation"><option value="true" ${model.capabilities?.image_variation ? "selected" : ""}>Enabled</option><option value="false" ${!model.capabilities?.image_variation ? "selected" : ""}>Disabled</option></select></label>
         <label><span>Context window</span><input name="context_window" type="number" min="1" value="${escapeHtml(model.context_window || "")}" /></label>
         <label><span>Max output tokens</span><input name="max_output_tokens" type="number" min="1" value="${escapeHtml(model.max_output_tokens || "")}" /></label>
         <label><span>Input price / million</span><input name="input_price" type="number" min="0" step="any" value="${escapeHtml(pricing.input_per_million ?? "")}" /></label>
@@ -538,6 +540,8 @@
           vision: form.elements.vision.value === "true",
           streaming: form.elements.streaming.value === "true",
           audio: form.elements.audio.value === "true",
+          image_edit: form.elements.image_edit.value === "true",
+          image_variation: form.elements.image_variation.value === "true",
         };
         const contextWindow = optionalNumber(form.elements.context_window.value, true);
         const maxOutput = optionalNumber(form.elements.max_output_tokens.value, true);

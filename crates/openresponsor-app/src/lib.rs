@@ -32,6 +32,8 @@ fn discovered_capabilities(model_id: &str, metadata: &Value) -> Capabilities {
             reasoning: false,
             embeddings: true,
             images: false,
+            image_edit: false,
+            image_variation: false,
             audio: false,
         }
     } else if searchable.contains("dall-e")
@@ -39,6 +41,15 @@ fn discovered_capabilities(model_id: &str, metadata: &Value) -> Capabilities {
         || searchable.contains("image_gen")
         || searchable.contains("imagen")
     {
+        let multipart_images = searchable.contains("dall-e-2")
+            || metadata
+                .get("image_edit")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            || metadata
+                .get("image_variation")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
         Capabilities {
             chat: false,
             streaming: false,
@@ -48,6 +59,8 @@ fn discovered_capabilities(model_id: &str, metadata: &Value) -> Capabilities {
             reasoning: false,
             embeddings: false,
             images: true,
+            image_edit: multipart_images,
+            image_variation: multipart_images,
             audio: false,
         }
     } else if searchable.contains("whisper")
@@ -66,6 +79,8 @@ fn discovered_capabilities(model_id: &str, metadata: &Value) -> Capabilities {
             reasoning: false,
             embeddings: false,
             images: false,
+            image_edit: false,
+            image_variation: false,
             audio: true,
         }
     } else {
@@ -1597,6 +1612,12 @@ impl App {
         if let Some(images) = input.images {
             model.capabilities.images = images;
         }
+        if let Some(image_edit) = input.image_edit {
+            model.capabilities.image_edit = image_edit;
+        }
+        if let Some(image_variation) = input.image_variation {
+            model.capabilities.image_variation = image_variation;
+        }
         if let Some(audio) = input.audio {
             model.capabilities.audio = audio;
         }
@@ -1755,6 +1776,8 @@ pub struct UpdateModelInput {
     pub vision: Option<bool>,
     pub streaming: Option<bool>,
     pub images: Option<bool>,
+    pub image_edit: Option<bool>,
+    pub image_variation: Option<bool>,
     pub audio: Option<bool>,
     pub context_window: Option<u32>,
     pub max_output_tokens: Option<u32>,
@@ -2111,6 +2134,8 @@ mod tests {
             .find(|m| m.id == "mock/dall-e-3")
             .expect("image model");
         assert!(image.capabilities.images);
+        assert!(!image.capabilities.image_edit);
+        assert!(!image.capabilities.image_variation);
         assert!(!image.capabilities.chat);
         let audio = models
             .iter()
@@ -2315,6 +2340,8 @@ mod tests {
                 vision: Some(false),
                 streaming: Some(true),
                 images: None,
+                image_edit: None,
+                image_variation: None,
                 audio: None,
                 context_window: Some(128_000),
                 max_output_tokens: Some(16_384),
@@ -2342,6 +2369,8 @@ mod tests {
                 vision: None,
                 streaming: None,
                 images: None,
+                image_edit: None,
+                image_variation: None,
                 audio: None,
                 context_window: None,
                 max_output_tokens: None,

@@ -86,6 +86,8 @@ impl GatewayState {
             .route("/v1/responses", post(proxy::responses))
             .route("/v1/embeddings", post(proxy::embeddings))
             .route("/v1/images/generations", post(proxy::image_generations))
+            .route("/v1/images/edits", post(proxy::image_edits))
+            .route("/v1/images/variations", post(proxy::image_variations))
             .route(
                 "/v1/audio/transcriptions",
                 post(proxy::audio_transcriptions),

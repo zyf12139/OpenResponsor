@@ -350,6 +350,8 @@ struct Requirements {
     vision: bool,
     embeddings: bool,
     images: bool,
+    image_edit: bool,
+    image_variation: bool,
     audio: bool,
 }
 
@@ -397,6 +399,8 @@ fn detect_requirements(body: &Value) -> Requirements {
         vision,
         embeddings: false,
         images: false,
+        image_edit: false,
+        image_variation: false,
         audio: false,
     }
 }
@@ -419,6 +423,12 @@ fn capability_violation(model: &Model, requirements: &Requirements) -> Option<&'
     }
     if requirements.images && !model.capabilities.images {
         return Some("images");
+    }
+    if requirements.image_edit && !model.capabilities.image_edit {
+        return Some("image edit");
+    }
+    if requirements.image_variation && !model.capabilities.image_variation {
+        return Some("image variation");
     }
     if requirements.audio && !model.capabilities.audio {
         return Some("audio transcription");
@@ -655,6 +665,8 @@ fn prepare_upstream_request(
         (
             IngressProtocol::OpenAiEmbeddings
             | IngressProtocol::OpenAiImages
+            | IngressProtocol::OpenAiImageEdits
+            | IngressProtocol::OpenAiImageVariations
             | IngressProtocol::OpenAiAudioTranscriptions
             | IngressProtocol::OpenAiAudioSpeech,
             _,
@@ -941,6 +953,894 @@ pub(crate) async fn image_generations(
     request: Request,
 ) -> Response {
     handle_images(state, request).await
+}
+
+pub(crate) async fn image_edits(State(state): State<GatewayState>, request: Request) -> Response {
+    handle_image_multipart(state, request, ImageMultipartOperation::Edit).await
+}
+
+pub(crate) async fn image_variations(
+    State(state): State<GatewayState>,
+    request: Request,
+) -> Response {
+    handle_image_multipart(state, request, ImageMultipartOperation::Variation).await
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ImageMultipartOperation {
+    Edit,
+    Variation,
+}
+
+impl ImageMultipartOperation {
+    fn protocol(self) -> IngressProtocol {
+        match self {
+            Self::Edit => IngressProtocol::OpenAiImageEdits,
+            Self::Variation => IngressProtocol::OpenAiImageVariations,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Edit => "edit",
+            Self::Variation => "variation",
+        }
+    }
+
+    fn field_error(self) -> &'static str {
+        match self {
+            Self::Edit => "Images edit",
+            Self::Variation => "Images variation",
+        }
+    }
+}
+
+fn is_supported_image_upload(filename: &str, content_type: Option<&str>) -> bool {
+    let content_type = content_type
+        .and_then(|value| value.split(';').next())
+        .map(|value| value.trim().to_ascii_lowercase());
+    if let Some(content_type) = content_type {
+        return matches!(
+            content_type.as_str(),
+            "image/png" | "image/jpeg" | "image/webp" | "image/avif"
+        );
+    }
+    let filename = filename.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".webp", ".avif"]
+        .iter()
+        .any(|suffix| filename.ends_with(suffix))
+}
+
+fn image_multipart_upload_error(
+    protocol: IngressProtocol,
+    field: &str,
+    filename: &str,
+    content_type: Option<&str>,
+) -> ApiFailure {
+    let description = if content_type.is_some() {
+        format!("The '{field}' upload '{filename}' must use a supported image content type.")
+    } else {
+        format!("The '{field}' upload '{filename}' must have a supported image filename.")
+    };
+    ApiFailure::custom(
+        protocol,
+        400,
+        "invalid_request_error",
+        "invalid_file",
+        description,
+    )
+}
+
+async fn image_multipart_failure(
+    state: &GatewayState,
+    ctx: &LogContext,
+    failure: ApiFailure,
+) -> Response {
+    record_failure(
+        state,
+        ctx,
+        failure.status,
+        failure.class,
+        &failure.error_code,
+        None,
+    )
+    .await;
+    failure.into_response()
+}
+
+async fn handle_image_multipart(
+    state: GatewayState,
+    request: Request,
+    operation: ImageMultipartOperation,
+) -> Response {
+    let started = Instant::now();
+    let request_id = request
+        .extensions()
+        .get::<RequestId>()
+        .map(|id| id.0.clone())
+        .unwrap_or_else(|| Uuid::now_v7().to_string());
+    let (parts, body) = request.into_parts();
+    let client_ip = peer_ip(&parts.extensions);
+    let user_agent = parts
+        .headers
+        .get(USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .map(ToString::to_string);
+    let content_length = parts
+        .headers
+        .get("content-length")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0);
+    let protocol = operation.protocol();
+    let auth = match authenticate(
+        &state,
+        &parts.headers,
+        client_ip.as_deref(),
+        "chat",
+        protocol,
+    )
+    .await
+    {
+        Ok(auth) => auth,
+        Err(failure) => {
+            debug!(request_id = %request_id, code = %failure.error_code, "authentication failed");
+            return failure.into_response();
+        }
+    };
+
+    let mut ctx = LogContext {
+        request_id: request_id.clone(),
+        api_key_id: auth.api_key_id.clone(),
+        requested_model: None,
+        resolved_model: None,
+        model_id: None,
+        provider_id: None,
+        provider_name: None,
+        credential_id: None,
+        endpoint: protocol.endpoint(),
+        stream: false,
+        client_ip,
+        user_agent,
+        bytes_in: content_length,
+        started,
+    };
+    let _concurrency_permit = match enforce_key_limits(&state, protocol, &auth, &ctx).await {
+        Ok(permit) => permit,
+        Err(failure) => return failure.into_response(),
+    };
+
+    let mut multipart =
+        match Multipart::from_request(Request::from_parts(parts, body), &state).await {
+            Ok(multipart) => multipart,
+            Err(err) => {
+                return image_multipart_failure(
+                    &state,
+                    &ctx,
+                    ApiFailure::custom(
+                        protocol,
+                        400,
+                        "invalid_request_error",
+                        "invalid_multipart",
+                        format!("Invalid multipart form data: {err}."),
+                    ),
+                )
+                .await;
+            }
+        };
+
+    let mut fields = serde_json::Map::new();
+    let mut image: Option<(String, Option<String>, bytes::Bytes)> = None;
+    let mut mask: Option<(String, Option<String>, bytes::Bytes)> = None;
+    while let Some(field) = match multipart.next_field().await {
+        Ok(field) => field,
+        Err(err) => {
+            return image_multipart_failure(
+                &state,
+                &ctx,
+                ApiFailure::custom(
+                    protocol,
+                    400,
+                    "invalid_request_error",
+                    "invalid_multipart",
+                    format!("Invalid multipart form data: {err}."),
+                ),
+            )
+            .await;
+        }
+    } {
+        let Some(name) = field.name().map(ToString::to_string) else {
+            return image_multipart_failure(
+                &state,
+                &ctx,
+                ApiFailure::custom(
+                    protocol,
+                    400,
+                    "invalid_request_error",
+                    "invalid_multipart",
+                    "Multipart fields must have names.",
+                ),
+            )
+            .await;
+        };
+        match name.as_str() {
+            "image" | "mask" => {
+                if name == "mask" && matches!(operation, ImageMultipartOperation::Variation) {
+                    return image_multipart_failure(
+                        &state,
+                        &ctx,
+                        ApiFailure::custom(
+                            protocol,
+                            400,
+                            "invalid_request_error",
+                            "unsupported_field",
+                            "The Images variation API does not support a 'mask' field.",
+                        ),
+                    )
+                    .await;
+                }
+                let destination = if name == "image" {
+                    &mut image
+                } else {
+                    &mut mask
+                };
+                if destination.is_some() {
+                    return image_multipart_failure(
+                        &state,
+                        &ctx,
+                        ApiFailure::custom(
+                            protocol,
+                            400,
+                            "invalid_request_error",
+                            "invalid_multipart",
+                            format!("The multipart form contains duplicate '{name}' fields."),
+                        ),
+                    )
+                    .await;
+                }
+                let filename = field
+                    .file_name()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("{name}.png"));
+                let content_type = field.content_type().map(ToString::to_string);
+                if !is_supported_image_upload(&filename, content_type.as_deref()) {
+                    return image_multipart_failure(
+                        &state,
+                        &ctx,
+                        image_multipart_upload_error(
+                            protocol,
+                            &name,
+                            &filename,
+                            content_type.as_deref(),
+                        ),
+                    )
+                    .await;
+                }
+                let bytes = match field.bytes().await {
+                    Ok(bytes) if !bytes.is_empty() => bytes,
+                    Ok(_) => {
+                        return image_multipart_failure(
+                            &state,
+                            &ctx,
+                            ApiFailure::custom(
+                                protocol,
+                                400,
+                                "invalid_request_error",
+                                "invalid_file",
+                                format!("The uploaded '{name}' image must not be empty."),
+                            ),
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        return image_multipart_failure(
+                            &state,
+                            &ctx,
+                            ApiFailure::custom(
+                                protocol,
+                                400,
+                                "invalid_request_error",
+                                "invalid_file",
+                                format!("Failed to read the uploaded '{name}' image: {err}."),
+                            ),
+                        )
+                        .await;
+                    }
+                };
+                *destination = Some((filename, content_type, bytes));
+            }
+            "model" | "prompt" | "n" | "size" | "response_format" | "user" => {
+                if fields.contains_key(&name) {
+                    return image_multipart_failure(
+                        &state,
+                        &ctx,
+                        ApiFailure::custom(
+                            protocol,
+                            400,
+                            "invalid_request_error",
+                            "invalid_multipart",
+                            format!("The multipart form contains duplicate '{name}' fields."),
+                        ),
+                    )
+                    .await;
+                }
+                let value = match field.text().await {
+                    Ok(value) => value,
+                    Err(err) => {
+                        return image_multipart_failure(
+                            &state,
+                            &ctx,
+                            ApiFailure::custom(
+                                protocol,
+                                400,
+                                "invalid_request_error",
+                                "invalid_multipart",
+                                format!("Invalid '{name}' field: {err}."),
+                            ),
+                        )
+                        .await;
+                    }
+                };
+                fields.insert(name, Value::String(value));
+            }
+            other => {
+                return image_multipart_failure(
+                    &state,
+                    &ctx,
+                    ApiFailure::custom(
+                        protocol,
+                        400,
+                        "invalid_request_error",
+                        "unsupported_field",
+                        format!(
+                            "unsupported {} API field '{other}'",
+                            operation.field_error()
+                        ),
+                    ),
+                )
+                .await;
+            }
+        }
+    }
+
+    let Some((image_filename, image_content_type, image_bytes)) = image else {
+        return image_multipart_failure(
+            &state,
+            &ctx,
+            ApiFailure::custom(
+                protocol,
+                400,
+                "invalid_request_error",
+                "missing_file",
+                "The multipart form must include a non-empty 'image' field.",
+            ),
+        )
+        .await;
+    };
+    let (mask_filename, mask_content_type, mask_bytes) = match mask {
+        Some((filename, content_type, bytes)) => (Some(filename), content_type, Some(bytes)),
+        None => (None, None, None),
+    };
+
+    let request_fields = Value::Object(fields);
+    let Some(requested_model) = request_fields
+        .get("model")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+    else {
+        return image_multipart_failure(
+            &state,
+            &ctx,
+            ApiFailure::custom(
+                protocol,
+                400,
+                "invalid_request_error",
+                "missing_model",
+                "The multipart form must include a string 'model' field.",
+            ),
+        )
+        .await;
+    };
+    if requested_model.trim().is_empty() {
+        return image_multipart_failure(
+            &state,
+            &ctx,
+            ApiFailure::custom(
+                protocol,
+                400,
+                "invalid_request_error",
+                "invalid_model",
+                "The multipart form 'model' field must not be empty.",
+            ),
+        )
+        .await;
+    }
+    ctx.requested_model = Some(requested_model.clone());
+
+    let validated = match operation {
+        ImageMultipartOperation::Edit => {
+            images::prepare_image_edit_request(&request_fields, &requested_model)
+        }
+        ImageMultipartOperation::Variation => {
+            images::prepare_image_variation_request(&request_fields, &requested_model)
+        }
+    };
+    let validated = match validated {
+        Ok(value) => value,
+        Err(err) => {
+            return image_multipart_failure(
+                &state,
+                &ctx,
+                ApiFailure::custom(
+                    protocol,
+                    400,
+                    "invalid_request_error",
+                    "invalid_request",
+                    err.to_string(),
+                ),
+            )
+            .await;
+        }
+    };
+
+    if let Err(failure) = enforce_budget(&state, protocol, &auth, &ctx).await {
+        return failure.into_response();
+    }
+    let mask_len = mask_bytes.as_ref().map(|bytes| bytes.len()).unwrap_or(0);
+    let reserved_tokens =
+        images::estimate_image_multipart_tokens(&validated, image_bytes.len(), mask_len).max(0)
+            as u64;
+    let mut tpm_reservation = if let Some(api_key) = &auth.api_key {
+        if let Some(limit) = api_key.tpm_limit {
+            match state
+                .inner
+                .limiter
+                .reserve_tpm(&api_key.id, limit, reserved_tokens)
+            {
+                Ok(reservation) => Some(reservation),
+                Err(retry_after) => {
+                    state.inner.metrics.record_rate_limited("tpm");
+                    return image_multipart_failure(
+                        &state,
+                        &ctx,
+                        ApiFailure::custom(
+                            protocol,
+                            429,
+                            "rate_limit_error",
+                            "rate_limit_exceeded",
+                            format!(
+                                "Token rate limit exceeded: at most {limit} tokens per minute for this API key."
+                            ),
+                        )
+                        .with_retry_after(retry_after.as_secs().max(1)),
+                    )
+                    .await;
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let requirements = match operation {
+        ImageMultipartOperation::Edit => Requirements {
+            image_edit: true,
+            ..Requirements::default()
+        },
+        ImageMultipartOperation::Variation => Requirements {
+            image_variation: true,
+            ..Requirements::default()
+        },
+    };
+    let resolution =
+        match resolve_candidates(&state, protocol, &requested_model, &requirements, &auth).await {
+            Ok(resolution) => resolution,
+            Err(failure) => return image_multipart_failure(&state, &ctx, failure).await,
+        };
+    let total_candidates = resolution.candidates.len();
+    let mut total_attempts = 0usize;
+    let mut last_failure: Option<(ErrorClass, String, Option<i32>)> = None;
+    let mut decrypt_failures = 0usize;
+
+    for candidate in resolution.candidates {
+        ctx.resolved_model = Some(candidate.model.id.clone());
+        ctx.model_id = Some(candidate.model.id.clone());
+        ctx.provider_id = Some(candidate.provider.id.clone());
+        ctx.provider_name = Some(candidate.provider.name.clone());
+        ctx.credential_id = None;
+        let credentials = match state
+            .inner
+            .store
+            .list_enabled_credentials(&candidate.provider.id)
+            .await
+        {
+            Ok(credentials) => credentials,
+            Err(err) => {
+                error!("failed to load credentials: {err}");
+                return image_multipart_failure(
+                    &state,
+                    &ctx,
+                    ApiFailure::internal(protocol, "Failed to load provider credentials."),
+                )
+                .await;
+            }
+        };
+        let attempts: Vec<Option<Credential>> = if candidate.provider.auth_type == AuthType::None {
+            vec![None]
+        } else {
+            let ordered = state.inner.health.order_credentials(&credentials, now());
+            if ordered.is_empty() {
+                return image_multipart_failure(
+                    &state,
+                    &ctx,
+                    ApiFailure::custom(
+                        protocol,
+                        503,
+                        "server_error",
+                        "no_available_credential",
+                        "No enabled credential is configured for this provider.",
+                    ),
+                )
+                .await;
+            }
+            ordered.into_iter().map(Some).collect()
+        };
+        let prepared = match operation {
+            ImageMultipartOperation::Edit => {
+                images::prepare_image_edit_request(&validated, &candidate.model.upstream_model_id)
+            }
+            ImageMultipartOperation::Variation => images::prepare_image_variation_request(
+                &validated,
+                &candidate.model.upstream_model_id,
+            ),
+        };
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                return image_multipart_failure(
+                    &state,
+                    &ctx,
+                    ApiFailure::custom(
+                        protocol,
+                        400,
+                        "invalid_request_error",
+                        "invalid_request",
+                        err.to_string(),
+                    ),
+                )
+                .await;
+            }
+        };
+        let input_estimate =
+            images::estimate_image_multipart_tokens(&prepared, image_bytes.len(), mask_len);
+        let response_format = prepared
+            .get("response_format")
+            .and_then(Value::as_str)
+            .unwrap_or("url")
+            .to_string();
+        for credential_option in attempts {
+            total_attempts += 1;
+            ctx.credential_id = credential_option
+                .as_ref()
+                .map(|credential| credential.id.clone());
+            let secret = match &credential_option {
+                Some(credential) => match state.inner.vault.decrypt(&credential.secret_encrypted) {
+                    Ok(secret) => Some(secret),
+                    Err(err) => {
+                        error!(credential_id = %credential.id, "failed to decrypt credential: {err}");
+                        decrypt_failures += 1;
+                        let _ = state
+                            .inner
+                            .store
+                            .update_credential_status(
+                                &credential.id,
+                                Some("failed to decrypt credential"),
+                                false,
+                            )
+                            .await;
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            let outcome = match operation {
+                ImageMultipartOperation::Edit => {
+                    state
+                        .inner
+                        .provider
+                        .image_edit(
+                            &candidate.provider,
+                            secret.as_deref(),
+                            &prepared,
+                            &image_filename,
+                            image_content_type.as_deref(),
+                            &image_bytes,
+                            mask_filename.as_deref(),
+                            mask_content_type.as_deref(),
+                            mask_bytes.as_deref(),
+                        )
+                        .await
+                }
+                ImageMultipartOperation::Variation => {
+                    state
+                        .inner
+                        .provider
+                        .image_variation(
+                            &candidate.provider,
+                            secret.as_deref(),
+                            &prepared,
+                            &image_filename,
+                            image_content_type.as_deref(),
+                            &image_bytes,
+                        )
+                        .await
+                }
+            };
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    let failure = match err {
+                        ProviderError::InvalidConfig(message)
+                        | ProviderError::Unsupported(message) => ApiFailure::custom(
+                            protocol,
+                            400,
+                            "invalid_request_error",
+                            "invalid_request",
+                            message,
+                        ),
+                        ProviderError::InvalidResponse(message) => ApiFailure::custom(
+                            protocol,
+                            502,
+                            "server_error",
+                            "upstream_error",
+                            message,
+                        ),
+                        _ => ApiFailure::internal(
+                            protocol,
+                            "Failed to build the upstream image multipart request.",
+                        ),
+                    };
+                    return image_multipart_failure(&state, &ctx, failure).await;
+                }
+            };
+            match outcome {
+                ImageOutcome::Success {
+                    status,
+                    content_type,
+                    body,
+                } => {
+                    state.inner.routing.record_success(&candidate.route_id);
+                    if let Some(credential) = &credential_option {
+                        state.inner.health.record_success(&credential.id);
+                        let _ = state
+                            .inner
+                            .store
+                            .update_credential_status(&credential.id, None, true)
+                            .await;
+                    }
+                    let usage = TokenUsage {
+                        input_tokens: input_estimate,
+                        output_tokens: 0,
+                        cached_input_tokens: 0,
+                        reasoning_tokens: 0,
+                        estimated: true,
+                    };
+                    let cost = compute_cost(candidate.model.pricing.as_ref(), &usage);
+                    if let Some(reservation) = tpm_reservation.take() {
+                        reservation.settle(usage.total().max(0) as u64);
+                    }
+                    state.inner.metrics.record_usage(
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.cached_input_tokens,
+                        cost.as_ref().map(|(micros, _)| *micros),
+                    );
+                    let usage_record = make_usage_record(
+                        &ctx,
+                        &usage,
+                        cost,
+                        status as i32,
+                        None,
+                        Some(status as i32),
+                        None,
+                    );
+                    let log = make_request_log(
+                        &ctx,
+                        status as i32,
+                        None,
+                        body.len() as i64,
+                        None,
+                        json!({
+                            "operation": operation.name(),
+                            "attempts": total_attempts,
+                            "candidates": total_candidates,
+                            "response_format": response_format,
+                            "image_bytes": image_bytes.len(),
+                            "mask_bytes": mask_len,
+                        }),
+                    );
+                    if let Err(err) = state
+                        .inner
+                        .store
+                        .insert_usage_and_log(&usage_record, &log)
+                        .await
+                    {
+                        warn!(request_id = %request_id, "failed to persist image multipart usage: {err}");
+                    }
+                    let mut response = Response::new(axum::body::Body::from(body));
+                    *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+                    response.headers_mut().insert(
+                        CONTENT_TYPE,
+                        HeaderValue::from_str(
+                            content_type.as_deref().unwrap_or("application/json"),
+                        )
+                        .unwrap_or(HeaderValue::from_static("application/json")),
+                    );
+                    apply_trace_headers(
+                        &mut response,
+                        &candidate.model.id,
+                        &candidate.provider.name,
+                    );
+                    return response;
+                }
+                ImageOutcome::HttpError {
+                    status,
+                    body,
+                    class,
+                    retry_after,
+                } => {
+                    let message =
+                        format!("upstream HTTP {status} during image {}", operation.name());
+                    if class.retryable_with_another_credential() {
+                        if let Some(credential) = &credential_option {
+                            state.inner.health.record_failure(
+                                &credential.id,
+                                class,
+                                retry_after,
+                                now(),
+                            );
+                            let _ = state
+                                .inner
+                                .store
+                                .update_credential_status(&credential.id, Some(&message), false)
+                                .await;
+                        }
+                        state
+                            .inner
+                            .routing
+                            .record_failure(&candidate.route_id, now());
+                        last_failure = Some((class, message, Some(status as i32)));
+                        continue;
+                    }
+                    state.inner.routing.record_success(&candidate.route_id);
+                    let usage = TokenUsage::default();
+                    let usage_record = make_usage_record(
+                        &ctx,
+                        &usage,
+                        None,
+                        status as i32,
+                        Some(class.as_str().to_string()),
+                        Some(status as i32),
+                        None,
+                    );
+                    let log = make_request_log(
+                        &ctx,
+                        status as i32,
+                        Some(class_error_code(class).to_string()),
+                        body.len() as i64,
+                        None,
+                        json!({
+                            "operation": operation.name(),
+                            "attempts": total_attempts,
+                            "candidates": total_candidates,
+                        }),
+                    );
+                    if let Err(err) = state
+                        .inner
+                        .store
+                        .insert_usage_and_log(&usage_record, &log)
+                        .await
+                    {
+                        warn!(request_id = %request_id, "failed to persist image multipart error: {err}");
+                    }
+                    let is_json = serde_json::from_slice::<Value>(&body).is_ok();
+                    let mut response = Response::new(axum::body::Body::from(body));
+                    *response.status_mut() =
+                        StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
+                    response.headers_mut().insert(
+                        CONTENT_TYPE,
+                        HeaderValue::from_static(if is_json {
+                            "application/json"
+                        } else {
+                            "text/plain"
+                        }),
+                    );
+                    apply_trace_headers(
+                        &mut response,
+                        &candidate.model.id,
+                        &candidate.provider.name,
+                    );
+                    return response;
+                }
+                ImageOutcome::Transport { class, message } => {
+                    if let Some(credential) = &credential_option {
+                        state
+                            .inner
+                            .health
+                            .record_failure(&credential.id, class, None, now());
+                        let _ = state
+                            .inner
+                            .store
+                            .update_credential_status(
+                                &credential.id,
+                                Some("upstream transport failure"),
+                                false,
+                            )
+                            .await;
+                    }
+                    state
+                        .inner
+                        .routing
+                        .record_failure(&candidate.route_id, now());
+                    last_failure = Some((class, message, None));
+                }
+            }
+        }
+    }
+    let Some((class, _message, upstream_status)) = last_failure else {
+        let failure = if decrypt_failures > 0 {
+            ApiFailure::internal(
+                protocol,
+                "No usable provider credential could be decrypted.",
+            )
+        } else {
+            ApiFailure::custom(
+                protocol,
+                503,
+                "server_error",
+                "no_available_target",
+                "No route target could be attempted.",
+            )
+        };
+        return image_multipart_failure(&state, &ctx, failure).await;
+    };
+    let failure = if class == ErrorClass::Auth {
+        ApiFailure::custom(
+            protocol,
+            502,
+            "server_error",
+            "upstream_auth_failed",
+            format!(
+                "Provider rejected all configured credentials during image {}.",
+                operation.name()
+            ),
+        )
+    } else {
+        ApiFailure::from_class(
+            protocol,
+            class,
+            format!(
+                "Upstream image {} request failed after {total_attempts} attempt(s).",
+                operation.name()
+            ),
+        )
+    };
+    record_failure(
+        &state,
+        &ctx,
+        failure.status,
+        class,
+        &failure.error_code,
+        upstream_status,
+    )
+    .await;
+    let mut response = failure.into_response();
+    if let (Some(model_id), Some(provider_name)) = (&ctx.resolved_model, &ctx.provider_name) {
+        apply_trace_headers(&mut response, model_id, provider_name);
+    }
+    response
 }
 
 pub(crate) async fn audio_transcriptions(
@@ -1602,6 +2502,12 @@ async fn handle_proxy(
                             }
                             (IngressProtocol::OpenAiImages, _) => {
                                 unreachable!("image generation requests do not stream")
+                            }
+                            (IngressProtocol::OpenAiImageEdits, _) => {
+                                unreachable!("image edit requests do not stream")
+                            }
+                            (IngressProtocol::OpenAiImageVariations, _) => {
+                                unreachable!("image variation requests do not stream")
                             }
                             (IngressProtocol::OpenAiAudioTranscriptions, _) => {
                                 unreachable!("audio transcription requests do not stream")

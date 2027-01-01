@@ -165,6 +165,8 @@ impl Harness {
                 reasoning: false,
                 embeddings: true,
                 images: false,
+                image_edit: false,
+                image_variation: false,
                 audio: false,
             }
         } else if upstream_lower.contains("dall-e")
@@ -181,6 +183,8 @@ impl Harness {
                 reasoning: false,
                 embeddings: false,
                 images: true,
+                image_edit: upstream_lower.contains("dall-e-2"),
+                image_variation: upstream_lower.contains("dall-e-2"),
                 audio: false,
             }
         } else if upstream_lower.contains("whisper")
@@ -199,6 +203,8 @@ impl Harness {
                 reasoning: false,
                 embeddings: false,
                 images: false,
+                image_edit: false,
+                image_variation: false,
                 audio: true,
             }
         } else {
@@ -518,6 +524,20 @@ async fn post_images(
         .expect("send image generation request")
 }
 
+async fn post_image_multipart(
+    client: &reqwest::Client,
+    base_url: &str,
+    path: &str,
+    key: Option<&str>,
+    form: reqwest::multipart::Form,
+) -> reqwest::Response {
+    let mut request = client.post(format!("{base_url}{path}")).multipart(form);
+    if let Some(key) = key {
+        request = request.header("authorization", format!("Bearer {key}"));
+    }
+    request.send().await.expect("send image multipart request")
+}
+
 async fn post_audio(
     client: &reqwest::Client,
     base_url: &str,
@@ -699,6 +719,244 @@ async fn image_generation_supports_urls_base64_and_errors() {
     assert_eq!(body["error"]["code"], "bad_input");
 
     harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn image_edits_and_variations_support_multipart_and_limits() {
+    let harness = Harness::start().await;
+    let client = harness.client();
+    let (provider, _chat_model) = harness
+        .seed_openai_provider(&["sk-test"], Some(pricing(2.0, 0.0)))
+        .await;
+    let image_model = harness
+        .add_model(&provider, "dall-e-2", Some(pricing(2.0, 0.0)))
+        .await;
+    let (key, _) = harness.create_key(None).await;
+
+    let edit_form = reqwest::multipart::Form::new()
+        .part(
+            "image",
+            reqwest::multipart::Part::bytes(b"fake-image".to_vec())
+                .file_name("source.png")
+                .mime_str("image/png")
+                .expect("image mime"),
+        )
+        .part(
+            "mask",
+            reqwest::multipart::Part::bytes(b"fake-mask".to_vec())
+                .file_name("mask.png")
+                .mime_str("image/png")
+                .expect("mask mime"),
+        )
+        .text("model", image_model.id.clone())
+        .text("prompt", "replace the sky")
+        .text("n", "2")
+        .text("size", "512x512")
+        .text("response_format", "b64_json")
+        .text("user", "integration-test");
+    let response = post_image_multipart(
+        &client,
+        &harness.base_url,
+        "/v1/images/edits",
+        Some(&key),
+        edit_form,
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let request_id = header_value(&response, "x-request-id");
+    let body: Value = response.json().await.expect("image edit response");
+    assert_eq!(body["data"].as_array().expect("edit data").len(), 2);
+    assert!(body["data"][0]["b64_json"].as_str().is_some());
+    let upstream = harness
+        .mock
+        .requests()
+        .into_iter()
+        .find(|request| request.path == "/v1/images/edits")
+        .expect("image edit upstream request");
+    assert_eq!(upstream.body["model"], "dall-e-2");
+    assert_eq!(upstream.body["prompt"], "replace the sky");
+    assert_eq!(upstream.body["n"], "2");
+    assert_eq!(upstream.body["image"]["filename"], "source.png");
+    assert_eq!(upstream.body["image"]["bytes"], 10);
+    assert_eq!(upstream.body["mask"]["filename"], "mask.png");
+    assert_eq!(upstream.body["mask"]["bytes"], 9);
+    assert_eq!(
+        harness
+            .usage_meta(&request_id)
+            .await
+            .expect("image edit usage metadata")
+            .0,
+        "/v1/images/edits"
+    );
+
+    let variation_form = reqwest::multipart::Form::new()
+        .part(
+            "image",
+            reqwest::multipart::Part::bytes(b"variation".to_vec())
+                .file_name("source.webp")
+                .mime_str("image/webp")
+                .expect("variation mime"),
+        )
+        .text("model", image_model.id.clone())
+        .text("n", "2")
+        .text("response_format", "url");
+    let response = post_image_multipart(
+        &client,
+        &harness.base_url,
+        "/v1/images/variations",
+        Some(&key),
+        variation_form,
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.expect("image variation response");
+    assert_eq!(body["data"].as_array().expect("variation data").len(), 2);
+    assert!(body["data"][0]["url"].as_str().is_some());
+
+    let before = harness.mock.request_count();
+    let invalid_form = reqwest::multipart::Form::new()
+        .part(
+            "image",
+            reqwest::multipart::Part::bytes(b"image".to_vec())
+                .file_name("source.png")
+                .mime_str("image/png")
+                .expect("image mime"),
+        )
+        .text("model", image_model.id.clone())
+        .text("prompt", "not supported");
+    let response = post_image_multipart(
+        &client,
+        &harness.base_url,
+        "/v1/images/variations",
+        Some(&key),
+        invalid_form,
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+    let body: Value = response.json().await.expect("variation field error");
+    assert_eq!(body["error"]["code"], "invalid_request");
+    assert_eq!(harness.mock.request_count(), before);
+
+    let invalid_type_form = reqwest::multipart::Form::new()
+        .part(
+            "image",
+            reqwest::multipart::Part::bytes(b"image".to_vec())
+                .file_name("source.txt")
+                .mime_str("text/plain")
+                .expect("text mime"),
+        )
+        .text("model", image_model.id.clone())
+        .text("prompt", "edit");
+    let response = post_image_multipart(
+        &client,
+        &harness.base_url,
+        "/v1/images/edits",
+        Some(&key),
+        invalid_type_form,
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+
+    let missing_model_form = reqwest::multipart::Form::new().part(
+        "image",
+        reqwest::multipart::Part::bytes(b"image".to_vec())
+            .file_name("source.png")
+            .mime_str("image/png")
+            .expect("image mime"),
+    );
+    let response = post_image_multipart(
+        &client,
+        &harness.base_url,
+        "/v1/images/edits",
+        Some(&key),
+        missing_model_form,
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+
+    let auth_form = reqwest::multipart::Form::new()
+        .part(
+            "image",
+            reqwest::multipart::Part::bytes(b"image".to_vec())
+                .file_name("source.png")
+                .mime_str("image/png")
+                .expect("image mime"),
+        )
+        .text("model", image_model.id.clone())
+        .text("prompt", "edit");
+    let response = post_image_multipart(
+        &client,
+        &harness.base_url,
+        "/v1/images/edits",
+        None,
+        auth_form,
+    )
+    .await;
+    assert_eq!(response.status(), 401);
+
+    harness.mock.force_error_for_model(
+        "dall-e-2",
+        400,
+        json!({
+            "error": {
+                "message": "bad image edit request",
+                "type": "invalid_request_error",
+                "code": "bad_input"
+            }
+        }),
+    );
+    let upstream_error_form = reqwest::multipart::Form::new()
+        .part(
+            "image",
+            reqwest::multipart::Part::bytes(b"image".to_vec())
+                .file_name("source.png")
+                .mime_str("image/png")
+                .expect("image mime"),
+        )
+        .text("model", image_model.id.clone())
+        .text("prompt", "edit");
+    let response = post_image_multipart(
+        &client,
+        &harness.base_url,
+        "/v1/images/edits",
+        Some(&key),
+        upstream_error_form,
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+    let body: Value = response.json().await.expect("image edit upstream error");
+    assert_eq!(body["error"]["code"], "bad_input");
+
+    harness.shutdown().await;
+
+    let mut config = BootstrapConfig::default();
+    config.server.request_body_limit_bytes = 128;
+    let limited = Harness::start_with_config(config).await;
+    let limited_client = limited.client();
+    let (provider, _chat_model) = limited.seed_openai_provider(&["sk-test"], None).await;
+    let image_model = limited.add_model(&provider, "dall-e-2", None).await;
+    let (key, _) = limited.create_key(None).await;
+    let large_form = reqwest::multipart::Form::new()
+        .part(
+            "image",
+            reqwest::multipart::Part::bytes(vec![b'x'; 1024])
+                .file_name("large.png")
+                .mime_str("image/png")
+                .expect("image mime"),
+        )
+        .text("model", image_model.id)
+        .text("prompt", "edit");
+    let response = post_image_multipart(
+        &limited_client,
+        &limited.base_url,
+        "/v1/images/edits",
+        Some(&key),
+        large_form,
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+    assert_eq!(limited.mock.request_count(), 0);
+    limited.shutdown().await;
 }
 
 #[tokio::test]

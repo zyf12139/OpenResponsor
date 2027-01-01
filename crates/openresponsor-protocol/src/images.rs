@@ -103,6 +103,92 @@ pub fn prepare_image_generation_request(
     Ok(Value::Object(request))
 }
 
+fn prepare_image_multipart_request(
+    original: &Value,
+    upstream_model: &str,
+    operation: &str,
+) -> Result<Value, ConversionError> {
+    let object = original
+        .as_object()
+        .ok_or_else(|| conversion_error("multipart fields must form an object"))?;
+    let supported = if operation == "edit" {
+        ["model", "prompt", "n", "size", "response_format", "user"].as_slice()
+    } else {
+        ["model", "n", "size", "response_format", "user"].as_slice()
+    };
+    let unsupported: Vec<&str> = object
+        .keys()
+        .filter_map(|key| (!supported.contains(&key.as_str())).then_some(key.as_str()))
+        .collect();
+    if !unsupported.is_empty() {
+        return Err(conversion_error(format!(
+            "unsupported Images API {operation} field(s): {}",
+            unsupported.join(", ")
+        )));
+    }
+
+    let mut request = Map::new();
+    request.insert(
+        "model".to_string(),
+        Value::String(upstream_model.to_string()),
+    );
+    if operation == "edit" {
+        request.insert(
+            "prompt".to_string(),
+            Value::String(required_string(object, "prompt")?),
+        );
+    }
+    if let Some(n) = object.get("n") {
+        let n = n
+            .as_str()
+            .and_then(|value| value.parse::<u64>().ok())
+            .or_else(|| n.as_u64())
+            .filter(|value| (1..=10).contains(value))
+            .ok_or_else(|| conversion_error("'n' must be an integer between 1 and 10"))?;
+        request.insert("n".to_string(), json!(n));
+    }
+    if let Some(size) = object.get("size") {
+        let size = size
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| conversion_error("'size' must be a non-empty string"))?;
+        request.insert("size".to_string(), Value::String(size.to_string()));
+    }
+    if let Some(response_format) = object.get("response_format") {
+        let response_format = response_format
+            .as_str()
+            .filter(|value| matches!(*value, "url" | "b64_json"))
+            .ok_or_else(|| conversion_error("'response_format' must be 'url' or 'b64_json'"))?;
+        request.insert(
+            "response_format".to_string(),
+            Value::String(response_format.to_string()),
+        );
+    }
+    if let Some(user) = object.get("user") {
+        let user = user
+            .as_str()
+            .ok_or_else(|| conversion_error("'user' must be a string"))?;
+        request.insert("user".to_string(), Value::String(user.to_string()));
+    }
+    Ok(Value::Object(request))
+}
+
+/// Validate textual fields for an OpenAI image edit multipart request.
+pub fn prepare_image_edit_request(
+    original: &Value,
+    upstream_model: &str,
+) -> Result<Value, ConversionError> {
+    prepare_image_multipart_request(original, upstream_model, "edit")
+}
+
+/// Validate textual fields for an OpenAI image variation multipart request.
+pub fn prepare_image_variation_request(
+    original: &Value,
+    upstream_model: &str,
+) -> Result<Value, ConversionError> {
+    prepare_image_multipart_request(original, upstream_model, "variation")
+}
+
 /// Approximate prompt tokens for TPM reservation and usage accounting.
 pub fn estimate_image_prompt_tokens(request: &Value) -> i64 {
     request
@@ -110,6 +196,21 @@ pub fn estimate_image_prompt_tokens(request: &Value) -> i64 {
         .and_then(Value::as_str)
         .map(|prompt| prompt.chars().count().div_ceil(4) as i64)
         .unwrap_or(0)
+}
+
+/// Approximate image edit/variation input tokens without retaining image bytes in JSON.
+pub fn estimate_image_multipart_tokens(
+    request: &Value,
+    image_bytes: usize,
+    mask_bytes: usize,
+) -> i64 {
+    let prompt_tokens = estimate_image_prompt_tokens(request);
+    let image_tokens = image_bytes.div_ceil(1024) as i64;
+    let mask_tokens = mask_bytes.div_ceil(1024) as i64;
+    prompt_tokens
+        .saturating_add(image_tokens)
+        .saturating_add(mask_tokens)
+        .max(1)
 }
 
 /// Validate and preserve an OpenAI image generation response envelope.
@@ -202,5 +303,45 @@ mod tests {
         let normalized = normalize_image_generation_response(&response).expect("image response");
         assert_eq!(normalized["created"], 0);
         assert_eq!(normalized["data"][1]["b64_json"], "ZmFrZQ==");
+    }
+
+    #[test]
+    fn prepares_edit_and_variation_fields() {
+        let edit = prepare_image_edit_request(
+            &json!({
+                "model": "dall-e-2",
+                "prompt": "replace the sky",
+                "n": 2,
+                "response_format": "b64_json",
+                "user": "test-user"
+            }),
+            "upstream-image",
+        )
+        .expect("edit request");
+        assert_eq!(edit["model"], "upstream-image");
+        assert_eq!(edit["prompt"], "replace the sky");
+        assert_eq!(edit["n"], 2);
+
+        let variation = prepare_image_variation_request(
+            &json!({"model": "dall-e-2", "n": 2, "size": "512x512"}),
+            "upstream-image",
+        )
+        .expect("variation request");
+        assert_eq!(variation["n"], 2);
+        assert!(variation.get("prompt").is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_edit_and_variation_fields() {
+        let missing_prompt = prepare_image_edit_request(&json!({"model": "dall-e-2"}), "dall-e-2")
+            .expect_err("missing prompt");
+        assert!(missing_prompt.to_string().contains("'prompt' is required"));
+
+        let prompt_on_variation = prepare_image_variation_request(
+            &json!({"model": "dall-e-2", "prompt": "not supported"}),
+            "dall-e-2",
+        )
+        .expect_err("prompt on variation");
+        assert!(prompt_on_variation.to_string().contains("prompt"));
     }
 }

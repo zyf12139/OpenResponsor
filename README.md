@@ -4,7 +4,7 @@
 
 A local-first, cross-platform model API gateway and centralized model manager written in Rust.
 
-> 当前进度：M0 工程底座 + M1 OpenAI-compatible 代理闭环 + M2 多提供商/多协议与虚拟模型路由 + M3 配额、管理 API 与可观测性 + M4 内嵌管理 Web UI 管理闭环 + M5 Responses、Gemini Provider、Embeddings、Images、Audio Transcriptions 与 Audio Speech 第一切片。
+> 当前进度：M0 工程底座 + M1 OpenAI-compatible 代理闭环 + M2 多提供商/多协议与虚拟模型路由 + M3 配额、管理 API 与可观测性 + M4 内嵌管理 Web UI 管理闭环 + M5 Responses、Gemini Provider、Embeddings、Images、Audio Transcriptions、Audio Speech 与 Images edit/variations 第一切片。
 > Web UI、协议扩展与桌面端等后续里程碑见会话规划 `plan.md` 与下文「当前范围」。
 
 ## 特性（M0–M5）
@@ -15,6 +15,8 @@ A local-first, cross-platform model API gateway and centralized model manager wr
   - OpenAI Responses：`POST /v1/responses`（非流式 + 基本流式 SSE）
   - OpenAI Embeddings：`POST /v1/embeddings`（字符串/字符串数组输入）
   - OpenAI Images：`POST /v1/images/generations`（JSON 生成）
+  - OpenAI Images edit：`POST /v1/images/edits`（multipart 编辑）
+  - OpenAI Images variations：`POST /v1/images/variations`（multipart 变体）
   - OpenAI Audio Transcriptions：`POST /v1/audio/transcriptions`（multipart 转写）
   - OpenAI Audio Speech：`POST /v1/audio/speech`（JSON 音频生成）
   - Anthropic Messages：`POST /v1/messages`（流式 SSE + 非流式）
@@ -170,7 +172,33 @@ curl http://127.0.0.1:8787/v1/images/generations \
   }'
 ```
 
-当前支持 `model`、`prompt`、`n`（1–10）、`size`、`quality`（`standard`/`hd`）、`style`（`vivid`/`natural`）、`response_format`（`url`/`b64_json`）和字符串 `user`。上游 `data[]` 中的 `url`、`b64_json` 与其他 OpenAI 字段会保留；未知字段、multipart image edit/variation 和流式语义返回 `400 invalid_request`。Anthropic 与 Gemini Provider 不提供此端点。
+当前支持 `model`、`prompt`、`n`（1–10）、`size`、`quality`（`standard`/`hd`）、`style`（`vivid`/`natural`）、`response_format`（`url`/`b64_json`）和字符串 `user`。上游 `data[]` 中的 `url`、`b64_json` 与其他 OpenAI 字段会保留；未知字段、流式语义和不支持的 Provider 返回 `400 invalid_request`。
+
+### 使用 OpenAI Images edit 与 variations API
+
+Images edit 与 variations 使用 multipart/form-data，复用 API Key、模型白名单、虚拟模型路由、凭据轮换、限流、预算、并发、用量与请求日志。模型能力编辑中可以分别启用 `image_edit` 和 `image_variation`；图片字节与 prompt 正文不会写入日志。
+
+```bash
+curl http://127.0.0.1:8787/v1/images/edits \
+  -H "Authorization: Bearer or_live_xxx" \
+  -F "image=@source.png" \
+  -F "mask=@mask.png" \
+  -F "model=openai/dall-e-2" \
+  -F "prompt=Replace the sky" \
+  -F "n=2" \
+  -F "size=512x512" \
+  -F "response_format=b64_json"
+
+curl http://127.0.0.1:8787/v1/images/variations \
+  -H "Authorization: Bearer or_live_xxx" \
+  -F "image=@source.png" \
+  -F "model=openai/dall-e-2" \
+  -F "n=2" \
+  -F "size=512x512" \
+  -F "response_format=url"
+```
+
+Edit 支持 `image`、`mask`（可选）、`prompt`、`model`、`n`、`size`、`response_format` 和 `user`；variation 支持 `image`、`model`、`n`、`size`、`response_format` 和 `user`。图片类型支持 PNG、JPEG、WebP、AVIF，空文件、未知字段、variation 的 `mask`、不支持的内容类型和超出请求体上限的请求返回明确的 `400`；上游 `data[]` 的 `url` 与 `b64_json` 会规范化保留。Anthropic 与 Gemini Provider 不提供这两个端点。
 
 ### 使用 OpenAI Audio Transcriptions API
 
@@ -186,7 +214,7 @@ curl http://127.0.0.1:8787/v1/audio/transcriptions \
   -F "timestamp_granularities[]=segment"
 ```
 
-当前支持 multipart 的 `file`、`model`、`language`、`prompt`、`response_format`（`text`/`json`/`verbose_json`/`srt`/`vtt`）、`temperature`（0–1）和 `timestamp_granularities`（`segment`/`word`，仅 `verbose_json`）。未知字段、空文件、无效参数和不支持的 Provider 返回明确的 `400 invalid_request`；当前仅实现转写，不包含 Audio Speech。
+当前支持 multipart 的 `file`、`model`、`language`、`prompt`、`response_format`（`text`/`json`/`verbose_json`/`srt`/`vtt`）、`temperature`（0–1）和 `timestamp_granularities`（`segment`/`word`，仅 `verbose_json`）。未知字段、空文件、无效参数和不支持的 Provider 返回明确的 `400 invalid_request`。
 
 ### 使用 OpenAI Audio Speech API
 
@@ -460,7 +488,7 @@ enabled = true
 
 ## 当前范围与后续里程碑
 
-已完成（M0 + M1 + M2 + M3 + M4 管理闭环 + M5 Responses、Gemini Provider、Embeddings 与 Images 第一切片）：
+已完成（M0 + M1 + M2 + M3 + M4 管理闭环 + M5 Responses、Gemini Provider、Embeddings、Images 与 Audio 第一切片）：
 
 - Cargo workspace：`core / config / secrets / store / protocol / provider / router / usage / gateway / app / cli / testkit`
 - 引导配置、环境覆盖、校验、平台数据目录、便携模式
@@ -470,7 +498,7 @@ enabled = true
 - OpenAI Responses `/v1/responses` 最小适配：非流式与基本 SSE、文本/多输入项/函数工具转换、鉴权与配额复用、明确拒绝未支持字段
 - Gemini 原生 Provider：`models` 发现、`generateContent`/`streamGenerateContent`、文本/多轮/system instruction/函数工具转换、usage metadata、认证与错误映射
 - OpenAI Embeddings `/v1/embeddings` 最小适配：单字符串/字符串数组、encoding format、dimensions、usage、模型能力发现、鉴权/路由/限流/预算/凭据轮换与错误透传
-- OpenAI Images `/v1/images/generations` 最小适配：JSON prompt/size/quality/style/n/response_format/user、URL/base64 响应、模型能力发现、鉴权/路由/限流/预算/凭据轮换与错误透传
+- OpenAI Images `/v1/images/generations`、`/v1/images/edits`、`/v1/images/variations` 最小适配：JSON 生成与 multipart 编辑/变体、mask、URL/base64 响应、模型能力发现、鉴权/路由/限流/预算/凭据轮换与错误透传
 - 同协议透传、OpenAI ↔ Anthropic 请求/响应/SSE 双向转换（含工具调用、图片、用量映射）
 - 虚拟模型与目标管理；failover/weighted/round_robin；跨模型/提供商/协议故障转移；目标级熔断；凭据轮换与冷却
 - 能力检查与目标过滤；模型目录同步、手动添加/更新与价格元数据；用量/成本/请求日志

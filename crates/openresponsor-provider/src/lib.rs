@@ -8,8 +8,9 @@ use openresponsor_protocol::{
     estimate_embedding_tokens, gemini_response_to_openai, normalize_audio_speech_content_type,
     normalize_audio_transcription_response, normalize_embeddings_response,
     normalize_image_generation_response, openai_to_gemini_request, prepare_audio_speech_request,
-    prepare_audio_transcription_request, prepare_embeddings_request,
-    prepare_image_generation_request, GeminiToOpenAiStream, SseParser, SseTranslator,
+    prepare_audio_transcription_request, prepare_embeddings_request, prepare_image_edit_request,
+    prepare_image_generation_request, prepare_image_variation_request, GeminiToOpenAiStream,
+    SseParser, SseTranslator,
 };
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::multipart::{Form, Part};
@@ -483,6 +484,209 @@ impl ProviderClient {
                 "image generation upstream unexpectedly returned a stream".to_string(),
             )),
         }
+    }
+
+    /// Execute an OpenAI image edit request against an OpenAI-compatible upstream.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn image_edit(
+        &self,
+        provider: &Provider,
+        secret: Option<&str>,
+        prepared_fields: &Value,
+        image_filename: &str,
+        image_content_type: Option<&str>,
+        image_bytes: &[u8],
+        mask_filename: Option<&str>,
+        mask_content_type: Option<&str>,
+        mask_bytes: Option<&[u8]>,
+    ) -> Result<ImageOutcome, ProviderError> {
+        self.image_multipart(
+            provider,
+            secret,
+            prepared_fields,
+            "edit",
+            image_filename,
+            image_content_type,
+            image_bytes,
+            mask_filename,
+            mask_content_type,
+            mask_bytes,
+        )
+        .await
+    }
+
+    /// Execute an OpenAI image variation request against an OpenAI-compatible upstream.
+    pub async fn image_variation(
+        &self,
+        provider: &Provider,
+        secret: Option<&str>,
+        prepared_fields: &Value,
+        image_filename: &str,
+        image_content_type: Option<&str>,
+        image_bytes: &[u8],
+    ) -> Result<ImageOutcome, ProviderError> {
+        self.image_multipart(
+            provider,
+            secret,
+            prepared_fields,
+            "variation",
+            image_filename,
+            image_content_type,
+            image_bytes,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn image_multipart(
+        &self,
+        provider: &Provider,
+        secret: Option<&str>,
+        prepared_fields: &Value,
+        operation: &str,
+        image_filename: &str,
+        image_content_type: Option<&str>,
+        image_bytes: &[u8],
+        mask_filename: Option<&str>,
+        mask_content_type: Option<&str>,
+        mask_bytes: Option<&[u8]>,
+    ) -> Result<ImageOutcome, ProviderError> {
+        if provider.kind.is_anthropic() || provider.kind == ProviderKind::Gemini {
+            return Err(ProviderError::Unsupported(format!(
+                "provider kind '{}' does not support the OpenAI Images {operation} API",
+                provider.kind
+            )));
+        }
+        let model = prepared_fields
+            .get("model")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ProviderError::InvalidConfig(format!("Images {operation} request is missing model"))
+            })?;
+        let fields = if operation == "edit" {
+            prepare_image_edit_request(prepared_fields, model)
+        } else {
+            prepare_image_variation_request(prepared_fields, model)
+        }
+        .map_err(|err| ProviderError::InvalidConfig(err.to_string()))?;
+
+        let mut image_part =
+            Part::bytes(image_bytes.to_vec()).file_name(image_filename.to_string());
+        if let Some(content_type) = image_content_type {
+            image_part = image_part.mime_str(content_type).map_err(|_| {
+                ProviderError::InvalidConfig(
+                    "uploaded image file has an invalid content type".to_string(),
+                )
+            })?;
+        }
+        let mut form = Form::new().part("image", image_part);
+        for field in ["model", "prompt", "n", "size", "response_format", "user"] {
+            if let Some(value) = fields.get(field) {
+                let value = match value {
+                    Value::String(value) => value.clone(),
+                    Value::Number(value) => value.to_string(),
+                    _ => {
+                        return Err(ProviderError::InvalidConfig(format!(
+                            "Images {operation} field '{field}' has an invalid type"
+                        )));
+                    }
+                };
+                form = form.text(field.to_string(), value);
+            }
+        }
+        if let Some(mask_bytes) = mask_bytes {
+            let mut mask_part = Part::bytes(mask_bytes.to_vec())
+                .file_name(mask_filename.unwrap_or("mask.png").to_string());
+            if let Some(content_type) = mask_content_type {
+                mask_part = mask_part.mime_str(content_type).map_err(|_| {
+                    ProviderError::InvalidConfig(
+                        "uploaded image mask has an invalid content type".to_string(),
+                    )
+                })?;
+            }
+            form = form.part("mask", mask_part);
+        }
+
+        let headers = build_headers(provider, secret)?;
+        let response = match self
+            .http
+            .post(image_multipart_url(provider, operation))
+            .headers(headers)
+            .multipart(form)
+            .timeout(self.timeouts.total)
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(err) => {
+                let class = if err.is_timeout() {
+                    ErrorClass::Timeout
+                } else {
+                    ErrorClass::Upstream
+                };
+                return Ok(ImageOutcome::Transport {
+                    class,
+                    message: err.to_string(),
+                });
+            }
+        };
+
+        let status = response.status().as_u16();
+        if response.status().is_success() {
+            let body = match response.bytes().await {
+                Ok(body) => body,
+                Err(err) => {
+                    let class = if err.is_timeout() {
+                        ErrorClass::Timeout
+                    } else {
+                        ErrorClass::Upstream
+                    };
+                    return Ok(ImageOutcome::Transport {
+                        class,
+                        message: err.to_string(),
+                    });
+                }
+            };
+            let value: Value = serde_json::from_slice(&body).map_err(|err| {
+                ProviderError::InvalidResponse(format!(
+                    "invalid image {operation} response JSON: {err}"
+                ))
+            })?;
+            let normalized = normalize_image_generation_response(&value)
+                .map_err(|err| ProviderError::InvalidResponse(err.to_string()))?;
+            return Ok(ImageOutcome::Success {
+                status,
+                content_type: Some("application/json".to_string()),
+                body: serde_json::to_vec(&normalized)
+                    .map(Bytes::from)
+                    .map_err(|err| ProviderError::InvalidResponse(err.to_string()))?,
+            });
+        }
+
+        let retry_after = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(parse_retry_after);
+        let body = match response.bytes().await {
+            Ok(body) => body,
+            Err(err) => {
+                return Ok(ImageOutcome::Transport {
+                    class: ErrorClass::Upstream,
+                    message: err.to_string(),
+                });
+            }
+        };
+        let body_text = String::from_utf8_lossy(&body);
+        let class = classify_http_status(status, &body_text);
+        Ok(ImageOutcome::HttpError {
+            status,
+            body,
+            class,
+            retry_after,
+        })
     }
 
     /// Execute an OpenAI Audio Transcriptions request against an OpenAI-compatible upstream.
@@ -980,6 +1184,28 @@ pub fn images_url(provider: &Provider) -> String {
     }
 }
 
+pub fn image_edits_url(provider: &Provider) -> String {
+    image_multipart_url(provider, "edit")
+}
+
+pub fn image_variations_url(provider: &Provider) -> String {
+    image_multipart_url(provider, "variation")
+}
+
+fn image_multipart_url(provider: &Provider, operation: &str) -> String {
+    let base = provider.base_url.trim_end_matches('/');
+    let suffix = if operation == "edit" {
+        "/images/edits"
+    } else {
+        "/images/variations"
+    };
+    if base.ends_with(suffix) {
+        base.to_string()
+    } else {
+        format!("{base}{suffix}")
+    }
+}
+
 pub fn audio_transcriptions_url(provider: &Provider) -> String {
     let base = provider.base_url.trim_end_matches('/');
     if base.ends_with("/audio/transcriptions") {
@@ -1183,6 +1409,14 @@ mod tests {
         assert_eq!(
             images_url(&p),
             "https://api.openai.com/v1/images/generations"
+        );
+        assert_eq!(
+            image_edits_url(&p),
+            "https://api.openai.com/v1/images/edits"
+        );
+        assert_eq!(
+            image_variations_url(&p),
+            "https://api.openai.com/v1/images/variations"
         );
         assert_eq!(
             audio_transcriptions_url(&p),

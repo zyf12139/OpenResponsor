@@ -11,6 +11,8 @@ pub(crate) enum IngressProtocol {
     OpenAiResponses,
     OpenAiEmbeddings,
     OpenAiImages,
+    OpenAiImageEdits,
+    OpenAiImageVariations,
     OpenAiAudioTranscriptions,
     OpenAiAudioSpeech,
     AnthropicMessages,
@@ -23,6 +25,8 @@ impl IngressProtocol {
             Self::OpenAiResponses => "/v1/responses",
             Self::OpenAiEmbeddings => "/v1/embeddings",
             Self::OpenAiImages => "/v1/images/generations",
+            Self::OpenAiImageEdits => "/v1/images/edits",
+            Self::OpenAiImageVariations => "/v1/images/variations",
             Self::OpenAiAudioTranscriptions => "/v1/audio/transcriptions",
             Self::OpenAiAudioSpeech => "/v1/audio/speech",
             Self::AnthropicMessages => "/v1/messages",
@@ -63,6 +67,8 @@ impl ApiFailure {
             | IngressProtocol::OpenAiResponses
             | IngressProtocol::OpenAiEmbeddings
             | IngressProtocol::OpenAiImages
+            | IngressProtocol::OpenAiImageEdits
+            | IngressProtocol::OpenAiImageVariations
             | IngressProtocol::OpenAiAudioTranscriptions
             | IngressProtocol::OpenAiAudioSpeech => openai::error_response(class, message),
             IngressProtocol::AnthropicMessages => anthropic::error_response(class, message),
@@ -72,6 +78,8 @@ impl ApiFailure {
             | IngressProtocol::OpenAiResponses
             | IngressProtocol::OpenAiEmbeddings
             | IngressProtocol::OpenAiImages
+            | IngressProtocol::OpenAiImageEdits
+            | IngressProtocol::OpenAiImageVariations
             | IngressProtocol::OpenAiAudioTranscriptions
             | IngressProtocol::OpenAiAudioSpeech => body
                 .pointer("/error/code")
@@ -110,6 +118,8 @@ impl ApiFailure {
             | IngressProtocol::OpenAiResponses
             | IngressProtocol::OpenAiEmbeddings
             | IngressProtocol::OpenAiImages
+            | IngressProtocol::OpenAiImageEdits
+            | IngressProtocol::OpenAiImageVariations
             | IngressProtocol::OpenAiAudioTranscriptions => {
                 openai::error_body(message, error_type, Some(code))
             }
