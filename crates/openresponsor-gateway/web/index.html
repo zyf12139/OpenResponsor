@@ -122,15 +122,22 @@
             <div class="card form-card">
               <h3>Request</h3>
               <form class="form-grid" id="playground-form">
-                <label><span>Protocol</span><select id="playground-protocol" name="protocol"><option value="chat">OpenAI Chat Completions</option><option value="responses">OpenAI Responses</option></select></label>
+                <label><span>Protocol</span><select id="playground-protocol" name="protocol"><option value="chat">OpenAI Chat Completions</option><option value="responses">OpenAI Responses</option><option value="anthropic">Anthropic Messages</option></select></label>
                 <label><span>Model</span><select id="playground-model" name="model"><option value="">Enter a client API key to load models</option></select></label>
                 <label class="wide"><span id="playground-system-label">System message</span><textarea id="playground-system" name="system" rows="3" placeholder="Optional system message or Responses instructions"></textarea></label>
                 <label class="wide"><span>User prompt</span><textarea id="playground-prompt" name="prompt" rows="6" required placeholder="Write a prompt to send through the gateway"></textarea></label>
+                <label class="wide"><span>Tools (optional JSON array)</span><textarea id="playground-tools" name="tools" rows="6" placeholder='[{"name":"lookup","description":"Look up a value","parameters":{"type":"object","properties":{}}}]'></textarea><small class="muted">Use name, description, and a JSON Schema parameters object. OpenAI function tool objects and Anthropic input_schema objects are also accepted.</small></label>
+                <label><span>Tool choice</span><select id="playground-tool-choice" name="tool_choice"><option value="auto">Auto</option><option value="none">None (OpenAI only)</option><option value="required">Required</option><option value="function">Specific function</option></select></label>
+                <label id="playground-tool-name-field" hidden><span>Function tool name</span><input id="playground-tool-name" name="tool_name" placeholder="lookup" /></label>
                 <label><span>Temperature</span><input id="playground-temperature" name="temperature" type="number" min="0" max="2" step="0.1" placeholder="Optional" /></label>
                 <label><span>Max output tokens</span><input id="playground-max-tokens" name="max_tokens" type="number" min="1" step="1" placeholder="Optional" /></label>
                 <label class="playground-stream-toggle"><input id="playground-stream" name="stream" type="checkbox" /> <span>Stream response</span></label>
                 <div class="wide form-actions"><button class="button primary" type="submit" id="playground-send-button">Send request</button><span class="form-message" id="playground-message" role="status"></span></div>
               </form>
+              <details class="playground-preview">
+                <summary>Request JSON preview (client key omitted)</summary>
+                <pre class="playground-json-preview" id="playground-request-preview">{}</pre>
+              </details>
             </div>
             <div class="card playground-result-card">
               <div class="card-heading">

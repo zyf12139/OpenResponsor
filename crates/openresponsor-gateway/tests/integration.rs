@@ -3147,6 +3147,9 @@ async fn embedded_web_ui_is_served_and_can_be_disabled() {
     assert!(index.contains("OpenResponsor Control Plane"));
     assert!(index.contains("data-view=\"playground\""));
     assert!(index.contains("id=\"playground-form\""));
+    assert!(index.contains("value=\"anthropic\""));
+    assert!(index.contains("id=\"playground-tools\""));
+    assert!(index.contains("id=\"playground-request-preview\""));
     assert!(!index.contains("admin-secret"));
 
     let response = client
@@ -3160,6 +3163,8 @@ async fn embedded_web_ui_is_served_and_can_be_disabled() {
     assert!(app.contains("/api/v1/overview"));
     assert!(app.contains("openresponsor.playgroundApiKey"));
     assert!(app.contains("/v1/responses"));
+    assert!(app.contains("/v1/messages"));
+    assert!(app.contains("content_block_delta"));
 
     harness.shutdown().await;
 

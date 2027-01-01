@@ -406,7 +406,7 @@
   }
 
   function playgroundHeaders(body = false) {
-    const headers = new Headers({ Accept: "application/json" });
+    const headers = new Headers({ Accept: "application/json, text/event-stream" });
     if (body) headers.set("Content-Type", "application/json");
     if (state.playgroundKey) headers.set("Authorization", `Bearer ${state.playgroundKey}`);
     return headers;
@@ -447,10 +447,159 @@
     }).join("");
   }
 
+  function parsePlaygroundTools(raw) {
+    const text = String(raw || "").trim();
+    if (!text) return [];
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch (_) {
+      throw new Error("Tools must be a valid JSON array.");
+    }
+    if (!Array.isArray(parsed)) throw new Error("Tools must be a JSON array.");
+    return parsed.map((tool, index) => {
+      if (!tool || typeof tool !== "object" || Array.isArray(tool)) {
+        throw new Error(`Tool ${index + 1} must be an object.`);
+      }
+      const source = tool.function && typeof tool.function === "object" ? tool.function : tool;
+      const name = typeof source.name === "string" ? source.name.trim() : "";
+      if (!name) throw new Error(`Tool ${index + 1} must include a non-empty name.`);
+      if (source.description != null && typeof source.description !== "string") {
+        throw new Error(`Tool ${name} description must be a string.`);
+      }
+      const parameters = source.parameters ?? source.input_schema ?? { type: "object", properties: {} };
+      if (!parameters || typeof parameters !== "object" || Array.isArray(parameters)) {
+        throw new Error(`Tool ${name} parameters must be a JSON Schema object.`);
+      }
+      return {
+        name,
+        description: source.description || "",
+        parameters,
+      };
+    });
+  }
+
+  function playgroundToolChoice(choice, toolName, protocol, tools) {
+    if (!tools.length) {
+      if (choice !== "auto") throw new Error("Add at least one tool before selecting a tool choice.");
+      return null;
+    }
+    if (choice === "auto") return "auto";
+    if (choice === "none") {
+      if (protocol === "anthropic") {
+        throw new Error("Anthropic Messages does not support tool_choice 'none'.");
+      }
+      return "none";
+    }
+    if (choice === "required") return protocol === "anthropic" ? { type: "any" } : "required";
+    if (choice === "function") {
+      const name = String(toolName || "").trim();
+      if (!name) throw new Error("Enter a function tool name for a specific tool choice.");
+      if (!tools.some((tool) => tool.name === name)) {
+        throw new Error(`Tool choice '${name}' is not present in the tools JSON.`);
+      }
+      if (protocol === "anthropic") return { type: "tool", name };
+      if (protocol === "responses") return { type: "function", name };
+      return { type: "function", function: { name } };
+    }
+    throw new Error("Choose a supported tool choice.");
+  }
+
+  function playgroundToolPayload(tools, protocol) {
+    if (protocol === "anthropic") {
+      return tools.map((tool) => {
+        const payload = { name: tool.name, input_schema: tool.parameters };
+        if (tool.description) payload.description = tool.description;
+        return payload;
+      });
+    }
+    if (protocol === "responses") {
+      return tools.map((tool) => {
+        const payload = { type: "function", name: tool.name, parameters: tool.parameters };
+        if (tool.description) payload.description = tool.description;
+        return payload;
+      });
+    }
+    return tools.map((tool) => ({
+      type: "function",
+      function: {
+        name: tool.name,
+        ...(tool.description ? { description: tool.description } : {}),
+        parameters: tool.parameters,
+      },
+    }));
+  }
+
+  function buildPlaygroundRequest(form) {
+    const protocol = String(form.get("protocol") || "chat");
+    const model = String(form.get("model") || "").trim();
+    const prompt = String(form.get("prompt") || "");
+    const system = String(form.get("system") || "").trim();
+    const stream = $("#playground-stream").checked;
+    let temperature = optionalNumber(form.get("temperature"));
+    const maxTokens = optionalNumber(form.get("max_tokens"), true);
+    if (temperature !== null && temperature > 2) throw new Error("Temperature must be between 0 and 2.");
+    const tools = parsePlaygroundTools(form.get("tools"));
+    const body = { model, stream };
+    if (temperature !== null) body.temperature = temperature;
+    if (protocol === "chat") {
+      body.messages = [];
+      if (system) body.messages.push({ role: "system", content: system });
+      body.messages.push({ role: "user", content: prompt });
+      if (maxTokens !== null) body.max_tokens = maxTokens;
+    } else if (protocol === "responses") {
+      body.input = prompt;
+      if (system) body.instructions = system;
+      if (maxTokens !== null) body.max_output_tokens = maxTokens;
+    } else if (protocol === "anthropic") {
+      body.messages = [{ role: "user", content: prompt }];
+      body.max_tokens = maxTokens ?? 4096;
+      if (system) body.system = system;
+    } else {
+      throw new Error(`Unsupported Playground protocol '${protocol}'.`);
+    }
+    if (tools.length) {
+      body.tools = playgroundToolPayload(tools, protocol);
+      const choice = playgroundToolChoice(
+        String(form.get("tool_choice") || "auto"),
+        form.get("tool_name"),
+        protocol,
+        tools,
+      );
+      if (choice !== null) body.tool_choice = choice;
+    } else if (String(form.get("tool_choice") || "auto") !== "auto") {
+      throw new Error("Add at least one tool before selecting a tool choice.");
+    }
+    return { protocol, body };
+  }
+
+  function playgroundToolCallText(name, argumentsValue) {
+    const argumentsText = typeof argumentsValue === "string"
+      ? argumentsValue
+      : JSON.stringify(argumentsValue ?? {});
+    return `[tool call: ${name || "function"}] ${argumentsText}`;
+  }
+
   function playgroundOutputText(body, protocol) {
     if (!body) return "";
     if (protocol === "chat") {
-      return textFromContent(body.choices?.[0]?.message?.content);
+      const message = body.choices?.[0]?.message || {};
+      const text = textFromContent(message.content);
+      const calls = Array.isArray(message.tool_calls)
+        ? message.tool_calls.map((call) => playgroundToolCallText(
+          call?.function?.name || call?.name,
+          call?.function?.arguments ?? call?.arguments,
+        ))
+        : [];
+      return [text, ...calls].filter(Boolean).join("\n");
+    }
+    if (protocol === "anthropic") {
+      const blocks = Array.isArray(body.content) ? body.content : [];
+      return blocks.map((block) => {
+        if (block?.type === "text") return block.text || "";
+        if (block?.type === "tool_use") return playgroundToolCallText(block.name, block.input);
+        return "";
+      }).filter(Boolean).join("\n");
     }
     if (typeof body.output_text === "string" && body.output_text) return body.output_text;
     const output = Array.isArray(body.output) ? body.output : [];
@@ -463,6 +612,16 @@
       }
       return "";
     }).filter(Boolean).join("\n");
+  }
+
+  function updatePlaygroundPreview() {
+    const preview = $("#playground-request-preview");
+    try {
+      const { body } = buildPlaygroundRequest(new FormData($("#playground-form")));
+      preview.textContent = JSON.stringify(body, null, 2);
+    } catch (error) {
+      preview.textContent = `Invalid request preview: ${error.message}`;
+    }
   }
 
   function playgroundUsageText(usage) {
@@ -559,15 +718,40 @@
     $("#playground-status").textContent = "—";
     $("#playground-duration").textContent = "—";
     $("#playground-usage").textContent = "";
+    updatePlaygroundPreview();
     setMessage("playground-key-message", "Client API key cleared from this browser tab.", "success");
   }
 
   function updatePlaygroundProtocol() {
-    const responses = $("#playground-protocol").value === "responses";
-    $("#playground-system-label").textContent = responses ? "Instructions" : "System message";
+    const protocol = $("#playground-protocol").value;
+    $("#playground-system-label").textContent = protocol === "responses" ? "Instructions" : "System message";
+    const noneOption = $("#playground-tool-choice option[value='none']");
+    noneOption.disabled = protocol === "anthropic";
+    if (protocol === "anthropic" && $("#playground-tool-choice").value === "none") {
+      $("#playground-tool-choice").value = "auto";
+    }
+    $("#playground-tool-name-field").hidden = $("#playground-tool-choice").value !== "function";
+    updatePlaygroundPreview();
   }
 
-  async function consumePlaygroundStream(response, protocol, onEvent) {
+  function normalizePlaygroundStreamEvent(sseEvent) {
+    const data = sseEvent.data.trim();
+    if (!data) return { empty: true };
+    if (data === "[DONE]") return { done: true };
+    let payload;
+    try {
+      payload = JSON.parse(data);
+    } catch (_) {
+      throw new Error("Invalid SSE JSON received from gateway.");
+    }
+    const type = sseEvent.name || payload.type || "";
+    if (payload.error || type === "error") {
+      throw new Error(payload.error?.message || "Gateway stream error.");
+    }
+    return { done: false, payload, type };
+  }
+
+  async function consumePlaygroundStream(response, onEvent) {
     if (!response.body) throw new Error("Streaming response body is unavailable.");
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
@@ -582,7 +766,7 @@
       const event = { name: eventName, data: dataLines.join("\n") };
       eventName = "";
       dataLines = [];
-      onEvent(event, protocol);
+      onEvent(event);
     };
     try {
       while (true) {
@@ -625,11 +809,8 @@
       return;
     }
     const form = new FormData(event.currentTarget);
-    const protocol = String(form.get("protocol") || "chat");
     const model = String(form.get("model") || "").trim();
     const prompt = String(form.get("prompt") || "");
-    const system = String(form.get("system") || "").trim();
-    const stream = $("#playground-stream").checked;
     if (!model) {
       setMessage("playground-message", "Choose a model first.", "error");
       return;
@@ -638,35 +819,27 @@
       setMessage("playground-message", "A user prompt is required.", "error");
       return;
     }
-    let temperature;
-    let maxTokens;
+    let request;
     try {
-      temperature = optionalNumber(form.get("temperature"));
-      maxTokens = optionalNumber(form.get("max_tokens"), true);
-      if (temperature !== null && temperature > 2) throw new Error("Temperature must be between 0 and 2.");
+      request = buildPlaygroundRequest(form);
     } catch (error) {
       setMessage("playground-message", error.message, "error");
       return;
     }
-    const body = { model, stream };
-    if (temperature !== null) body.temperature = temperature;
-    if (protocol === "chat") {
-      body.messages = [];
-      if (system) body.messages.push({ role: "system", content: system });
-      body.messages.push({ role: "user", content: prompt });
-      if (maxTokens !== null) body.max_tokens = maxTokens;
-    } else {
-      body.input = prompt;
-      if (system) body.instructions = system;
-      if (maxTokens !== null) body.max_output_tokens = maxTokens;
-    }
-    const endpoint = protocol === "chat" ? "/v1/chat/completions" : "/v1/responses";
+    const { protocol, body } = request;
+    const stream = body.stream;
+    const endpoint = protocol === "chat"
+      ? "/v1/chat/completions"
+      : protocol === "responses" ? "/v1/responses" : "/v1/messages";
     if (state.playgroundRequestController) state.playgroundRequestController.abort();
     const controller = new AbortController();
     state.playgroundRequestController = controller;
     const started = performance.now();
     setMessage("playground-message", "Sending...");
-    $("#playground-result-heading").textContent = `${protocol === "chat" ? "Chat Completions" : "Responses"} request`;
+    const protocolName = protocol === "chat"
+      ? "Chat Completions"
+      : protocol === "responses" ? "Responses" : "Anthropic Messages";
+    $("#playground-result-heading").textContent = `${protocolName} request`;
     $("#playground-status").textContent = "In progress";
     $("#playground-duration").textContent = "—";
     $("#playground-usage").textContent = "";
@@ -687,39 +860,77 @@
       let output = "";
       let usage = null;
       if (stream) {
-        await consumePlaygroundStream(response, protocol, (sseEvent) => {
-          const data = sseEvent.data.trim();
-          if (!data || data === "[DONE]") return;
-          let payload;
-          try {
-            payload = JSON.parse(data);
-          } catch (_) {
-            throw new Error("Invalid SSE JSON received from gateway.");
-          }
-          if (payload.error) throw new Error(payload.error.message || "Gateway stream error.");
-          const type = sseEvent.name || payload.type || "";
-          if (payload.usage) usage = payload.usage;
+        const streamState = { text: "", toolCalls: new Map() };
+        const renderStreamOutput = () => {
+          const calls = Array.from(streamState.toolCalls.values()).map((call) => playgroundToolCallText(call.name, call.arguments));
+          return [streamState.text, ...calls].filter(Boolean).join("\n");
+        };
+        await consumePlaygroundStream(response, (sseEvent) => {
+          const normalized = normalizePlaygroundStreamEvent(sseEvent);
+          if (normalized.empty || normalized.done) return;
+          const { payload, type } = normalized;
+          usage = payload.usage || payload.message?.usage || usage;
           if (protocol === "chat") {
             const delta = textFromContent(payload.choices?.[0]?.delta?.content);
-            if (delta) output += delta;
+            if (delta) streamState.text += delta;
             const toolCalls = payload.choices?.[0]?.delta?.tool_calls;
             if (Array.isArray(toolCalls)) {
-              toolCalls.forEach((call) => {
-                const name = call?.function?.name;
-                if (name) output += `\n[tool call: ${name}]`;
+              toolCalls.forEach((call, index) => {
+                const key = `chat-${call?.index ?? index}`;
+                const current = streamState.toolCalls.get(key) || { name: "", arguments: "" };
+                if (call?.function?.name) current.name = call.function.name;
+                if (typeof call?.function?.arguments === "string") current.arguments += call.function.arguments;
+                streamState.toolCalls.set(key, current);
               });
             }
           } else if (type === "response.output_text.delta") {
-            output += typeof payload.delta === "string" ? payload.delta : "";
-          } else if (type === "response.output_text.done" && !output) {
-            output = typeof payload.text === "string" ? payload.text : output;
+            streamState.text += typeof payload.delta === "string" ? payload.delta : "";
+          } else if (type === "response.output_text.done" && !streamState.text) {
+            streamState.text = typeof payload.text === "string" ? payload.text : streamState.text;
+          } else if (type === "response.output_item.added" || type === "response.output_item.done") {
+            const item = payload.item;
+            if (item?.type === "function_call") {
+              const key = item.id || item.call_id || `responses-${payload.output_index ?? streamState.toolCalls.size}`;
+              const current = streamState.toolCalls.get(key) || { name: "", arguments: "" };
+              current.name = item.name || current.name;
+              if (item.arguments != null) current.arguments = typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments);
+              streamState.toolCalls.set(key, current);
+            }
           } else if (type === "response.function_call_arguments.delta") {
-            output += typeof payload.delta === "string" ? payload.delta : "";
+            const key = payload.item_id || `responses-${payload.output_index ?? streamState.toolCalls.size}`;
+            const current = streamState.toolCalls.get(key) || { name: "", arguments: "" };
+            if (typeof payload.delta === "string") current.arguments += payload.delta;
+            streamState.toolCalls.set(key, current);
+          } else if (type === "response.function_call_arguments.done") {
+            const key = payload.item_id || `responses-${payload.output_index ?? streamState.toolCalls.size}`;
+            const current = streamState.toolCalls.get(key) || { name: "", arguments: "" };
+            if (payload.arguments != null) current.arguments = typeof payload.arguments === "string" ? payload.arguments : JSON.stringify(payload.arguments);
+            streamState.toolCalls.set(key, current);
           } else if (type === "response.completed") {
             usage = payload.response?.usage || payload.usage || usage;
-          } else if (type === "response.failed" || type === "error") {
+          } else if (type === "response.failed") {
             throw new Error(payload.response?.error?.message || payload.error?.message || "Gateway stream error.");
+          } else if (protocol === "anthropic" && type === "content_block_start") {
+            const block = payload.content_block;
+            if (block?.type === "tool_use") {
+              const key = `anthropic-${payload.index ?? streamState.toolCalls.size}`;
+              streamState.toolCalls.set(key, {
+                name: block.name || "",
+                arguments: block.input && Object.keys(block.input).length ? JSON.stringify(block.input) : "",
+              });
+            }
+          } else if (protocol === "anthropic" && type === "content_block_delta") {
+            const delta = payload.delta || {};
+            if (delta.type === "text_delta" && typeof delta.text === "string") {
+              streamState.text += delta.text;
+            } else if (delta.type === "input_json_delta") {
+              const key = `anthropic-${payload.index ?? streamState.toolCalls.size}`;
+              const current = streamState.toolCalls.get(key) || { name: "", arguments: "" };
+              if (typeof delta.partial_json === "string") current.arguments += delta.partial_json;
+              streamState.toolCalls.set(key, current);
+            }
           }
+          output = renderStreamOutput();
           setPlaygroundOutput(output);
         });
       } else {
@@ -1223,6 +1434,9 @@
     $("#playground-reload-models").addEventListener("click", loadPlaygroundModels);
     $("#playground-form").addEventListener("submit", runPlayground);
     $("#playground-protocol").addEventListener("change", updatePlaygroundProtocol);
+    $("#playground-tool-choice").addEventListener("change", updatePlaygroundProtocol);
+    $("#playground-form").addEventListener("input", updatePlaygroundPreview);
+    $("#playground-form").addEventListener("change", updatePlaygroundPreview);
     $("#probe-runtime-button").addEventListener("click", probeRuntime);
     $("#reload-config-button").addEventListener("click", loadSettings);
     $("#export-button").addEventListener("click", exportControlPlane);

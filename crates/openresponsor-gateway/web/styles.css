@@ -116,6 +116,9 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); box-sha
 .playground-meta { display: flex; flex-wrap: wrap; gap: 12px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .playground-output { min-height: 150px; max-height: 560px; margin: 0 0 16px; padding: 16px; overflow: auto; border-radius: 9px; background: #111a2c; color: #e8edfb; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; }
 .playground-usage { min-height: 18px; color: var(--muted); font-size: 12px; }
+.playground-preview { margin-top: 18px; border-top: 1px solid #edf0f6; padding-top: 14px; }
+.playground-preview summary { cursor: pointer; color: var(--accent); font-size: 12px; font-weight: 700; }
+.playground-json-preview { max-height: 360px; margin: 12px 0 0; padding: 14px; overflow: auto; border-radius: 9px; background: var(--soft); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; }
 .table-card { padding: 0; overflow: hidden; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { padding: 13px 16px; border-bottom: 1px solid #edf0f6; text-align: left; vertical-align: top; }
