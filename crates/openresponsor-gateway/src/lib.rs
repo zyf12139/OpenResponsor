@@ -23,10 +23,13 @@ use openresponsor_config::BootstrapConfig;
 use openresponsor_provider::{ProviderClient, ProviderError, UpstreamTimeouts};
 use openresponsor_router::{HealthTracker, RateLimiter, RoutingState};
 use openresponsor_secrets::Vault;
-use openresponsor_store::Store;
+use openresponsor_store::{PruneStats, Store};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
-use tracing::warn;
+use tokio::sync::{oneshot, RwLock};
+use tokio::task::JoinHandle;
+use tokio::time::{self, MissedTickBehavior};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::metrics::Metrics;
@@ -45,6 +48,34 @@ pub(crate) struct GatewayInner {
     pub(crate) routing: RoutingState,
     pub(crate) limiter: Arc<RateLimiter>,
     pub(crate) metrics: Arc<Metrics>,
+    pub(crate) retention_cleanup: Arc<RwLock<RetentionCleanupStatus>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RetentionCleanupStatus {
+    pub enabled: bool,
+    pub interval_secs: u64,
+    pub retention_days: u32,
+    pub run_on_start: bool,
+    pub last_run_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_run_retention_days: Option<u32>,
+    pub last_deleted: PruneStats,
+    pub last_error: Option<String>,
+}
+
+impl RetentionCleanupStatus {
+    fn from_config(config: &BootstrapConfig) -> Self {
+        Self {
+            enabled: config.logging.retention_cleanup_enabled,
+            interval_secs: config.logging.retention_cleanup_interval_secs,
+            retention_days: config.logging.retention_days,
+            run_on_start: config.logging.retention_cleanup_on_start,
+            last_run_at: None,
+            last_run_retention_days: None,
+            last_deleted: PruneStats::default(),
+            last_error: None,
+        }
+    }
 }
 
 impl GatewayState {
@@ -58,6 +89,7 @@ impl GatewayState {
             read: std::time::Duration::from_secs(config.server.upstream_read_timeout_secs),
             total: std::time::Duration::from_secs(config.server.upstream_total_timeout_secs),
         };
+        let retention_cleanup = Arc::new(RwLock::new(RetentionCleanupStatus::from_config(&config)));
         let provider = ProviderClient::new(timeouts)?;
         Ok(Self {
             inner: Arc::new(GatewayInner {
@@ -69,8 +101,81 @@ impl GatewayState {
                 routing: RoutingState::default(),
                 limiter: Arc::new(RateLimiter::new()),
                 metrics: Arc::new(Metrics::new()),
+                retention_cleanup,
             }),
         })
+    }
+
+    pub async fn retention_cleanup_status(&self) -> RetentionCleanupStatus {
+        self.inner.retention_cleanup.read().await.clone()
+    }
+
+    pub(crate) async fn record_retention_cleanup(
+        &self,
+        retention_days: u32,
+        result: Result<PruneStats, String>,
+    ) {
+        let mut status = self.inner.retention_cleanup.write().await;
+        status.last_run_at = Some(openresponsor_core::now());
+        status.last_run_retention_days = Some(retention_days);
+        match result {
+            Ok(stats) => {
+                status.last_deleted = stats;
+                status.last_error = None;
+                info!(
+                    target: "openresponsor::retention",
+                    retention_days,
+                    request_logs_deleted = stats.request_logs_deleted,
+                    usage_records_deleted = stats.usage_records_deleted,
+                    response_states_deleted = stats.response_states_deleted,
+                    "retention cleanup completed"
+                );
+            }
+            Err(message) => {
+                status.last_error = Some(message.clone());
+                error!(
+                    target: "openresponsor::retention",
+                    retention_days,
+                    error = %message,
+                    "retention cleanup failed"
+                );
+            }
+        }
+    }
+
+    async fn run_retention_cleanup(&self) {
+        let retention_days = self.inner.config.logging.retention_days;
+        let result = self
+            .inner
+            .store
+            .prune_observability(retention_days)
+            .await
+            .map_err(|err| err.to_string());
+        self.record_retention_cleanup(retention_days, result).await;
+    }
+
+    fn start_retention_cleanup(&self) -> Option<(JoinHandle<()>, oneshot::Sender<()>)> {
+        if !self.inner.config.logging.retention_cleanup_enabled {
+            return None;
+        }
+        let state = self.clone();
+        let (stop_tx, mut stop_rx) = oneshot::channel();
+        let interval_secs = self.inner.config.logging.retention_cleanup_interval_secs;
+        let run_on_start = self.inner.config.logging.retention_cleanup_on_start;
+        let task = tokio::spawn(async move {
+            let mut interval = time::interval(std::time::Duration::from_secs(interval_secs));
+            interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            if !run_on_start {
+                interval.tick().await;
+            }
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    _ = interval.tick() => state.run_retention_cleanup().await,
+                }
+            }
+        });
+        Some((task, stop_tx))
     }
 
     pub fn router(&self) -> Router {
@@ -197,9 +302,19 @@ pub async fn serve(
     let app = state
         .router()
         .into_make_service_with_connect_info::<SocketAddr>();
-    axum::serve(listener, app)
+    let cleanup = state.start_retention_cleanup();
+    let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
-        .await
+        .await;
+    if let Some((task, stop_tx)) = cleanup {
+        let _ = stop_tx.send(());
+        if let Err(join_error) = task.await {
+            if !join_error.is_cancelled() {
+                warn!(target: "openresponsor::retention", error = %join_error, "retention cleanup task stopped unexpectedly");
+            }
+        }
+    }
+    result
 }
 
 #[derive(Clone)]

@@ -37,7 +37,7 @@ A local-first, cross-platform model API gateway and centralized model manager wr
 - **Responses 适配**：将 `input`、`instructions`、函数工具与模型参数转换为现有 Chat/Anthropic 路由请求，并将结果转换为 Responses envelope/event；不支持的字段会返回带字段名的 400
 - **Gemini 适配**：原生 `generateContent`/`streamGenerateContent`、文本/多轮消息、system instruction、函数声明、usage metadata 和上游错误映射；模型同步读取 Gemini `models` API 并保存为 `<provider>/<model>` 规范 ID
 - **内嵌管理 Web UI（M4 管理闭环）**：仪表盘、首次向导、Provider 测试/同步/启停、凭据添加/删除与优先级/启停/过期编辑、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 限额/预算/过期编辑与吊销、用量/日志/审计、控制面导出/导入、观测数据清理、运行配置摘要；静态资源直接嵌入 Rust 二进制
-- **可观测性**：管理 API 变更写入审计日志；`/metrics` 可选导出 Prometheus 指标；请求日志与用量记录支持查询和按保留天数清理
+- **可观测性**：管理 API 变更写入审计日志；`/metrics` 可选导出 Prometheus 指标；请求日志、用量与 Responses 状态支持查询和按保留天数清理；后台清理任务默认关闭，启用后不会清理审计日志
 
 内置模型目录版本为 `builtin-1`，随二进制发布，不访问在线价格服务。它覆盖常见 OpenAI、Anthropic、Gemini 模型族以及严格按已知部署名匹配的 Azure OpenAI 条目；价格字段的单位是货币单位/百万 Token，当前目录只为少数明确价格写入 USD，其他条目标记为未知。目录应用只更新 `discovered`/`builtin` 模型，保留 `manual` 模型的全部修改。Azure deployment 名称通常是租户自定义值，未精确匹配目录时不会套用 OpenAI 价格或能力。
 - **安全基线**：默认仅监听 `127.0.0.1`；客户端 Key 仅存 SHA-256 哈希；上游凭据 ChaCha20-Poly1305 加密存储；默认不记录请求/响应正文
@@ -324,7 +324,7 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 |---|---|
 | `init` | 初始化数据目录、`config.toml`、SQLite 数据库、master key、admin token |
 | `doctor` | 检查配置、数据库、master key、admin token、监听配置；失败返回非零退出码 |
-| `serve` | 前台启动代理服务，支持 Ctrl-C/SIGTERM 优雅关闭 |
+| `serve [--retention-cleanup-enabled] [--retention-cleanup-interval-secs N] [--retention-cleanup-on-start] [--retention-days N]` | 前台启动代理服务；可用命令行参数临时启用/配置后台清理，支持 Ctrl-C/SIGTERM 优雅关闭 |
 | `provider add --name --kind --base-url [--auth-type] [--auth-header] [--api-version] [--header K=V] [--api-key-env V]` | 添加提供商（`--kind openai / openai-compatible / azure_openai / anthropic / ollama`），可选同时写入首个凭据 |
 | `provider credential-add --provider --label [--api-key-env V] [--priority]` | 为已有提供商添加凭据（优先级数字越小越先尝试） |
 | `provider list` / `provider test <name>` / `provider remove <name>` | 查看 / 测试远端模型列表 / 删除提供商（级联凭据、模型与路由目标） |
@@ -346,7 +346,7 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 | `logs [--limit] [--api-key-id] [--model] [--status] [--since]` | 查询请求日志 |
 | `audit [--limit] [--offset]` | 查询管理面审计日志 |
 | `export [--output FILE] [--include-secrets]` / `import FILE` | 导出或导入控制面配置；默认不含提供商密钥和 API Key 校验值，使用 `--include-secrets` 才能在导入时恢复已有 API Key（仍不导出客户端明文） |
-| `prune [--days N]` | 删除超过保留期的请求日志与用量明细 |
+| `prune [--days N]` | 手动删除超过保留期的请求日志、用量明细和过期 Responses 状态；审计日志始终保留 |
 
 全局参数：`--data-dir <DIR>`、`--config <FILE>`、`--json`（脚本友好输出）。
 所有密钥参数都支持 `--api-key-env <ENV>` 以避免出现在 shell 历史/进程列表中；`--api-key` 仅用于本地便利。
@@ -358,6 +358,18 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 引导配置位于 `<data-dir>/config.toml`（`init` 自动生成），示例见 `config.example.toml`。
 
 优先级：`CLI > 环境变量 OPENRESPONSOR_* > config.toml > 默认值`。
+
+可选的后台清理配置位于 `[logging]`：
+
+```toml
+[logging]
+retention_days = 30
+retention_cleanup_enabled = false
+retention_cleanup_interval_secs = 86400
+retention_cleanup_on_start = false
+```
+
+`retention_cleanup_enabled` 默认是 `false`，因此启动服务不会自动删除数据。启用后任务按固定间隔异步执行，不阻塞代理请求；`retention_cleanup_on_start = true` 会在启动后先执行一次。清理范围是 `request_logs`、`usage_records` 和过期 `response_states`，不会删除 `audit_logs`。保留期和间隔必须由配置或 `serve` 参数明确设置；`openresponsor prune --days N` 与 Admin 的 `POST /api/v1/maintenance/prune` 仍可随时手动触发。
 
 | 变量 | 说明 |
 |---|---|
@@ -374,7 +386,7 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 
 前端不引入 Node 工具链：源码位于 `crates/openresponsor-gateway/web/`，由 Gateway 使用 Rust `include_str!` 嵌入二进制。开发时直接编辑 HTML/CSS/JavaScript，然后运行 `node --check crates/openresponsor-gateway/web/app.js`、`cargo fmt --all`、`cargo test -p openresponsor-gateway` 或 `cargo build --workspace`；发布时只需分发现有 Rust 二进制。
 
-UI 使用 `x-admin-token` 调用既有 Admin API。首次初始化请运行 `openresponsor init` 并保存一次性输出的 token；如果数据库中还没有 admin token，UI 会显示初始化提示。token 只保留在当前浏览器 tab 的 session storage，不写入源码，也不会由 Gateway 写入日志。Settings 页面显示有效监听、Web、metrics、匿名 localhost、请求体上限、日志保留期和 token 已配置状态，但不会显示 token 哈希。
+UI 使用 `x-admin-token` 调用既有 Admin API。首次初始化请运行 `openresponsor init` 并保存一次性输出的 token；如果数据库中还没有 admin token，UI 会显示初始化提示。token 只保留在当前浏览器 tab 的 session storage，不写入源码，也不会由 Gateway 写入日志。Settings 页面显示有效监听、Web、metrics、匿名 localhost、请求体上限、日志保留期、后台清理启用状态、最近运行时间、删除计数、最近错误和 token 已配置状态，但不会显示 token 哈希。
 
 ### 数据目录布局
 
@@ -481,9 +493,9 @@ RPM、TPM、并发和预算超限均返回 HTTP 429。RPM/TPM/并发响应带 `R
 | `GET/POST/PATCH/DELETE /api/v1/virtual-models...` | 虚拟模型与路由目标管理 |
 | `GET/POST/PATCH /api/v1/keys...`、`POST /revoke` | 客户端 Key 管理；创建响应只返回一次明文 |
 | `GET /api/v1/logs`、`/usage`、`/audit` | 请求日志、用量和审计查询 |
-| `POST /api/v1/maintenance/prune` | 按天数清理请求日志和用量明细 |
+| `POST /api/v1/maintenance/prune` | 按天数手动清理请求日志、用量明细和过期 Responses 状态；不会删除审计日志 |
 | `GET /api/v1/export`、`POST /api/v1/import` | 控制面 JSON 导出/导入 |
-| `GET /api/v1/status` | 受保护的有效配置与运行状态摘要，不返回 token 或密文 |
+| `GET /api/v1/status` | 受保护的有效配置与运行状态摘要，包含后台清理任务状态，不返回 token 或密文 |
 
 包含 `/` 的规范模型 ID 使用通配路径，例如 `PATCH /api/v1/models/mock/mock-model`；客户端也可以对路径段进行 URL 编码。
 

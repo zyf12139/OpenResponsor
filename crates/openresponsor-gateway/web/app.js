@@ -329,6 +329,8 @@
   }
 
   function renderConfiguration(status) {
+    const cleanup = status.retention_cleanup || {};
+    const deleted = cleanup.last_deleted || {};
     const items = [
       ["Listen", status.listen],
       ["Remote access", status.allow_remote ? "Allowed" : "Loopback only"],
@@ -337,6 +339,13 @@
       ["Anonymous localhost", status.allow_anonymous_localhost ? "Allowed" : "Disabled"],
       ["Request limit", `${formatNumber(status.request_body_limit_bytes)} bytes`],
       ["Log retention", `${formatNumber(status.logging_retention_days)} days`],
+      ["Retention cleanup", cleanup.enabled ? "Enabled" : "Disabled"],
+      ["Cleanup interval", cleanup.enabled ? `${formatNumber(cleanup.interval_secs)} seconds` : "—"],
+      ["Cleanup on start", cleanup.enabled && cleanup.run_on_start ? "Yes" : "No"],
+      ["Cleanup last run", formatDate(cleanup.last_run_at)],
+      ["Cleanup last window", cleanup.last_run_retention_days == null ? "—" : `${formatNumber(cleanup.last_run_retention_days)} days`],
+      ["Cleanup deleted", `${formatNumber(deleted.request_logs_deleted)} logs · ${formatNumber(deleted.usage_records_deleted)} usage · ${formatNumber(deleted.response_states_deleted)} responses`],
+      ["Cleanup error", cleanup.last_error || "None"],
       ["Admin token", status.admin_token_configured ? "Configured (hash only)" : "Not configured"],
     ];
     $("#configuration-info").innerHTML = items.map(([label, value]) => `<div><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`).join("");

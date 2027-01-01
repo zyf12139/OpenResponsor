@@ -114,6 +114,13 @@ pub struct LoggingConfig {
     pub format: LogFormat,
     pub retention_days: u32,
     pub capture_bodies: bool,
+    /// Enable the background retention task. Disabled by default so startup never
+    /// deletes observability data without an explicit configuration change.
+    pub retention_cleanup_enabled: bool,
+    /// How often the background retention task runs, in seconds.
+    pub retention_cleanup_interval_secs: u64,
+    /// Run one cleanup immediately after the gateway starts.
+    pub retention_cleanup_on_start: bool,
 }
 
 impl Default for LoggingConfig {
@@ -123,6 +130,9 @@ impl Default for LoggingConfig {
             format: LogFormat::Pretty,
             retention_days: 30,
             capture_bodies: false,
+            retention_cleanup_enabled: false,
+            retention_cleanup_interval_secs: 86_400,
+            retention_cleanup_on_start: false,
         }
     }
 }
@@ -208,6 +218,14 @@ impl BootstrapConfig {
         if self.logging.level.trim().is_empty() {
             return Err(ConfigError::Invalid(
                 "logging.level must not be empty".to_string(),
+            ));
+        }
+        if self.logging.retention_cleanup_enabled
+            && self.logging.retention_cleanup_interval_secs == 0
+        {
+            return Err(ConfigError::Invalid(
+                "logging.retention_cleanup_interval_secs must be greater than 0 when retention cleanup is enabled"
+                    .to_string(),
             ));
         }
         Ok(())
@@ -384,6 +402,8 @@ mod tests {
         assert_eq!(config.server.listen, "127.0.0.1:8787");
         assert!(!config.server.allow_remote);
         assert!(!config.security.allow_anonymous_localhost);
+        assert!(!config.logging.retention_cleanup_enabled);
+        assert_eq!(config.logging.retention_cleanup_interval_secs, 86_400);
     }
 
     #[test]
@@ -451,5 +471,34 @@ mod tests {
         };
         let err = apply_env_overrides_with(&mut config, &env).expect_err("must reject");
         assert!(err.to_string().contains(ENV_ALLOW_REMOTE));
+    }
+
+    #[test]
+    fn retention_cleanup_requires_a_positive_interval_when_enabled() {
+        let mut config = BootstrapConfig::default();
+        config.logging.retention_cleanup_enabled = true;
+        config.logging.retention_cleanup_interval_secs = 0;
+        let error = config.validate().expect_err("zero interval must fail");
+        assert!(error
+            .to_string()
+            .contains("retention_cleanup_interval_secs"));
+    }
+
+    #[test]
+    fn retention_cleanup_settings_roundtrip() {
+        let config = BootstrapConfig::parse_toml(
+            r#"
+            [logging]
+            retention_days = 14
+            retention_cleanup_enabled = true
+            retention_cleanup_interval_secs = 3600
+            retention_cleanup_on_start = true
+            "#,
+        )
+        .expect("cleanup settings parse");
+        assert_eq!(config.logging.retention_days, 14);
+        assert!(config.logging.retention_cleanup_enabled);
+        assert_eq!(config.logging.retention_cleanup_interval_secs, 3600);
+        assert!(config.logging.retention_cleanup_on_start);
     }
 }

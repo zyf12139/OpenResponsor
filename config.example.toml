@@ -19,6 +19,10 @@ level = "info"
 format = "pretty"
 retention_days = 30
 capture_bodies = false
+# Disabled by default to preserve manual pruning semantics.
+retention_cleanup_enabled = false
+retention_cleanup_interval_secs = 86400
+retention_cleanup_on_start = false
 
 [security]
 master_key_source = "auto"

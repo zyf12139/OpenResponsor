@@ -3,8 +3,9 @@ use std::time::Duration;
 
 use openresponsor_config::BootstrapConfig;
 use openresponsor_core::{
-    new_id, now, ApiKey, AuthType, Budget, Capabilities, Credential, Model, ModelSource, Pricing,
-    Provider, ProviderKind, ProviderSettings, RouteTarget, RoutingStrategy, VirtualModel,
+    new_id, now, ApiKey, AuditLog, AuthType, Budget, Capabilities, Credential, Model, ModelSource,
+    Pricing, Provider, ProviderKind, ProviderSettings, RequestLog, RouteTarget, RoutingStrategy,
+    UsageRecord, VirtualModel,
 };
 use openresponsor_gateway::{serve, GatewayState};
 use openresponsor_secrets::{generate_api_key, hash_secret, Vault};
@@ -493,6 +494,112 @@ impl Harness {
             .set_setting("admin_token_hash", &hash_secret(token))
             .await
             .expect("set admin token");
+    }
+
+    async fn insert_old_observability(&self, api_key_id: Option<&str>) {
+        let old = now() - chrono::Duration::days(2);
+        let request_id = new_id();
+        self.store
+            .insert_request_log(&RequestLog {
+                request_id: request_id.clone(),
+                created_at: old,
+                method: "GET".to_string(),
+                path: "/old".to_string(),
+                api_key_id: api_key_id.map(ToString::to_string),
+                model: Some("old-model".to_string()),
+                resolved_model: None,
+                provider_id: None,
+                credential_id: None,
+                status: 200,
+                error_code: None,
+                latency_ms: 1,
+                ttft_ms: None,
+                bytes_in: 0,
+                bytes_out: 0,
+                client_ip: None,
+                user_agent: None,
+                metadata: json!({}),
+            })
+            .await
+            .expect("insert old request log");
+        self.store
+            .insert_usage_record(&UsageRecord {
+                id: new_id(),
+                request_id,
+                created_at: old,
+                api_key_id: api_key_id.map(ToString::to_string),
+                virtual_model: None,
+                model_id: Some("old-model".to_string()),
+                provider_id: None,
+                credential_id: None,
+                endpoint: "chat.completions".to_string(),
+                stream: false,
+                status: 200,
+                error_class: None,
+                input_tokens: 1,
+                output_tokens: 1,
+                cached_input_tokens: 0,
+                reasoning_tokens: 0,
+                cost_micros: Some(1),
+                currency: Some("USD".to_string()),
+                latency_ms: 1,
+                ttft_ms: None,
+                upstream_status: Some(200),
+                usage_estimated: false,
+            })
+            .await
+            .expect("insert old usage");
+        self.store
+            .insert_audit_log(&AuditLog {
+                id: new_id(),
+                created_at: old,
+                actor: "test".to_string(),
+                action: "old".to_string(),
+                resource_type: "test".to_string(),
+                resource_id: None,
+                before: None,
+                after: None,
+                ip: None,
+            })
+            .await
+            .expect("insert old audit");
+        if let Some(api_key_id) = api_key_id {
+            self.store
+                .insert_response_state(&ResponseState {
+                    id: new_id(),
+                    api_key_id: api_key_id.to_string(),
+                    created_at: old,
+                    model: "old-model".to_string(),
+                    status: "completed".to_string(),
+                    previous_response_id: None,
+                    conversation_id: None,
+                    output: json!([]),
+                    messages: json!([]),
+                    expires_at: old,
+                })
+                .await
+                .expect("insert old response state");
+        }
+    }
+
+    async fn observability_counts(&self) -> (i64, i64, i64, i64) {
+        let logs = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM request_logs")
+            .fetch_one(self.store.pool())
+            .await
+            .expect("count logs");
+        let usage = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM usage_records")
+            .fetch_one(self.store.pool())
+            .await
+            .expect("count usage");
+        let responses = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM response_states")
+            .fetch_one(self.store.pool())
+            .await
+            .expect("count responses");
+        let audit = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM audit_logs")
+            .fetch_one(self.store.pool())
+            .await
+            .expect("count audit");
+        (logs, usage, responses, audit)
     }
 
     async fn shutdown(mut self) {
@@ -4013,6 +4120,92 @@ async fn admin_model_catalog_apply_and_probe_are_local_and_manual_safe() {
     );
     assert!(probed["results"].is_array());
 
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn retention_cleanup_disabled_keeps_records_and_reports_disabled_status() {
+    let harness = Harness::start().await;
+    harness.set_admin_token("retention-disabled-token").await;
+    let (_, key) = harness.create_key(None).await;
+    harness.insert_old_observability(Some(&key.id)).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    assert_eq!(harness.observability_counts().await, (1, 1, 1, 1));
+    let response = harness
+        .client()
+        .get(format!("{}/api/v1/status", harness.base_url))
+        .header("x-admin-token", "retention-disabled-token")
+        .send()
+        .await
+        .expect("status");
+    assert_eq!(response.status(), 200);
+    let status: Value = response.json().await.expect("status response");
+    assert_eq!(status["retention_cleanup"]["enabled"], false);
+    assert!(status["retention_cleanup"]["last_run_at"].is_null());
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn retention_cleanup_runs_idempotently_and_preserves_audit_logs() {
+    let mut config = BootstrapConfig::default();
+    config.logging.retention_cleanup_enabled = true;
+    config.logging.retention_cleanup_interval_secs = 1;
+    config.logging.retention_days = 1;
+    let harness = Harness::start_with_config(config).await;
+    harness.set_admin_token("retention-enabled-token").await;
+    let (_, key) = harness.create_key(None).await;
+    harness.insert_old_observability(Some(&key.id)).await;
+    tokio::time::sleep(Duration::from_millis(1_250)).await;
+
+    assert_eq!(harness.observability_counts().await, (0, 0, 0, 1));
+    let first_status = harness
+        .client()
+        .get(format!("{}/api/v1/status", harness.base_url))
+        .header("x-admin-token", "retention-enabled-token")
+        .send()
+        .await
+        .expect("status")
+        .json::<Value>()
+        .await
+        .expect("status json");
+    assert_eq!(first_status["retention_cleanup"]["enabled"], true);
+    assert_eq!(
+        first_status["retention_cleanup"]["last_deleted"]["request_logs_deleted"],
+        1
+    );
+    assert!(first_status["retention_cleanup"]["last_run_at"].is_string());
+
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    assert_eq!(harness.observability_counts().await, (0, 0, 0, 1));
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn retention_cleanup_database_failure_is_visible_and_shutdown_is_clean() {
+    let mut config = BootstrapConfig::default();
+    config.logging.retention_cleanup_enabled = true;
+    config.logging.retention_cleanup_interval_secs = 1;
+    let harness = Harness::start_with_config(config).await;
+    harness.set_admin_token("retention-error-token").await;
+    sqlx::query("DROP TABLE request_logs")
+        .execute(harness.store.pool())
+        .await
+        .expect("drop request logs table");
+    tokio::time::sleep(Duration::from_millis(1_150)).await;
+
+    let response = harness
+        .client()
+        .get(format!("{}/api/v1/status", harness.base_url))
+        .header("x-admin-token", "retention-error-token")
+        .send()
+        .await
+        .expect("status");
+    assert_eq!(response.status(), 200);
+    let status: Value = response.json().await.expect("status response");
+    assert!(status["retention_cleanup"]["last_error"]
+        .as_str()
+        .is_some_and(|message| !message.is_empty()));
     harness.shutdown().await;
 }
 

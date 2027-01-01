@@ -45,7 +45,20 @@ enum Command {
     /// Check configuration, database, master key and admin setup
     Doctor,
     /// Run the gateway server in the foreground
-    Serve,
+    Serve {
+        /// Enable the background retention cleanup for this process
+        #[arg(long)]
+        retention_cleanup_enabled: bool,
+        /// Override the cleanup interval in seconds
+        #[arg(long)]
+        retention_cleanup_interval_secs: Option<u64>,
+        /// Run retention cleanup once immediately after startup
+        #[arg(long)]
+        retention_cleanup_on_start: bool,
+        /// Override the request/usage retention window in days
+        #[arg(long)]
+        retention_days: Option<u32>,
+    },
     /// Manage model providers and their credentials
     Provider {
         #[command(subcommand)]
@@ -421,7 +434,21 @@ async fn run(cli: Cli) -> Result<i32> {
     match command {
         Command::Init => cmd_init(loaded, json).await,
         Command::Doctor => cmd_doctor(loaded, json).await,
-        Command::Serve => cmd_serve(loaded).await,
+        Command::Serve {
+            retention_cleanup_enabled,
+            retention_cleanup_interval_secs,
+            retention_cleanup_on_start,
+            retention_days,
+        } => {
+            cmd_serve(
+                loaded,
+                retention_cleanup_enabled,
+                retention_cleanup_interval_secs,
+                retention_cleanup_on_start,
+                retention_days,
+            )
+            .await
+        }
         Command::Provider { command } => cmd_provider(loaded, command, json).await,
         Command::Model { command } => cmd_model(loaded, command, json).await,
         Command::VirtualModel { command } => cmd_virtual_model(loaded, command, json).await,
@@ -532,7 +559,26 @@ async fn cmd_doctor(loaded: LoadedConfig, json: bool) -> Result<i32> {
     Ok(if all_ok { 0 } else { 1 })
 }
 
-async fn cmd_serve(loaded: LoadedConfig) -> Result<i32> {
+async fn cmd_serve(
+    mut loaded: LoadedConfig,
+    retention_cleanup_enabled: bool,
+    retention_cleanup_interval_secs: Option<u64>,
+    retention_cleanup_on_start: bool,
+    retention_days: Option<u32>,
+) -> Result<i32> {
+    if retention_cleanup_enabled {
+        loaded.config.logging.retention_cleanup_enabled = true;
+    }
+    if let Some(interval_secs) = retention_cleanup_interval_secs {
+        loaded.config.logging.retention_cleanup_interval_secs = interval_secs;
+    }
+    if retention_cleanup_on_start {
+        loaded.config.logging.retention_cleanup_on_start = true;
+    }
+    if let Some(days) = retention_days {
+        loaded.config.logging.retention_days = days;
+    }
+    loaded.config.validate()?;
     init_tracing(&loaded.config.logging.level, loaded.config.logging.format);
     let mut app = App::open(loaded.clone()).await?;
     let vault = app.take_vault().map_err(|err| anyhow!("{err}"))?;

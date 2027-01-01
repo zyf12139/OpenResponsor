@@ -695,6 +695,7 @@ pub(crate) async fn status(State(state): State<GatewayState>, request: Request) 
     if let Err(err) = state.inner.store.ping().await {
         return app_failure(AppError::Store(err)).into_response();
     }
+    let retention_cleanup = state.retention_cleanup_status().await;
     json_response(
         200,
         &json!({
@@ -706,6 +707,16 @@ pub(crate) async fn status(State(state): State<GatewayState>, request: Request) 
             "allow_anonymous_localhost": state.inner.config.security.allow_anonymous_localhost,
             "request_body_limit_bytes": state.inner.config.server.request_body_limit_bytes,
             "logging_retention_days": state.inner.config.logging.retention_days,
+            "retention_cleanup": {
+                "enabled": retention_cleanup.enabled,
+                "interval_secs": retention_cleanup.interval_secs,
+                "retention_days": retention_cleanup.retention_days,
+                "run_on_start": retention_cleanup.run_on_start,
+                "last_run_at": retention_cleanup.last_run_at,
+                "last_run_retention_days": retention_cleanup.last_run_retention_days,
+                "last_deleted": retention_cleanup.last_deleted,
+                "last_error": retention_cleanup.last_error,
+            },
             "admin_token_configured": true,
         }),
     )
@@ -1741,6 +1752,7 @@ pub(crate) async fn prune(State(state): State<GatewayState>, request: Request) -
     let app = app(&state);
     match app.prune_observability(days).await {
         Ok(stats) => {
+            state.record_retention_cleanup(days, Ok(stats)).await;
             write_audit(
                 &state,
                 client_ip.as_deref(),
@@ -1760,7 +1772,12 @@ pub(crate) async fn prune(State(state): State<GatewayState>, request: Request) -
                 }),
             )
         }
-        Err(err) => app_failure(err).into_response(),
+        Err(err) => {
+            state
+                .record_retention_cleanup(days, Err(err.to_string()))
+                .await;
+            app_failure(err).into_response()
+        }
     }
 }
 
