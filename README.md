@@ -37,7 +37,7 @@ A local-first, cross-platform model API gateway and centralized model manager wr
 - **Responses 适配**：将 `input`、`instructions`、函数工具与模型参数转换为现有 Chat/Anthropic 路由请求，并将结果转换为 Responses envelope/event；不支持的字段会返回带字段名的 400
 - **Gemini 适配**：原生 `generateContent`/`streamGenerateContent`、文本/多轮消息、system instruction、函数声明、usage metadata 和上游错误映射；模型同步读取 Gemini `models` API 并保存为 `<provider>/<model>` 规范 ID
 - **内嵌管理 Web UI（M4 管理闭环）**：仪表盘、首次向导、Provider 测试/同步/启停、凭据添加/删除与优先级/启停/过期编辑、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 限额/预算/过期编辑与吊销、用量/日志/审计、控制面导出/导入、观测数据清理、运行配置摘要；静态资源直接嵌入 Rust 二进制
-- **内嵌 Playground（M5 第一切片）**：当前 tab 的客户端 API Key、`/v1/models` 模型选择、Chat Completions/Responses/Anthropic Messages 非流式与基本 SSE 流式请求、工具定义与调用参数、请求 JSON 预览、usage/耗时与鉴权/限流/unsupported 错误提示
+- **内嵌 Playground（M5 第一切片）**：当前 tab 的客户端 API Key、`/v1/models` 模型选择、Chat Completions/Responses/Anthropic Messages 非流式与基本 SSE 流式请求、Images generations/edits/variations、Audio transcriptions/speech、工具定义与调用参数、请求预览、usage/耗时与鉴权/限流/unsupported 错误提示
 - **可观测性**：管理 API 变更写入审计日志；`/metrics` 可选导出 Prometheus 指标；请求日志、用量与 Responses 状态支持查询和按保留天数清理；后台清理任务默认关闭，启用后不会清理审计日志
 
 内置模型目录版本为 `builtin-1`，随二进制发布，不访问在线价格服务。它覆盖常见 OpenAI、Anthropic、Gemini 模型族以及严格按已知部署名匹配的 Azure OpenAI 条目；价格字段的单位是货币单位/百万 Token，当前目录只为少数明确价格写入 USD，其他条目标记为未知。目录应用只更新 `discovered`/`builtin` 模型，保留 `manual` 模型的全部修改。Azure deployment 名称通常是租户自定义值，未精确匹配目录时不会套用 OpenAI 价格或能力。
@@ -412,7 +412,7 @@ retention_cleanup_on_start = false
 
 UI 使用 `x-admin-token` 调用既有 Admin API。首次初始化请运行 `openresponsor init` 并保存一次性输出的 token；如果数据库中还没有 admin token，UI 会显示初始化提示。token 只保留在当前浏览器 tab 的 session storage，不写入源码，也不会由 Gateway 写入日志。Settings 页面显示有效监听、Web、metrics、匿名 localhost、请求体上限、日志保留期、后台清理启用状态、最近运行时间、删除计数、最近错误和 token 已配置状态，但不会显示 token 哈希。
 
-Playground 页面使用独立的客户端 API Key，不会复用或发送 admin token。输入的客户端 Key 只保存在当前 tab 的 `sessionStorage`（`openresponsor.playgroundApiKey`），可用 Clear 按钮立即清除；prompt、工具定义和响应只保留在当前页面内存中。页面通过同源的 `GET /v1/models` 加载可用模型，并支持 `POST /v1/chat/completions`、`POST /v1/responses` 与 `POST /v1/messages` 的非流式和基本 SSE 流式请求，显示耗时、usage、401/429/unsupported 错误、增量文本和工具调用参数。Tools 输入接受简化的 `name`/`description`/`parameters` JSON 数组，也接受 OpenAI function 或 Anthropic `input_schema` 形状；请求 JSON 预览只显示 body，默认收起且永远不包含客户端 Key。图像和音频仍不在 Playground 页面中，协议能力可直接使用对应 HTTP API。
+Playground 页面使用独立的客户端 API Key，不会复用或发送 admin token。输入的客户端 Key 只保存在当前 tab 的 `sessionStorage`（`openresponsor.playgroundApiKey`），可用 Clear 按钮立即清除；prompt、工具定义、文件和响应只保留在当前页面内存中。Text、Images 和 Audio 三个 tab 复用同一个 client key，并通过同源 API 调用现有 `/v1` 端点。Images 支持 generations、edits、variations，使用 File input 和 FormData；Base64 图片默认以 data URL 预览，并提供复制和下载。Audio 支持 transcriptions 的文件、language、prompt、response_format，以及 speech 的 input、voice、response_format、speed；转写结果显示文本或 JSON，speech 结果提供播放器和下载。multipart 预览只显示字段与文件名/大小/type，不包含二进制；浏览器会先检查常见文件类型和单文件/图片+mask 的 10 MiB 默认限制，服务端较低的配置仍会返回明确的 413。
 
 ### 数据目录布局
 

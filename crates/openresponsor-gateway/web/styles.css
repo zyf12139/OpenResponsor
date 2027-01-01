@@ -108,6 +108,9 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); box-sha
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .form-grid .wide { grid-column: 1 / -1; }
 .playground-key-form { align-items: end; }
+.playground-tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+.playground-tab.active { border-color: var(--accent); background: #eef2ff; color: var(--accent-dark); }
+.nested-form-grid { gap: 14px; }
 .playground-key-field { flex: 1; min-width: 220px; }
 .playground-key-field input { max-width: 460px; }
 .playground-stream-toggle { display: flex; align-items: center; gap: 8px; align-self: end; min-height: 42px; }
@@ -119,6 +122,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); box-sha
 .playground-preview { margin-top: 18px; border-top: 1px solid #edf0f6; padding-top: 14px; }
 .playground-preview summary { cursor: pointer; color: var(--accent); font-size: 12px; font-weight: 700; }
 .playground-json-preview { max-height: 360px; margin: 12px 0 0; padding: 14px; overflow: auto; border-radius: 9px; background: var(--soft); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; }
+.playground-media-output { min-height: 160px; display: grid; gap: 16px; align-content: start; color: var(--muted); line-height: 1.5; }
+.playground-media-item { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--soft); }
+.playground-media-item img { max-width: min(100%, 640px); max-height: 480px; border-radius: 8px; background: #111a2c; object-fit: contain; }
+.playground-media-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.playground-media-actions a, .playground-media-actions button { font-size: 12px; }
 .table-card { padding: 0; overflow: hidden; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { padding: 13px 16px; border-bottom: 1px solid #edf0f6; text-align: left; vertical-align: top; }

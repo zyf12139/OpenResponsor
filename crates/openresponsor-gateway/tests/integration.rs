@@ -3150,6 +3150,10 @@ async fn embedded_web_ui_is_served_and_can_be_disabled() {
     assert!(index.contains("value=\"anthropic\""));
     assert!(index.contains("id=\"playground-tools\""));
     assert!(index.contains("id=\"playground-request-preview\""));
+    assert!(index.contains("data-playground-tab=\"images\""));
+    assert!(index.contains("data-playground-tab=\"audio\""));
+    assert!(index.contains("id=\"playground-images-form\""));
+    assert!(index.contains("id=\"playground-audio-form\""));
     assert!(!index.contains("admin-secret"));
 
     let response = client
@@ -3165,6 +3169,12 @@ async fn embedded_web_ui_is_served_and_can_be_disabled() {
     assert!(app.contains("/v1/responses"));
     assert!(app.contains("/v1/messages"));
     assert!(app.contains("content_block_delta"));
+    assert!(app.contains("/v1/images/generations"));
+    assert!(app.contains("/v1/images/edits"));
+    assert!(app.contains("/v1/images/variations"));
+    assert!(app.contains("/v1/audio/transcriptions"));
+    assert!(app.contains("/v1/audio/speech"));
+    assert!(app.contains("PLAYGROUND_MAX_UPLOAD_BYTES"));
 
     harness.shutdown().await;
 

@@ -119,7 +119,13 @@
               </form>
               <p class="form-message" id="playground-key-message" role="status"></p>
             </div>
-            <div class="card form-card">
+            <div class="playground-tabs" role="tablist" aria-label="Playground protocol">
+              <button class="button secondary playground-tab active" type="button" data-playground-tab="text">Text</button>
+              <button class="button secondary playground-tab" type="button" data-playground-tab="images">Images</button>
+              <button class="button secondary playground-tab" type="button" data-playground-tab="audio">Audio</button>
+            </div>
+            <div id="playground-text-panel" data-playground-panel="text">
+              <div class="card form-card">
               <h3>Request</h3>
               <form class="form-grid" id="playground-form">
                 <label><span>Protocol</span><select id="playground-protocol" name="protocol"><option value="chat">OpenAI Chat Completions</option><option value="responses">OpenAI Responses</option><option value="anthropic">Anthropic Messages</option></select></label>
@@ -138,14 +144,72 @@
                 <summary>Request JSON preview (client key omitted)</summary>
                 <pre class="playground-json-preview" id="playground-request-preview">{}</pre>
               </details>
-            </div>
-            <div class="card playground-result-card">
-              <div class="card-heading">
-                <div><p class="eyebrow">Result</p><h3 id="playground-result-heading">No request yet</h3></div>
-                <div class="playground-meta"><span id="playground-status">—</span><span id="playground-duration">—</span></div>
               </div>
-              <pre class="playground-output" id="playground-output" aria-live="polite">Enter a client API key and send a request to see the gateway response.</pre>
-              <div class="playground-usage" id="playground-usage"></div>
+              <div class="card playground-result-card">
+                <div class="card-heading">
+                  <div><p class="eyebrow">Result</p><h3 id="playground-result-heading">No request yet</h3></div>
+                  <div class="playground-meta"><span id="playground-status">—</span><span id="playground-duration">—</span></div>
+                </div>
+                <pre class="playground-output" id="playground-output" aria-live="polite">Enter a client API key and send a request to see the gateway response.</pre>
+                <div class="playground-usage" id="playground-usage"></div>
+              </div>
+            </div>
+            <div id="playground-images-panel" data-playground-panel="images" hidden>
+              <div class="card form-card">
+                <h3>Image request</h3>
+                <form class="form-grid" id="playground-images-form">
+                  <label><span>Operation</span><select id="playground-images-operation" name="operation"><option value="generations">Generations</option><option value="edits">Edits</option><option value="variations">Variations</option></select></label>
+                  <label><span>Model</span><select id="playground-images-model" name="model"><option value="">Enter a client API key to load models</option></select></label>
+                  <label class="wide"><span>Prompt</span><textarea id="playground-images-prompt" name="prompt" rows="4" placeholder="Required for generations and edits"></textarea></label>
+                  <label id="playground-images-image-field" class="wide"><span>Image</span><input id="playground-images-image" name="image" type="file" accept="image/png,image/jpeg,image/webp,image/avif" /></label>
+                  <label id="playground-images-mask-field" class="wide"><span>Mask (optional edit input)</span><input id="playground-images-mask" name="mask" type="file" accept="image/png,image/jpeg,image/webp,image/avif" /></label>
+                  <label><span>Count</span><input id="playground-images-n" name="n" type="number" min="1" max="10" step="1" value="1" /></label>
+                  <label><span>Size</span><select id="playground-images-size" name="size"><option value="1024x1024">1024x1024</option><option value="512x512">512x512</option><option value="256x256">256x256</option><option value="1792x1024">1792x1024</option><option value="1024x1792">1024x1792</option></select></label>
+                  <label id="playground-images-quality-field"><span>Quality</span><select id="playground-images-quality" name="quality"><option value="standard">Standard</option><option value="hd">HD</option></select></label>
+                  <label id="playground-images-style-field"><span>Style</span><select id="playground-images-style" name="style"><option value="vivid">Vivid</option><option value="natural">Natural</option></select></label>
+                  <label><span>Response format</span><select id="playground-images-response-format" name="response_format"><option value="url">URL</option><option value="b64_json">Base64 JSON</option></select></label>
+                  <label><span>User (optional)</span><input id="playground-images-user" name="user" /></label>
+                  <div class="wide form-actions"><button class="button primary" type="submit">Send image request</button><button class="button secondary" type="button" id="playground-images-clear">Clear result</button><span class="form-message" id="playground-images-message" role="status"></span></div>
+                </form>
+                <details class="playground-preview">
+                  <summary>Image request preview (key and binary omitted)</summary>
+                  <pre class="playground-json-preview" id="playground-images-preview">{}</pre>
+                </details>
+              </div>
+              <div class="card playground-result-card">
+                <div class="card-heading"><div><p class="eyebrow">Image result</p><h3 id="playground-images-result-heading">No request yet</h3></div><div class="playground-meta"><span id="playground-images-status">—</span><span id="playground-images-duration">—</span></div></div>
+                <div class="playground-media-output" id="playground-images-output" aria-live="polite">Choose an image operation and send a request.</div>
+              </div>
+            </div>
+            <div id="playground-audio-panel" data-playground-panel="audio" hidden>
+              <div class="card form-card">
+                <h3>Audio request</h3>
+                <form class="form-grid" id="playground-audio-form">
+                  <label><span>Operation</span><select id="playground-audio-operation" name="operation"><option value="transcriptions">Transcriptions</option><option value="speech">Speech</option></select></label>
+                  <label><span>Model</span><select id="playground-audio-model" name="model"><option value="">Enter a client API key to load models</option></select></label>
+                  <div id="playground-audio-transcription-fields" class="wide form-grid nested-form-grid">
+                    <label class="wide"><span>Audio file</span><input id="playground-audio-file" name="file" type="file" accept="audio/*,.mp3,.mp4,.mpeg,.mpga,.m4a,.wav,.webm" /></label>
+                    <label><span>Language (optional)</span><input id="playground-audio-language" name="language" placeholder="en" /></label>
+                    <label><span>Response format</span><select id="playground-audio-transcription-format" name="response_format"><option value="json">JSON</option><option value="text">Text</option><option value="verbose_json">Verbose JSON</option><option value="srt">SRT</option><option value="vtt">VTT</option></select></label>
+                    <label class="wide"><span>Prompt (optional)</span><textarea id="playground-audio-prompt" name="prompt" rows="3"></textarea></label>
+                  </div>
+                  <div id="playground-audio-speech-fields" class="wide form-grid nested-form-grid" hidden>
+                    <label class="wide"><span>Input</span><textarea id="playground-audio-speech-input" name="input" rows="4" placeholder="Text to synthesize"></textarea></label>
+                    <label><span>Voice</span><input id="playground-audio-voice" name="voice" value="alloy" /></label>
+                    <label><span>Response format</span><select id="playground-audio-speech-format" name="speech_response_format"><option value="mp3">MP3</option><option value="opus">Opus</option><option value="aac">AAC</option><option value="flac">FLAC</option><option value="wav">WAV</option><option value="pcm">PCM</option></select></label>
+                    <label><span>Speed</span><input id="playground-audio-speed" name="speed" type="number" min="0.25" max="4" step="0.05" value="1" /></label>
+                  </div>
+                  <div class="wide form-actions"><button class="button primary" type="submit">Send audio request</button><button class="button secondary" type="button" id="playground-audio-clear">Clear result</button><span class="form-message" id="playground-audio-message" role="status"></span></div>
+                </form>
+                <details class="playground-preview">
+                  <summary>Audio request preview (key and binary omitted)</summary>
+                  <pre class="playground-json-preview" id="playground-audio-preview">{}</pre>
+                </details>
+              </div>
+              <div class="card playground-result-card">
+                <div class="card-heading"><div><p class="eyebrow">Audio result</p><h3 id="playground-audio-result-heading">No request yet</h3></div><div class="playground-meta"><span id="playground-audio-status">—</span><span id="playground-audio-duration">—</span></div></div>
+                <div class="playground-media-output" id="playground-audio-output" aria-live="polite">Choose transcription or speech and send a request.</div>
+              </div>
             </div>
           </section>
 

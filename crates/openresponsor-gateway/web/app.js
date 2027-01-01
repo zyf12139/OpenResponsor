@@ -3,6 +3,9 @@
 
   const TOKEN_STORAGE_KEY = "openresponsor.adminToken";
   const PLAYGROUND_KEY_STORAGE_KEY = "openresponsor.playgroundApiKey";
+  const PLAYGROUND_MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+  const IMAGE_UPLOAD_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/avif"]);
+  const AUDIO_UPLOAD_EXTENSIONS = [".mp3", ".mp4", ".mpeg", ".mpga", ".m4a", ".wav", ".webm"];
   const views = {
     dashboard: ["Dashboard", "A live view of your gateway control plane."],
     playground: ["Playground", "Send a client request through the gateway from this browser tab."],
@@ -24,6 +27,7 @@
     keys: [],
     playgroundModels: [],
     playgroundRequestController: null,
+    playgroundAudioObjectUrl: null,
     modalSubmit: null,
   };
 
@@ -400,6 +404,7 @@
     const detail = body?.error?.message || body?.message || body?.error || "";
     const suffix = typeof detail === "string" ? detail : "";
     if (status === 401) return `401 Unauthorized${suffix ? `: ${suffix}` : ""}`;
+    if (status === 413) return `413 Payload too large${suffix ? `: ${suffix}` : ""}`;
     if (status === 429) return `429 Rate limited${suffix ? `: ${suffix}` : ""}`;
     if (status === 400 && /unsupported/i.test(suffix)) return `Unsupported request: ${suffix}`;
     return suffix || `Request failed (${status})`;
@@ -434,6 +439,20 @@
       throw error;
     }
     return body;
+  }
+
+  async function fetchPlaygroundResponse(path, options = {}) {
+    const response = await fetch(path, {
+      ...options,
+      headers: new Headers(options.headers || playgroundHeaders(options.body instanceof FormData)),
+    });
+    if (!response.ok) {
+      const body = await readResponseBody(response);
+      const error = new Error(playgroundErrorMessage(response.status, body));
+      error.status = response.status;
+      throw error;
+    }
+    return response;
   }
 
   function textFromContent(content) {
@@ -624,6 +643,424 @@
     }
   }
 
+  function setPlaygroundTab(tab) {
+    $$(".playground-tab").forEach((button) => button.classList.toggle("active", button.dataset.playgroundTab === tab));
+    $$("[data-playground-panel]").forEach((panel) => {
+      panel.hidden = panel.dataset.playgroundPanel !== tab;
+    });
+    if (tab === "images") updateImageOperation();
+    if (tab === "audio") updateAudioOperation();
+  }
+
+  function fileMetadata(file) {
+    return file ? { name: file.name, size: file.size, type: file.type || "unknown" } : null;
+  }
+
+  function validatePlaygroundFile(file, kind, required) {
+    if (!file) {
+      if (required) throw new Error(`${kind === "image" ? "Image" : "Audio"} file is required.`);
+      return null;
+    }
+    if (!file.size) throw new Error(`${kind === "image" ? "Image" : "Audio"} file must not be empty.`);
+    if (file.size > PLAYGROUND_MAX_UPLOAD_BYTES) {
+      throw new Error(`${kind === "image" ? "Image" : "Audio"} file exceeds the 10 MiB browser limit.`);
+    }
+    const type = String(file.type || "").toLowerCase();
+    const name = String(file.name || "").toLowerCase();
+    if (kind === "image") {
+      const validType = type ? IMAGE_UPLOAD_TYPES.has(type) : [".png", ".jpg", ".jpeg", ".webp", ".avif"].some((suffix) => name.endsWith(suffix));
+      if (!validType) throw new Error("Image must be PNG, JPEG, WebP, or AVIF.");
+    } else {
+      const validExtension = AUDIO_UPLOAD_EXTENSIONS.some((suffix) => name.endsWith(suffix));
+      const validType = type.startsWith("audio/") || type === "video/mp4" || type === "application/octet-stream";
+      if (!validType && !validExtension) throw new Error("Choose a supported audio file.");
+    }
+    return file;
+  }
+
+  function imagePreviewData(form) {
+    const operation = String(form.get("operation") || "generations");
+    const fields = {
+      model: String(form.get("model") || "").trim(),
+      n: String(form.get("n") || "1"),
+      size: String(form.get("size") || ""),
+      response_format: String(form.get("response_format") || ""),
+    };
+    const prompt = String(form.get("prompt") || "").trim();
+    const user = String(form.get("user") || "").trim();
+    if (prompt && operation !== "variations") fields.prompt = prompt;
+    if (user) fields.user = user;
+    if (operation === "generations") {
+      fields.quality = String(form.get("quality") || "");
+      fields.style = String(form.get("style") || "");
+    }
+    return {
+      operation,
+      fields,
+      files: {
+        image: fileMetadata($("#playground-images-image").files[0]),
+        mask: operation === "edits" ? fileMetadata($("#playground-images-mask").files[0]) : null,
+      },
+    };
+  }
+
+  function updateImagePreview() {
+    const preview = $("#playground-images-preview");
+    try {
+      preview.textContent = JSON.stringify(imagePreviewData(new FormData($("#playground-images-form"))), null, 2);
+    } catch (error) {
+      preview.textContent = `Invalid image request preview: ${error.message}`;
+    }
+  }
+
+  function updateImageOperation() {
+    const operation = $("#playground-images-operation").value;
+    $("#playground-images-image-field").hidden = operation === "generations";
+    $("#playground-images-mask-field").hidden = operation !== "edits";
+    $("#playground-images-quality-field").hidden = operation !== "generations";
+    $("#playground-images-style-field").hidden = operation !== "generations";
+    $("#playground-images-prompt").placeholder = operation === "variations"
+      ? "Not used for variations"
+      : "Required for generations and edits";
+    updateImagePreview();
+  }
+
+  function buildImageRequest(form) {
+    const operation = String(form.get("operation") || "generations");
+    const model = String(form.get("model") || "").trim();
+    if (!model) throw new Error("Choose an image model first.");
+    const n = optionalNumber(form.get("n"), true) ?? 1;
+    if (n < 1 || n > 10) throw new Error("Image count must be between 1 and 10.");
+    const size = String(form.get("size") || "").trim();
+    const responseFormat = String(form.get("response_format") || "url");
+    const user = String(form.get("user") || "").trim();
+    const fields = { model, n, size, response_format: responseFormat };
+    if (user) fields.user = user;
+    if (operation === "generations") {
+      const prompt = String(form.get("prompt") || "").trim();
+      if (!prompt) throw new Error("A prompt is required for image generations.");
+      fields.prompt = prompt;
+      fields.quality = String(form.get("quality") || "standard");
+      fields.style = String(form.get("style") || "vivid");
+      return { endpoint: "/v1/images/generations", kind: "json", body: fields };
+    }
+    const image = validatePlaygroundFile($("#playground-images-image").files[0], "image", true);
+    const prompt = String(form.get("prompt") || "").trim();
+    if (operation === "edits" && !prompt) throw new Error("A prompt is required for image edits.");
+    const mask = operation === "edits"
+      ? validatePlaygroundFile($("#playground-images-mask").files[0], "image", false)
+      : null;
+    if (mask && image.size + mask.size > PLAYGROUND_MAX_UPLOAD_BYTES) {
+      throw new Error("Image and mask together exceed the 10 MiB browser limit.");
+    }
+    if (operation === "edits" && mask && mask.type && !IMAGE_UPLOAD_TYPES.has(mask.type.toLowerCase())) {
+      throw new Error("Mask must be PNG, JPEG, WebP, or AVIF.");
+    }
+    if (operation !== "edits" && operation !== "variations") throw new Error("Choose a supported image operation.");
+    if (operation === "edits") fields.prompt = prompt;
+    const body = new FormData();
+    Object.entries(fields).forEach(([key, value]) => body.append(key, String(value)));
+    body.append("image", image, image.name);
+    if (mask) body.append("mask", mask, mask.name);
+    return {
+      endpoint: operation === "edits" ? "/v1/images/edits" : "/v1/images/variations",
+      kind: "multipart",
+      body,
+    };
+  }
+
+  function safeMediaUrl(value) {
+    if (typeof value !== "string" || !value) return null;
+    if (/^data:image\/(?:png|jpeg|webp|avif);base64,/i.test(value)) return value;
+    try {
+      const url = new URL(value, window.location.href);
+      return ["http:", "https:"].includes(url.protocol) ? url.toString() : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function addMediaActions(container, url, filename) {
+    const actions = document.createElement("div");
+    actions.className = "playground-media-actions";
+    const copy = document.createElement("button");
+    copy.className = "button secondary";
+    copy.type = "button";
+    copy.textContent = "Copy URL/data";
+    copy.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(url);
+        toast("Media reference copied");
+      } catch (_) {
+        toast("Copy failed; use the download link");
+      }
+    });
+    const download = document.createElement("a");
+    download.className = "button secondary";
+    download.href = url;
+    download.download = filename;
+    download.textContent = "Download";
+    actions.append(copy, download);
+    container.append(actions);
+  }
+
+  function renderImageResult(body) {
+    const output = $("#playground-images-output");
+    output.replaceChildren();
+    const items = Array.isArray(body?.data) ? body.data : [];
+    if (body?.revised_prompt) {
+      const revised = document.createElement("p");
+      revised.textContent = `Revised prompt: ${body.revised_prompt}`;
+      output.append(revised);
+    }
+    if (!items.length) {
+      output.textContent = "The image response did not contain data.";
+      return;
+    }
+    items.forEach((item, index) => {
+      const card = document.createElement("div");
+      card.className = "playground-media-item";
+      const raw = item?.b64_json || item?.url;
+      const url = item?.b64_json
+        ? (String(raw).startsWith("data:") ? raw : `data:image/png;base64,${raw}`)
+        : safeMediaUrl(raw);
+      if (url) {
+        const image = document.createElement("img");
+        image.src = url;
+        image.alt = `Generated image ${index + 1}`;
+        image.loading = "lazy";
+        card.append(image);
+        addMediaActions(card, url, `openresponsor-image-${index + 1}.png`);
+      } else {
+        const message = document.createElement("p");
+        message.textContent = raw ? "The returned media URL was not safe to preview." : "Image item has no url or b64_json.";
+        card.append(message);
+      }
+      output.append(card);
+    });
+  }
+
+  function clearImageResult() {
+    $("#playground-images-output").textContent = "Choose an image operation and send a request.";
+    $("#playground-images-result-heading").textContent = "No request yet";
+    $("#playground-images-status").textContent = "—";
+    $("#playground-images-duration").textContent = "—";
+    setMessage("playground-images-message", "Image result cleared.", "success");
+  }
+
+  async function sendImageRequest(event) {
+    event.preventDefault();
+    if (!state.playgroundKey) {
+      setMessage("playground-images-message", "Enter a client API key first.", "error");
+      return;
+    }
+    let request;
+    try {
+      request = buildImageRequest(new FormData(event.currentTarget));
+    } catch (error) {
+      setMessage("playground-images-message", error.message, "error");
+      return;
+    }
+    if (state.playgroundRequestController) state.playgroundRequestController.abort();
+    const controller = new AbortController();
+    state.playgroundRequestController = controller;
+    const started = performance.now();
+    const operation = $("#playground-images-operation").value;
+    $("#playground-images-result-heading").textContent = `Image ${operation} request`;
+    $("#playground-images-status").textContent = "In progress";
+    $("#playground-images-duration").textContent = "—";
+    setMessage("playground-images-message", "Sending...");
+    $("#playground-images-output").textContent = "Waiting for image response...";
+    try {
+      const response = await fetchPlaygroundResponse(request.endpoint, {
+        method: "POST",
+        headers: playgroundHeaders(request.kind === "json"),
+        body: request.body,
+        signal: controller.signal,
+      });
+      const body = await readResponseBody(response);
+      renderImageResult(body);
+      $("#playground-images-status").textContent = "Completed";
+      setMessage("playground-images-message", "Image request completed.", "success");
+    } catch (error) {
+      $("#playground-images-status").textContent = error.name === "AbortError" ? "Cancelled" : (error.status ? `Error ${error.status}` : "Error");
+      setMessage("playground-images-message", error.name === "AbortError" ? "Image request cancelled." : error.message, "error");
+      $("#playground-images-output").textContent = error.message;
+    } finally {
+      $("#playground-images-duration").textContent = `${formatNumber(Math.max(0, Math.round(performance.now() - started)))} ms`;
+      if (state.playgroundRequestController === controller) state.playgroundRequestController = null;
+    }
+  }
+
+  function audioPreviewData(form) {
+    const operation = String(form.get("operation") || "transcriptions");
+    const fields = { model: String(form.get("model") || "").trim() };
+    const file = $("#playground-audio-file").files[0];
+    if (operation === "transcriptions") {
+      fields.language = String(form.get("language") || "").trim();
+      fields.prompt = String(form.get("prompt") || "");
+      fields.response_format = String(form.get("response_format") || "");
+      return { operation, fields, file: fileMetadata(file) };
+    }
+    fields.input = String(form.get("input") || "");
+    fields.voice = String(form.get("voice") || "");
+    fields.response_format = String(form.get("speech_response_format") || "");
+    fields.speed = String(form.get("speed") || "");
+    return { operation, fields };
+  }
+
+  function updateAudioPreview() {
+    const preview = $("#playground-audio-preview");
+    try {
+      preview.textContent = JSON.stringify(audioPreviewData(new FormData($("#playground-audio-form"))), null, 2);
+    } catch (error) {
+      preview.textContent = `Invalid audio request preview: ${error.message}`;
+    }
+  }
+
+  function updateAudioOperation() {
+    const speech = $("#playground-audio-operation").value === "speech";
+    $("#playground-audio-transcription-fields").hidden = speech;
+    $("#playground-audio-speech-fields").hidden = !speech;
+    updateAudioPreview();
+  }
+
+  function buildAudioRequest(form) {
+    const operation = String(form.get("operation") || "transcriptions");
+    const model = String(form.get("model") || "").trim();
+    if (!model) throw new Error("Choose an audio model first.");
+    if (operation === "transcriptions") {
+      const file = validatePlaygroundFile($("#playground-audio-file").files[0], "audio", true);
+      const responseFormat = String(form.get("response_format") || "json");
+      const body = new FormData();
+      body.append("file", file, file.name);
+      body.append("model", model);
+      ["language", "prompt"].forEach((field) => {
+        const value = String(form.get(field) || "");
+        if (value.trim()) body.append(field, value);
+      });
+      body.append("response_format", responseFormat);
+      return { endpoint: "/v1/audio/transcriptions", kind: "multipart", body };
+    }
+    if (operation !== "speech") throw new Error("Choose a supported audio operation.");
+    const input = String(form.get("input") || "").trim();
+    if (!input) throw new Error("Speech input is required.");
+    const speed = optionalNumber(form.get("speed")) ?? 1;
+    if (speed < 0.25 || speed > 4) throw new Error("Speech speed must be between 0.25 and 4.");
+    return {
+      endpoint: "/v1/audio/speech",
+      kind: "json",
+      body: {
+        model,
+        input,
+        voice: String(form.get("voice") || "alloy").trim() || "alloy",
+        response_format: String(form.get("speech_response_format") || "mp3"),
+        speed,
+      },
+    };
+  }
+
+  function renderAudioText(text, isJson) {
+    const output = $("#playground-audio-output");
+    output.replaceChildren();
+    const pre = document.createElement("pre");
+    pre.className = "playground-output";
+    pre.textContent = isJson ? JSON.stringify(text, null, 2) : text;
+    output.append(pre);
+  }
+
+  function renderAudioSpeech(blob, contentType) {
+    if (state.playgroundAudioObjectUrl) URL.revokeObjectURL(state.playgroundAudioObjectUrl);
+    state.playgroundAudioObjectUrl = URL.createObjectURL(blob);
+    const output = $("#playground-audio-output");
+    output.replaceChildren();
+    const audio = document.createElement("audio");
+    audio.controls = true;
+    audio.src = state.playgroundAudioObjectUrl;
+    audio.preload = "metadata";
+    const details = document.createElement("p");
+    details.textContent = `${formatNumber(blob.size)} bytes · ${contentType || blob.type || "audio/octet-stream"}`;
+    const actions = document.createElement("div");
+    actions.className = "playground-media-actions";
+    const download = document.createElement("a");
+    download.className = "button secondary";
+    download.href = state.playgroundAudioObjectUrl;
+    download.download = "openresponsor-speech";
+    download.textContent = "Download audio";
+    actions.append(download);
+    output.append(audio, details, actions);
+  }
+
+  function clearAudioResult() {
+    if (state.playgroundAudioObjectUrl) {
+      URL.revokeObjectURL(state.playgroundAudioObjectUrl);
+      state.playgroundAudioObjectUrl = null;
+    }
+    $("#playground-audio-output").textContent = "Choose transcription or speech and send a request.";
+    $("#playground-audio-result-heading").textContent = "No request yet";
+    $("#playground-audio-status").textContent = "—";
+    $("#playground-audio-duration").textContent = "—";
+    setMessage("playground-audio-message", "Audio result cleared.", "success");
+  }
+
+  async function sendAudioRequest(event) {
+    event.preventDefault();
+    if (!state.playgroundKey) {
+      setMessage("playground-audio-message", "Enter a client API key first.", "error");
+      return;
+    }
+    let request;
+    try {
+      request = buildAudioRequest(new FormData(event.currentTarget));
+    } catch (error) {
+      setMessage("playground-audio-message", error.message, "error");
+      return;
+    }
+    if (state.playgroundRequestController) state.playgroundRequestController.abort();
+    const controller = new AbortController();
+    state.playgroundRequestController = controller;
+    const started = performance.now();
+    const operation = $("#playground-audio-operation").value;
+    $("#playground-audio-result-heading").textContent = `Audio ${operation} request`;
+    $("#playground-audio-status").textContent = "In progress";
+    $("#playground-audio-duration").textContent = "—";
+    setMessage("playground-audio-message", "Sending...");
+    $("#playground-audio-output").textContent = "Waiting for audio response...";
+    try {
+      const response = await fetchPlaygroundResponse(request.endpoint, {
+        method: "POST",
+        headers: playgroundHeaders(request.kind === "json"),
+        body: request.kind === "json" ? JSON.stringify(request.body) : request.body,
+        signal: controller.signal,
+      });
+      if (operation === "speech") {
+        const blob = await response.blob();
+        renderAudioSpeech(blob, response.headers.get("content-type"));
+      } else {
+        const contentType = response.headers.get("content-type") || "";
+        const text = await response.text();
+        let parsed = null;
+        if (contentType.includes("json") || text.trim().startsWith("{")) {
+          try {
+            parsed = JSON.parse(text);
+          } catch (_) {
+            parsed = null;
+          }
+        }
+        renderAudioText(parsed ?? text, Boolean(parsed));
+      }
+      $("#playground-audio-status").textContent = "Completed";
+      setMessage("playground-audio-message", "Audio request completed.", "success");
+    } catch (error) {
+      $("#playground-audio-status").textContent = error.name === "AbortError" ? "Cancelled" : (error.status ? `Error ${error.status}` : "Error");
+      setMessage("playground-audio-message", error.name === "AbortError" ? "Audio request cancelled." : error.message, "error");
+      $("#playground-audio-output").textContent = error.message;
+    } finally {
+      $("#playground-audio-duration").textContent = `${formatNumber(Math.max(0, Math.round(performance.now() - started)))} ms`;
+      if (state.playgroundRequestController === controller) state.playgroundRequestController = null;
+    }
+  }
+
   function playgroundUsageText(usage) {
     if (!usage || typeof usage !== "object") return "";
     const input = usage.input_tokens ?? usage.prompt_tokens;
@@ -643,23 +1080,26 @@
   }
 
   function renderPlaygroundModels() {
-    const select = $("#playground-model");
-    const previous = select.value;
-    select.replaceChildren();
-    if (!state.playgroundModels.length) {
-      const option = document.createElement("option");
-      option.value = "";
-      option.textContent = state.playgroundKey ? "No enabled models available" : "Enter a client API key to load models";
-      select.append(option);
-      return;
-    }
-    state.playgroundModels.forEach((model) => {
-      const option = document.createElement("option");
-      option.value = model.id;
-      option.textContent = model.display_name ? `${model.display_name} (${model.id})` : model.id;
-      select.append(option);
+    ["playground-model", "playground-images-model", "playground-audio-model"].forEach((id) => {
+      const select = $(`#${id}`);
+      if (!select) return;
+      const previous = select.value;
+      select.replaceChildren();
+      if (!state.playgroundModels.length) {
+        const option = document.createElement("option");
+        option.value = "";
+        option.textContent = state.playgroundKey ? "No enabled models available" : "Enter a client API key to load models";
+        select.append(option);
+        return;
+      }
+      state.playgroundModels.forEach((model) => {
+        const option = document.createElement("option");
+        option.value = model.id;
+        option.textContent = model.display_name ? `${model.display_name} (${model.id})` : model.id;
+        select.append(option);
+      });
+      if (state.playgroundModels.some((model) => model.id === previous)) select.value = previous;
     });
-    if (state.playgroundModels.some((model) => model.id === previous)) select.value = previous;
   }
 
   async function loadPlaygroundModels() {
@@ -706,11 +1146,18 @@
   function clearPlaygroundKey() {
     if (state.playgroundRequestController) state.playgroundRequestController.abort();
     state.playgroundRequestController = null;
+    clearImageResult();
+    clearAudioResult();
     state.playgroundKey = "";
     sessionStorage.removeItem(PLAYGROUND_KEY_STORAGE_KEY);
     $("#playground-api-key").value = "";
     $("#playground-system").value = "";
     $("#playground-prompt").value = "";
+    $("#playground-tools").value = "";
+    $("#playground-images-form").reset();
+    $("#playground-audio-form").reset();
+    updateImageOperation();
+    updateAudioOperation();
     state.playgroundModels = [];
     renderPlaygroundModels();
     setPlaygroundOutput("Enter a client API key and send a request to see the gateway response.");
@@ -1437,6 +1884,17 @@
     $("#playground-tool-choice").addEventListener("change", updatePlaygroundProtocol);
     $("#playground-form").addEventListener("input", updatePlaygroundPreview);
     $("#playground-form").addEventListener("change", updatePlaygroundPreview);
+    $$(".playground-tab").forEach((button) => button.addEventListener("click", () => setPlaygroundTab(button.dataset.playgroundTab)));
+    $("#playground-images-form").addEventListener("submit", sendImageRequest);
+    $("#playground-images-operation").addEventListener("change", updateImageOperation);
+    $("#playground-images-form").addEventListener("input", updateImagePreview);
+    $("#playground-images-form").addEventListener("change", updateImagePreview);
+    $("#playground-images-clear").addEventListener("click", clearImageResult);
+    $("#playground-audio-form").addEventListener("submit", sendAudioRequest);
+    $("#playground-audio-operation").addEventListener("change", updateAudioOperation);
+    $("#playground-audio-form").addEventListener("input", updateAudioPreview);
+    $("#playground-audio-form").addEventListener("change", updateAudioPreview);
+    $("#playground-audio-clear").addEventListener("click", clearAudioResult);
     $("#probe-runtime-button").addEventListener("click", probeRuntime);
     $("#reload-config-button").addEventListener("click", loadSettings);
     $("#export-button").addEventListener("click", exportControlPlane);
@@ -1505,5 +1963,8 @@
   if (state.token) $("#admin-token").value = state.token;
   if (state.playgroundKey) $("#playground-api-key").value = state.playgroundKey;
   updatePlaygroundProtocol();
+  updateImageOperation();
+  updateAudioOperation();
+  setPlaygroundTab("text");
   loadView();
 })();
