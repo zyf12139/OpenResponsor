@@ -1,0 +1,16 @@
+.git
+.github
+.gitignore
+target
+data
+logs
+*.db
+*.db-shm
+*.db-wal
+master.key
+config.toml
+.env
+.env.*
+deploy
+docs
+README.md

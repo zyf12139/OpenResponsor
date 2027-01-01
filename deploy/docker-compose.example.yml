@@ -1,0 +1,31 @@
+services:
+  openresponsor:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: openresponsor:local
+    restart: unless-stopped
+    init: true
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - openresponsor-data:/var/lib/openresponsor
+    environment:
+      OPENRESPONSOR_DATA_DIR: /var/lib/openresponsor
+      # A container must listen on its network interface for port publishing.
+      # The host port remains loopback-only through the ports mapping above.
+      OPENRESPONSOR_LISTEN: 0.0.0.0:8787
+      OPENRESPONSOR_ALLOW_REMOTE: "true"
+      # Optional: use a secret supplied by the shell instead of
+      # /var/lib/openresponsor/master.key. Uncomment only when the same key is
+      # supplied for init and every later container start.
+      # OPENRESPONSOR_MASTER_KEY: ${OPENRESPONSOR_MASTER_KEY:?set OPENRESPONSOR_MASTER_KEY}
+    tmpfs:
+      - /tmp
+    stop_grace_period: 40s
+
+volumes:
+  openresponsor-data:

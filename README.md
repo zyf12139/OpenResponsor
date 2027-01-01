@@ -82,6 +82,29 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 # 浏览器访问 http://127.0.0.1:8787/，输入 `init` 输出的一次性 admin token
 ```
 
+### Docker 运行
+
+仓库提供 `Dockerfile` 和 `deploy/docker-compose.example.yml`。镜像使用
+`Cargo.lock` 构建，内嵌 Web UI 与 SQLite migrations，不把数据、master key
+或 API 凭据复制进镜像层；运行时使用非 root 用户。镜像默认仍只监听容器内的
+`127.0.0.1:8787`。Compose 示例显式设置容器内监听为 `0.0.0.0:8787`，同时只把
+主机的 `127.0.0.1:8787` 映射到容器：
+
+```bash
+docker compose -f deploy/docker-compose.example.yml build
+docker compose -f deploy/docker-compose.example.yml run --rm openresponsor init
+# 保存 init 输出的一次性 admin token
+docker compose -f deploy/docker-compose.example.yml up -d
+curl http://127.0.0.1:8787/healthz
+```
+
+数据、`config.toml` 和默认文件式 `master.key` 保存在
+`openresponsor-data` named volume 中。使用 `OPENRESPONSOR_MASTER_KEY` 时，只从
+容器运行环境注入同一个 base64url 32 字节密钥；不要把密钥写入 Dockerfile、
+compose 文件、镜像构建参数或源码。完整的升级、备份/恢复、反向代理/TLS 和
+systemd、launchd、Windows service 模板说明见
+[`docs/deployment.md`](docs/deployment.md)。
+
 ### 使用 Anthropic 提供商
 
 ```bash
@@ -406,6 +429,21 @@ UI 使用 `x-admin-token` 调用既有 Admin API。首次初始化请运行 `ope
 - `keychain`：只使用 OS Keychain（当前仅 Windows/macOS；Linux 请用 `file`/`env`）。
 
 > 丢失 master key 后已加密的上游凭据不可恢复，需要重新添加凭据。
+
+### 发布与部署
+
+发布物是 `openresponsor` 单一 Rust 二进制；管理 SPA 和 SQLite migrations 已经
+嵌入二进制，不需要 Node、静态资源目录或外部数据库。Linux、macOS、Windows
+分别分发对应平台的 release binary，并让每个平台的服务固定使用同一个
+`--data-dir`。升级时先停止服务，备份完整数据目录，再替换二进制、运行
+`doctor` 并检查 `/readyz`；不要删除或重新生成 `master.key`。
+
+默认只监听回环地址。对容器或反向代理使用非回环监听时，必须同时设置
+`server.allow_remote = true` 或 `OPENRESPONSOR_ALLOW_REMOTE=true`。网关本身不
+提供 TLS 终止；生产部署应在受控网络中运行，并由 nginx、Caddy 或云负载均衡
+终止 HTTPS、限制来源、正确转发 SSE，并设置足够的长连接和上游超时。服务模板
+位于 `deploy/`，只提供配置示例，不会自动安装系统服务。更完整的操作步骤见
+[`docs/deployment.md`](docs/deployment.md)。
 
 ## HTTP API（M1/M2）
 
