@@ -12,6 +12,7 @@ pub enum ProviderKind {
     OpenAi,
     OpenAiCompatible,
     Anthropic,
+    Gemini,
     Ollama,
 }
 
@@ -21,6 +22,7 @@ impl ProviderKind {
             Self::OpenAi => "openai",
             Self::OpenAiCompatible => "openai_compatible",
             Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
             Self::Ollama => "ollama",
         }
     }
@@ -45,6 +47,7 @@ impl FromStr for ProviderKind {
             "openai" => Ok(Self::OpenAi),
             "openai_compatible" | "compatible" => Ok(Self::OpenAiCompatible),
             "anthropic" => Ok(Self::Anthropic),
+            "gemini" | "google_gemini" => Ok(Self::Gemini),
             "ollama" => Ok(Self::Ollama),
             other => Err(format!("unknown provider kind: {other}")),
         }

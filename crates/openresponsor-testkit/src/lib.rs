@@ -70,6 +70,8 @@ impl MockUpstream {
             .route("/v1/models", get(models_handler))
             .route("/v1/chat/completions", post(chat_handler))
             .route("/v1/messages", post(anthropic_handler))
+            .route("/v1beta/models", get(gemini_models_handler))
+            .route("/v1beta/{*path}", post(gemini_path_handler))
             .route("/api/tags", get(ollama_tags_handler))
             .with_state(inner.clone());
         let (tx, rx) = oneshot::channel::<()>();
@@ -227,6 +229,162 @@ async fn ollama_tags_handler(State(inner): State<Arc<MockInner>>, headers: Heade
             ]
         }),
     )
+}
+
+async fn gemini_models_handler(
+    State(inner): State<Arc<MockInner>>,
+    headers: HeaderMap,
+) -> Response {
+    inner.requests.lock().expect("lock").push(RecordedRequest {
+        method: "GET".to_string(),
+        path: "/v1beta/models".to_string(),
+        authorization: header_string(&headers, AUTHORIZATION.as_str()),
+        api_key_header: header_string(&headers, "x-goog-api-key")
+            .or_else(|| header_string(&headers, "x-api-key")),
+        body: Value::Null,
+    });
+    json_response(
+        200,
+        json!({
+            "models": [
+                {
+                    "name": "models/gemini-2.0-flash",
+                    "displayName": "Gemini 2.0 Flash",
+                    "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
+                    "inputTokenLimit": 1000000,
+                    "outputTokenLimit": 8192
+                }
+            ]
+        }),
+    )
+}
+
+async fn gemini_path_handler(
+    State(inner): State<Arc<MockInner>>,
+    headers: HeaderMap,
+    axum::extract::Path(path): axum::extract::Path<String>,
+    body: Bytes,
+) -> Response {
+    let Some(path) = path.strip_prefix("models/") else {
+        return json_response(404, json!({"error": {"message": "not found"}}));
+    };
+    let Some((model, action)) = path.split_once(':') else {
+        return json_response(404, json!({"error": {"message": "not found"}}));
+    };
+    let streaming = action == "streamGenerateContent";
+    if !streaming && action != "generateContent" {
+        return json_response(404, json!({"error": {"message": "not found"}}));
+    }
+    gemini_handler(inner, headers, model.to_string(), body, streaming).await
+}
+
+async fn gemini_handler(
+    inner: Arc<MockInner>,
+    headers: HeaderMap,
+    model: String,
+    body: Bytes,
+    streaming: bool,
+) -> Response {
+    let body_json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let authorization = header_string(&headers, AUTHORIZATION.as_str());
+    let api_key_header =
+        header_string(&headers, "x-goog-api-key").or_else(|| header_string(&headers, "x-api-key"));
+    inner.requests.lock().expect("lock").push(RecordedRequest {
+        method: "POST".to_string(),
+        path: if streaming {
+            format!("/v1beta/models/{model}:streamGenerateContent")
+        } else {
+            format!("/v1beta/models/{model}:generateContent")
+        },
+        authorization: authorization.clone(),
+        api_key_header: api_key_header.clone(),
+        body: body_json,
+    });
+    let secret = api_key_header
+        .or_else(|| {
+            authorization
+                .as_deref()
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .map(ToString::to_string)
+        })
+        .unwrap_or_default();
+    let config = inner.config.lock().expect("config lock").clone();
+    if config
+        .rate_limited_secrets
+        .iter()
+        .any(|limited| limited == &secret)
+    {
+        return json_response(
+            429,
+            json!({"error": {"code": 429, "message": "rate limited", "status": "RESOURCE_EXHAUSTED"}}),
+        );
+    }
+    if let Some((status, body)) = &config.forced_error {
+        return json_response(*status, body.clone());
+    }
+    if streaming {
+        gemini_stream_response(&model, &config)
+    } else {
+        json_response(
+            200,
+            json!({
+                "candidates": [{
+                    "content": {"role": "model", "parts": [{"text": "Hello from Gemini"}]},
+                    "finishReason": "STOP"
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 6,
+                    "candidatesTokenCount": 4,
+                    "totalTokenCount": 10
+                }
+            }),
+        )
+    }
+}
+
+fn gemini_stream_response(_model: &str, config: &MockConfig) -> Response {
+    let payloads = [
+        json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": "Hello"}]}
+            }]
+        }),
+        json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": " from Gemini"}]},
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 6,
+                "candidatesTokenCount": 4,
+                "totalTokenCount": 10
+            }
+        }),
+    ];
+    let full: Vec<u8> = payloads
+        .into_iter()
+        .flat_map(|payload| format!("data: {payload}\n\n").into_bytes())
+        .collect();
+    let chunks: Vec<Bytes> = full
+        .chunks(config.stream_chunk_size.max(1))
+        .map(Bytes::copy_from_slice)
+        .collect();
+    let delay = Duration::from_millis(config.stream_delay_ms);
+    let body_stream = stream! {
+        for chunk in chunks {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            yield Ok::<Bytes, std::io::Error>(chunk);
+        }
+    };
+    let mut response = Response::new(Body::from_stream(body_stream));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    response
 }
 
 async fn chat_handler(

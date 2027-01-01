@@ -15,7 +15,7 @@ use openresponsor_protocol::{
     anthropic, convert, openai, AnthropicPassthroughTracker, AnthropicToOpenAiStream,
     OpenAiPassthroughTracker, OpenAiToAnthropicStream, ResponsesStream, SseTranslator,
 };
-use openresponsor_provider::{include_stream_usage, ChatOutcome};
+use openresponsor_provider::{include_stream_usage, ChatOutcome, ProviderError};
 use openresponsor_router::RouteCandidate;
 use openresponsor_usage::compute_cost;
 use serde_json::{json, Value};
@@ -1298,8 +1298,18 @@ async fn handle_proxy(
                 Ok(outcome) => outcome,
                 Err(err) => {
                     error!(request_id = %request_id, "failed to build upstream request: {err}");
-                    let failure =
-                        ApiFailure::internal(protocol, "Failed to build the upstream request.");
+                    let failure = match err {
+                        ProviderError::InvalidConfig(message) => ApiFailure::custom(
+                            protocol,
+                            400,
+                            "invalid_request_error",
+                            "invalid_request",
+                            message,
+                        ),
+                        _ => {
+                            ApiFailure::internal(protocol, "Failed to build the upstream request.")
+                        }
+                    };
                     record_failure(
                         &state,
                         &ctx,

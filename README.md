@@ -4,7 +4,7 @@
 
 A local-first, cross-platform model API gateway and centralized model manager written in Rust.
 
-> 当前进度：M0 工程底座 + M1 OpenAI-compatible 代理闭环 + M2 多提供商/多协议与虚拟模型路由 + M3 配额、管理 API 与可观测性 + M4 内嵌管理 Web UI 管理闭环 + M5 OpenAI Responses API 第一切片。
+> 当前进度：M0 工程底座 + M1 OpenAI-compatible 代理闭环 + M2 多提供商/多协议与虚拟模型路由 + M3 配额、管理 API 与可观测性 + M4 内嵌管理 Web UI 管理闭环 + M5 OpenAI Responses API 与 Gemini Provider 第一切片。
 > Web UI、协议扩展与桌面端等后续里程碑见会话规划 `plan.md` 与下文「当前范围」。
 
 ## 特性（M0–M5）
@@ -15,7 +15,7 @@ A local-first, cross-platform model API gateway and centralized model manager wr
   - OpenAI Responses：`POST /v1/responses`（非流式 + 基本流式 SSE）
   - Anthropic Messages：`POST /v1/messages`（流式 SSE + 非流式）
   - `GET /v1/models` 统一返回规范模型与虚拟模型
-- **上游适配**：OpenAI、通用 OpenAI-compatible（DeepSeek/OpenRouter/vLLM 等）、Anthropic、Ollama
+- **上游适配**：OpenAI、通用 OpenAI-compatible（DeepSeek/OpenRouter/vLLM 等）、Anthropic、Google Gemini、Ollama
 - **跨协议转换**：OpenAI ↔ Anthropic 请求、响应与 SSE 流双向转换（文本、图片、工具调用、工具结果、停止原因、Token 用量、缓存 Token）
 - **同协议透传优先**：保留未知 JSON 字段；流式响应逐 chunk 转发并自动注入 `stream_options.include_usage`（OpenAI 兼容）
 - **虚拟模型与路由**：
@@ -29,6 +29,7 @@ A local-first, cross-platform model API gateway and centralized model manager wr
 - **客户端配额**：每个 API Key 可配置 RPM、TPM、并发数、日/月成本预算、过期时间、作用域与允许模型；超限返回 429 和 `Retry-After`
 - **管理 API**：`/api/v1/*` 提供 Provider、模型、虚拟模型、路由目标、API Key、用量、请求日志、审计、清理与配置导入导出
 - **Responses 适配**：将 `input`、`instructions`、函数工具与模型参数转换为现有 Chat/Anthropic 路由请求，并将结果转换为 Responses envelope/event；不支持的字段会返回带字段名的 400
+- **Gemini 适配**：原生 `generateContent`/`streamGenerateContent`、文本/多轮消息、system instruction、函数声明、usage metadata 和上游错误映射；模型同步读取 Gemini `models` API 并保存为 `<provider>/<model>` 规范 ID
 - **内嵌管理 Web UI（M4 管理闭环）**：仪表盘、首次向导、Provider 测试/同步/启停、凭据添加/删除与优先级/启停/过期编辑、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 限额/预算/过期编辑与吊销、用量/日志/审计、控制面导出/导入、观测数据清理、运行配置摘要；静态资源直接嵌入 Rust 二进制
 - **可观测性**：管理 API 变更写入审计日志；`/metrics` 可选导出 Prometheus 指标；请求日志与用量记录支持查询和按保留天数清理
 - **安全基线**：默认仅监听 `127.0.0.1`；客户端 Key 仅存 SHA-256 哈希；上游凭据 ChaCha20-Poly1305 加密存储；默认不记录请求/响应正文
@@ -87,7 +88,27 @@ curl http://127.0.0.1:8787/v1/messages \
   -d '{"model":"claude/claude-sonnet-4-5","max_tokens":256,"messages":[{"role":"user","content":"hi"}]}'
 ```
 
-任意入口协议可调用任意上游协议的模型（OpenAI 入口 ↔ Anthropic 上游、Anthropic 入口 ↔ OpenAI 上游），网关负责请求/响应/SSE 转换。
+任意入口协议可调用任意上游协议的模型（包括 OpenAI、Anthropic 与 Gemini 之间的转换），网关负责请求/响应/SSE 转换。
+
+### 使用 Google Gemini 提供商
+
+Gemini Provider 使用原生 Gemini REST API。默认使用 `x-goog-api-key` 传递凭据；凭据仍由本地加密保险库存储，不会写入日志或模型记录。
+
+```bash
+openresponsor --data-dir ./data provider add \
+  --name gemini --kind gemini \
+  --base-url https://generativelanguage.googleapis.com/v1beta \
+  --api-key-env GEMINI_API_KEY
+
+openresponsor --data-dir ./data model sync --provider gemini
+
+curl http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer or_live_xxx" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gemini/gemini-2.0-flash","messages":[{"role":"user","content":"hi"}]}'
+```
+
+当前 Gemini 适配支持文本、多轮消息、system instruction、基本函数工具、非流式与基本 SSE；图片/文件输入、结构化输出专属参数及其他未支持字段会返回明确的 `400 invalid_request`。
 
 ### 使用 OpenAI Responses API
 
@@ -359,14 +380,15 @@ enabled = true
 
 ## 当前范围与后续里程碑
 
-已完成（M0 + M1 + M2 + M3 + M4 管理闭环 + M5 Responses 第一切片）：
+已完成（M0 + M1 + M2 + M3 + M4 管理闭环 + M5 Responses 与 Gemini Provider 第一切片）：
 
 - Cargo workspace：`core / config / secrets / store / protocol / provider / router / usage / gateway / app / cli / testkit`
 - 引导配置、环境覆盖、校验、平台数据目录、便携模式
 - SQLite 迁移与 Repository：providers、credentials、models、virtual_models、route_targets、api_keys、request_logs、usage_records、audit_logs、settings
 - AEAD 加密保险库、env/file/Keychain（Win/macOS）master key、API Key 生成与哈希
-- OpenAI-compatible、OpenAI Responses 与 Anthropic 三类入口；OpenAI-compatible/Anthropic/Ollama 上游适配
+- OpenAI-compatible、OpenAI Responses 与 Anthropic 三类入口；OpenAI-compatible/Anthropic/Gemini/Ollama 上游适配
 - OpenAI Responses `/v1/responses` 最小适配：非流式与基本 SSE、文本/多输入项/函数工具转换、鉴权与配额复用、明确拒绝未支持字段
+- Gemini 原生 Provider：`models` 发现、`generateContent`/`streamGenerateContent`、文本/多轮/system instruction/函数工具转换、usage metadata、认证与错误映射
 - 同协议透传、OpenAI ↔ Anthropic 请求/响应/SSE 双向转换（含工具调用、图片、用量映射）
 - 虚拟模型与目标管理；failover/weighted/round_robin；跨模型/提供商/协议故障转移；目标级熔断；凭据轮换与冷却
 - 能力检查与目标过滤；模型目录同步、手动添加/更新与价格元数据；用量/成本/请求日志
@@ -374,13 +396,13 @@ enabled = true
 - Admin API CRUD、admin token 鉴权、管理审计、请求日志/用量查询、保留期清理
 - 控制面 JSON 导出/导入与 Prometheus 指标端点
 - 内嵌管理 Web UI 静态壳、仪表盘、首次向导、Provider 测试/同步/启停、凭据添加/删除与控制项编辑、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 创建/编辑/吊销、用量/日志/审计、控制面导出/导入、观测数据清理、运行配置摘要与 admin token 连接状态提示
-- CLI、Mock 上游（OpenAI + Anthropic 协议）、单元测试与端到端集成测试
+- CLI、Mock 上游（OpenAI + Anthropic + Gemini 协议）、单元测试与端到端集成测试
 
 尚未实现（M5 后续切片及 M6+）：
 
 - 桌面端
 - Responses 的完整状态持久化、previous response/conversation、reasoning 专属事件、图像输入与更完整的工具事件语义
-- Gemini、Azure OpenAI、Embeddings/Images/Audio 等端点
+- Azure OpenAI、Embeddings/Images/Audio 等端点
 - 模型内置价格目录、后台自动清理任务
 - 更复杂的路由条件（按请求参数/上下文窗口选择目标）与参数级策略
 

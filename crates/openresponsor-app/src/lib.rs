@@ -300,8 +300,17 @@ impl App {
 
         let ts = now();
         let auth_header = input.auth_header.or_else(|| {
-            (input.kind.is_anthropic() && input.auth_type == AuthType::Header)
-                .then(|| "x-api-key".to_string())
+            if input.auth_type == AuthType::Header {
+                if input.kind == ProviderKind::Gemini {
+                    Some("x-goog-api-key".to_string())
+                } else if input.kind.is_anthropic() {
+                    Some("x-api-key".to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         });
         let provider = Provider {
             id: new_id(),
@@ -1794,7 +1803,7 @@ fn normalize_base_url(input: &str) -> Result<String, AppError> {
 pub fn default_auth_type(kind: ProviderKind) -> AuthType {
     match kind {
         ProviderKind::Ollama => AuthType::None,
-        ProviderKind::Anthropic => AuthType::Header,
+        ProviderKind::Anthropic | ProviderKind::Gemini => AuthType::Header,
         ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => AuthType::Bearer,
     }
 }

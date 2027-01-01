@@ -2,8 +2,12 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use openresponsor_core::{classify_http_status, AuthType, ErrorClass, Provider, ProviderKind};
+use openresponsor_protocol::{
+    gemini_response_to_openai, openai_to_gemini_request, GeminiToOpenAiStream, SseParser,
+    SseTranslator,
+};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::Client;
 use serde_json::Value;
@@ -102,6 +106,9 @@ impl ProviderClient {
         provider: &Provider,
         secret: Option<&str>,
     ) -> Result<Vec<RemoteModel>, ProviderError> {
+        if provider.kind == ProviderKind::Gemini {
+            return self.fetch_gemini_models(provider, secret).await;
+        }
         if provider.kind == ProviderKind::Ollama {
             match self.fetch_ollama_models(provider, secret).await {
                 Ok(models) => return Ok(models),
@@ -113,6 +120,55 @@ impl ProviderClient {
             }
         }
         self.fetch_openai_models(provider, secret).await
+    }
+
+    async fn fetch_gemini_models(
+        &self,
+        provider: &Provider,
+        secret: Option<&str>,
+    ) -> Result<Vec<RemoteModel>, ProviderError> {
+        let url = gemini_models_url(provider);
+        let headers = build_headers(provider, secret)?;
+        let response = self
+            .http
+            .get(url)
+            .headers(headers)
+            .timeout(self.timeouts.total)
+            .send()
+            .await?;
+        let status = response.status();
+        let bytes = response.bytes().await?;
+        if !status.is_success() {
+            return Err(ProviderError::Upstream {
+                status: status.as_u16(),
+                message: summarize_error_body(&bytes),
+            });
+        }
+        let value: Value = serde_json::from_slice(&bytes).map_err(|e| {
+            ProviderError::InvalidResponse(format!("invalid Gemini models JSON: {e}"))
+        })?;
+        let mut models = Vec::new();
+        if let Some(items) = value.get("models").and_then(Value::as_array) {
+            for item in items {
+                let Some(name) = item.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let id = name.strip_prefix("models/").unwrap_or(name).to_string();
+                if id.is_empty() {
+                    continue;
+                }
+                models.push(RemoteModel {
+                    display_name: item
+                        .get("displayName")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .or_else(|| Some(id.clone())),
+                    id,
+                    metadata: item.clone(),
+                });
+            }
+        }
+        Ok(models)
     }
 
     async fn fetch_ollama_models(
@@ -208,6 +264,11 @@ impl ProviderClient {
         prepared_body: &Value,
         streaming: bool,
     ) -> Result<ChatOutcome, ProviderError> {
+        if provider.kind == ProviderKind::Gemini {
+            return self
+                .send_gemini(provider, secret, prepared_body, streaming)
+                .await;
+        }
         let url = chat_completions_url(provider);
         self.send_chat_like(provider, secret, &url, prepared_body, streaming)
             .await
@@ -312,6 +373,105 @@ impl ProviderClient {
             retry_after,
         })
     }
+
+    async fn send_gemini(
+        &self,
+        provider: &Provider,
+        secret: Option<&str>,
+        prepared_body: &Value,
+        streaming: bool,
+    ) -> Result<ChatOutcome, ProviderError> {
+        let input_estimate = openresponsor_protocol::openai::estimate_input_tokens(prepared_body);
+        let model = prepared_body
+            .get("model")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ProviderError::InvalidConfig("Gemini request is missing model".into())
+            })?;
+        let body = openai_to_gemini_request(prepared_body)
+            .map_err(|err| ProviderError::InvalidConfig(err.to_string()))?;
+        let url = gemini_generate_url(provider, model, streaming);
+        let headers = build_headers(provider, secret)?;
+        let mut request = self.http.post(url).headers(headers).json(&body);
+        if !streaming {
+            request = request.timeout(self.timeouts.total);
+        }
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(err) => {
+                let class = if err.is_timeout() {
+                    ErrorClass::Timeout
+                } else {
+                    ErrorClass::Upstream
+                };
+                return Ok(ChatOutcome::Transport {
+                    class,
+                    message: err.to_string(),
+                });
+            }
+        };
+
+        let status = response.status().as_u16();
+        if response.status().is_success() {
+            if streaming {
+                let upstream = response.bytes_stream();
+                let stream = translate_gemini_stream(upstream, input_estimate, model.to_string());
+                return Ok(ChatOutcome::Stream {
+                    status,
+                    content_type: Some("text/event-stream".to_string()),
+                    stream,
+                });
+            }
+            let bytes = match response.bytes().await {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    let class = if err.is_timeout() {
+                        ErrorClass::Timeout
+                    } else {
+                        ErrorClass::Upstream
+                    };
+                    return Ok(ChatOutcome::Transport {
+                        class,
+                        message: err.to_string(),
+                    });
+                }
+            };
+            let value: Value = serde_json::from_slice(&bytes).map_err(|err| {
+                ProviderError::InvalidResponse(format!("invalid Gemini response JSON: {err}"))
+            })?;
+            let converted = gemini_response_to_openai(&value, model, input_estimate)
+                .map_err(|err| ProviderError::InvalidResponse(err.to_string()))?;
+            return Ok(ChatOutcome::Success {
+                status,
+                content_type: Some("application/json".to_string()),
+                body: serde_json::to_vec(&converted)
+                    .map(Bytes::from)
+                    .map_err(|err| ProviderError::InvalidResponse(err.to_string()))?,
+            });
+        }
+
+        let retry_after = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(parse_retry_after);
+        let body = match response.bytes().await {
+            Ok(body) => body,
+            Err(err) => {
+                return Ok(ChatOutcome::Transport {
+                    class: ErrorClass::Upstream,
+                    message: err.to_string(),
+                });
+            }
+        };
+        let body_text = String::from_utf8_lossy(&body);
+        let class = classify_http_status(status, &body_text);
+        Ok(ChatOutcome::HttpError {
+            status,
+            body,
+            class,
+            retry_after,
+        })
+    }
 }
 
 pub fn include_stream_usage(provider: &Provider) -> bool {
@@ -342,6 +502,29 @@ pub fn models_url(provider: &Provider) -> String {
         base.to_string()
     } else {
         format!("{base}/models")
+    }
+}
+
+pub fn gemini_models_url(provider: &Provider) -> String {
+    let base = provider.base_url.trim_end_matches('/');
+    if base.ends_with("/models") {
+        base.to_string()
+    } else {
+        format!("{base}/models")
+    }
+}
+
+pub fn gemini_generate_url(provider: &Provider, model: &str, streaming: bool) -> String {
+    let base = provider.base_url.trim_end_matches('/');
+    let action = if streaming {
+        "streamGenerateContent?alt=sse"
+    } else {
+        "generateContent"
+    };
+    if base.ends_with(":generateContent") || base.ends_with(":streamGenerateContent?alt=sse") {
+        base.to_string()
+    } else {
+        format!("{base}/models/{model}:{action}")
     }
 }
 
@@ -383,7 +566,13 @@ pub fn build_headers(
                     provider.name
                 ))
             })?;
-            let header_name = provider.auth_header.as_deref().unwrap_or("x-api-key");
+            let header_name = provider.auth_header.as_deref().unwrap_or_else(|| {
+                if provider.kind == ProviderKind::Gemini {
+                    "x-goog-api-key"
+                } else {
+                    "x-api-key"
+                }
+            });
             let name = HeaderName::from_bytes(header_name.as_bytes()).map_err(|_| {
                 ProviderError::InvalidConfig(format!("invalid auth header name '{header_name}'"))
             })?;
@@ -411,6 +600,46 @@ pub fn build_headers(
         headers.insert(header_name, header_value);
     }
     Ok(headers)
+}
+
+fn translate_gemini_stream<S>(upstream: S, input_estimate: i64, model: String) -> ByteStream
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+{
+    Box::pin(async_stream::stream! {
+        let mut parser = SseParser::new();
+        let mut translator = GeminiToOpenAiStream::new(input_estimate, &model);
+        futures_util::pin_mut!(upstream);
+        while let Some(chunk) = upstream.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    let events = match parser.feed(&bytes) {
+                        Ok(events) => events,
+                        Err(_) => break,
+                    };
+                    for event in events {
+                        for frame in translator.on_event(&event) {
+                            yield Ok(Bytes::from(frame));
+                        }
+                    }
+                }
+                Err(err) => {
+                    yield Err(err);
+                    return;
+                }
+            }
+        }
+        if let Ok(events) = parser.finish() {
+            for event in events {
+                for frame in translator.on_event(&event) {
+                    yield Ok(Bytes::from(frame));
+                }
+            }
+        }
+        for frame in translator.finish() {
+            yield Ok(Bytes::from(frame));
+        }
+    })
 }
 
 fn parse_retry_after(value: &HeaderValue) -> Option<Duration> {

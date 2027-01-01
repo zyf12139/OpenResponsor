@@ -220,6 +220,53 @@ impl Harness {
         (provider, model)
     }
 
+    async fn seed_gemini_provider(
+        &self,
+        secrets: &[&str],
+        pricing: Option<Pricing>,
+    ) -> (Provider, Model) {
+        let ts = now();
+        let provider = Provider {
+            id: new_id(),
+            name: "gemini".to_string(),
+            kind: ProviderKind::Gemini,
+            display_name: Some("Mock Gemini".to_string()),
+            base_url: format!("{}/v1beta", self.mock.base_url()),
+            auth_type: AuthType::Header,
+            auth_header: Some("x-goog-api-key".to_string()),
+            settings: ProviderSettings::default(),
+            enabled: true,
+            created_at: ts,
+            updated_at: ts,
+        };
+        self.store
+            .insert_provider(&provider)
+            .await
+            .expect("insert Gemini provider");
+        for (index, secret) in secrets.iter().enumerate() {
+            let credential = Credential {
+                id: new_id(),
+                provider_id: provider.id.clone(),
+                label: format!("gemini-cred-{index}"),
+                secret_encrypted: self.vault.encrypt(secret).expect("encrypt credential"),
+                metadata: json!({}),
+                priority: (index + 1) as i32,
+                enabled: true,
+                expires_at: None,
+                last_used_at: None,
+                last_error: None,
+                created_at: ts,
+                updated_at: ts,
+            };
+            self.store
+                .insert_credential(&credential)
+                .await
+                .expect("insert Gemini credential");
+        }
+        let model = self.add_model(&provider, "gemini-2.0-flash", pricing).await;
+        (provider, model)
+    }
+
     async fn add_virtual(
         &self,
         name: &str,
@@ -454,6 +501,169 @@ async fn health_models_and_authentication() {
     assert_eq!(response.status(), 401);
 
     harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn gemini_provider_handles_non_streaming_streaming_and_tools() {
+    let harness = Harness::start().await;
+    let client = harness.client();
+    let (_provider, model) = harness.seed_gemini_provider(&["gemini-secret"], None).await;
+    let (key, _) = harness.create_key(None).await;
+
+    let body = json!({
+        "model": model.id,
+        "messages": [
+            {"role": "system", "content": "Be concise"},
+            {"role": "user", "content": "What is the weather?"}
+        ],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "weather",
+                "description": "Get weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }
+        }]
+    });
+    let response = post_chat(&client, &harness.base_url, &key, &body).await;
+    assert_eq!(response.status(), 200);
+    let request_id = header_value(&response, "x-request-id");
+    let output: Value = response.json().await.expect("Gemini JSON response");
+    assert_eq!(
+        output["choices"][0]["message"]["content"],
+        "Hello from Gemini"
+    );
+    assert_eq!(output["usage"]["prompt_tokens"], 6);
+
+    let requests = harness.mock.requests();
+    let request = requests
+        .iter()
+        .find(|request| request.path.ends_with(":generateContent"))
+        .expect("Gemini generateContent request");
+    assert_eq!(request.api_key_header.as_deref(), Some("gemini-secret"));
+    assert_eq!(
+        request.body["systemInstruction"]["parts"][0]["text"],
+        "Be concise"
+    );
+    assert_eq!(request.body["contents"][0]["role"], "user");
+    assert_eq!(
+        request.body["tools"][0]["functionDeclarations"][0]["name"],
+        "weather"
+    );
+    assert_eq!(
+        harness
+            .usage_row(&request_id)
+            .await
+            .expect("Gemini usage row")
+            .2,
+        6
+    );
+
+    let stream_body = json!({
+        "model": model.id,
+        "messages": [{"role": "user", "content": "Say hello"}],
+        "stream": true
+    });
+    let response = post_chat(&client, &harness.base_url, &key, &stream_body).await;
+    assert_eq!(response.status(), 200);
+    assert!(header_value(&response, "content-type").contains("text/event-stream"));
+    let stream = response.text().await.expect("Gemini stream body");
+    assert!(stream.contains("Hello"));
+    assert!(stream.contains("from Gemini"));
+    assert!(stream.contains("data: [DONE]"));
+    assert!(harness
+        .mock
+        .requests()
+        .iter()
+        .any(|request| request.path.ends_with(":streamGenerateContent")));
+
+    let response = post_chat(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": model.id,
+            "messages": [{"role": "user", "content": "hello"}],
+            "response_format": {"type": "json_object"}
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+    let body = response
+        .text()
+        .await
+        .expect("unsupported Gemini field body");
+    assert!(body.contains("response_format"));
+
+    let response = client
+        .post(format!("{}/v1/messages", harness.base_url))
+        .header("x-api-key", &key)
+        .json(&json!({
+            "model": model.id,
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .send()
+        .await
+        .expect("Anthropic ingress to Gemini");
+    assert_eq!(response.status(), 200);
+    let anthropic: Value = response.json().await.expect("Anthropic response");
+    assert_eq!(anthropic["content"][0]["text"], "Hello from Gemini");
+}
+
+#[tokio::test]
+async fn gemini_model_sync_discovers_canonical_models() {
+    let harness = Harness::start().await;
+    harness
+        .seed_gemini_provider(&["gemini-sync-secret"], None)
+        .await;
+    harness.set_admin_token("admin-secret").await;
+    let client = harness.client();
+
+    let response = client
+        .post(format!("{}/api/v1/providers/gemini/sync", harness.base_url))
+        .header("x-admin-token", "admin-secret")
+        .send()
+        .await
+        .expect("sync Gemini models");
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.expect("sync response");
+    assert_eq!(body["results"][0]["discovered"], 1);
+    assert_eq!(body["results"][0]["stored"], 1);
+    let model = harness
+        .store
+        .get_model("gemini/gemini-2.0-flash")
+        .await
+        .expect("load synced Gemini model")
+        .expect("synced Gemini model exists");
+    assert_eq!(model.upstream_model_id, "gemini-2.0-flash");
+}
+
+#[tokio::test]
+async fn gemini_upstream_auth_error_is_mapped_without_exposing_secret() {
+    let harness = Harness::start().await;
+    let client = harness.client();
+    let (_provider, model) = harness.seed_gemini_provider(&["gemini-secret"], None).await;
+    let (key, _) = harness.create_key(None).await;
+    harness.mock.force_error(
+        401,
+        json!({"error": {"message": "invalid API key", "status": "UNAUTHENTICATED"}}),
+    );
+
+    let response = post_chat(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": model.id,
+            "messages": [{"role": "user", "content": "hello"}]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 502);
+    let body = response.text().await.expect("Gemini auth error body");
+    assert!(!body.contains("gemini-secret"));
+    assert!(body.contains("upstream_auth_failed") || body.contains("invalid_api_key"));
 }
 
 #[tokio::test]
