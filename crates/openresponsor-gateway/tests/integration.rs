@@ -154,12 +154,25 @@ impl Harness {
         pricing: Option<Pricing>,
     ) -> Model {
         let ts = now();
+        let capabilities = if upstream_id.to_ascii_lowercase().contains("embedding") {
+            Capabilities {
+                chat: false,
+                streaming: false,
+                tools: false,
+                vision: false,
+                structured_output: false,
+                reasoning: false,
+                embeddings: true,
+            }
+        } else {
+            Capabilities::default()
+        };
         let model = Model {
             id: format!("{}/{}", provider.name, upstream_id),
             provider_id: provider.id.clone(),
             upstream_model_id: upstream_id.to_string(),
             display_name: Some(upstream_id.to_string()),
-            capabilities: Capabilities::default(),
+            capabilities,
             context_window: None,
             max_output_tokens: None,
             pricing,
@@ -436,6 +449,146 @@ async fn post_chat(
         .send()
         .await
         .expect("send chat request")
+}
+
+async fn post_embeddings(
+    client: &reqwest::Client,
+    base_url: &str,
+    key: &str,
+    body: &Value,
+) -> reqwest::Response {
+    client
+        .post(format!("{base_url}/v1/embeddings"))
+        .header("authorization", format!("Bearer {key}"))
+        .json(body)
+        .send()
+        .await
+        .expect("send embeddings request")
+}
+
+#[tokio::test]
+async fn embeddings_proxy_supports_strings_arrays_limits_and_errors() {
+    let harness = Harness::start().await;
+    let client = harness.client();
+    let (provider, _chat_model) = harness
+        .seed_openai_provider(&["sk-test"], Some(pricing(2.0, 0.0)))
+        .await;
+    let embedding_model = harness
+        .add_model(&provider, "text-embedding-3-small", Some(pricing(2.0, 0.0)))
+        .await;
+    let (key, _) = harness.create_key(None).await;
+
+    let response = post_embeddings(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": embedding_model.id.clone(),
+            "input": "hello embeddings",
+            "encoding_format": "float",
+            "dimensions": 3,
+            "user": "integration-test"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let request_id = header_value(&response, "x-request-id");
+    let body: Value = response.json().await.expect("embedding response");
+    assert_eq!(body["object"], "list");
+    assert_eq!(body["data"][0]["object"], "embedding");
+    assert_eq!(body["usage"]["prompt_tokens"], 7);
+    let upstream = harness
+        .mock
+        .requests()
+        .into_iter()
+        .find(|request| request.path == "/v1/embeddings")
+        .expect("embedding upstream request");
+    assert_eq!(upstream.body["model"], "text-embedding-3-small");
+    assert_eq!(upstream.body["input"], "hello embeddings");
+    assert_eq!(upstream.body["dimensions"], 3);
+    assert_eq!(upstream.body["encoding_format"], "float");
+    let usage = harness.usage_row(&request_id).await.expect("usage row");
+    assert_eq!(usage.0, 200);
+    assert_eq!(usage.2, 7);
+    assert_eq!(usage.3, 0);
+    assert_eq!(
+        harness
+            .usage_meta(&request_id)
+            .await
+            .expect("usage metadata")
+            .0,
+        "/v1/embeddings"
+    );
+
+    let response = post_embeddings(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": embedding_model.id.clone(),
+            "input": ["one", "two"]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.expect("array embedding response");
+    assert_eq!(body["data"].as_array().expect("embedding data").len(), 2);
+
+    let before = harness.mock.request_count();
+    let response = post_embeddings(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": embedding_model.id.clone(),
+            "input": "hello",
+            "stream": true
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+    let body: Value = response.json().await.expect("unsupported field error");
+    assert_eq!(body["error"]["code"], "invalid_request");
+    assert_eq!(harness.mock.request_count(), before);
+
+    let response = post_embeddings(
+        &client,
+        &harness.base_url,
+        "sk-missing",
+        &json!({
+            "model": embedding_model.id.clone(),
+            "input": "hello"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 401);
+
+    let response = post_embeddings(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({"model": "mock/does-not-exist", "input": "hello"}),
+    )
+    .await;
+    assert_eq!(response.status(), 404);
+
+    harness
+        .mock
+        .force_error_for_model("text-embedding-3-small", 400, json!({
+            "error": {"message": "bad embedding request", "type": "invalid_request_error", "code": "bad_input"}
+        }));
+    let response = post_embeddings(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({"model": embedding_model.id, "input": "hello"}),
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+    let body: Value = response.json().await.expect("upstream error");
+    assert_eq!(body["error"]["code"], "bad_input");
+
+    harness.shutdown().await;
 }
 
 fn header_value(response: &reqwest::Response, name: &str) -> String {

@@ -1,5 +1,6 @@
 pub mod anthropic;
 pub mod convert;
+pub mod embeddings;
 pub mod gemini;
 pub mod openai;
 pub mod responses;
@@ -7,6 +8,7 @@ pub mod sse;
 pub mod stream;
 
 pub use convert::*;
+pub use embeddings::*;
 pub use gemini::*;
 pub use responses::*;
 pub use sse::{SseError, SseEvent, SseParser};

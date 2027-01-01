@@ -9,6 +9,7 @@ use crate::json_response;
 pub(crate) enum IngressProtocol {
     OpenAiChat,
     OpenAiResponses,
+    OpenAiEmbeddings,
     AnthropicMessages,
 }
 
@@ -17,6 +18,7 @@ impl IngressProtocol {
         match self {
             Self::OpenAiChat => "/v1/chat/completions",
             Self::OpenAiResponses => "/v1/responses",
+            Self::OpenAiEmbeddings => "/v1/embeddings",
             Self::AnthropicMessages => "/v1/messages",
         }
     }
@@ -51,13 +53,15 @@ impl ApiFailure {
         message: impl AsRef<str>,
     ) -> Self {
         let (status, body) = match protocol {
-            IngressProtocol::OpenAiChat | IngressProtocol::OpenAiResponses => {
-                openai::error_response(class, message)
-            }
+            IngressProtocol::OpenAiChat
+            | IngressProtocol::OpenAiResponses
+            | IngressProtocol::OpenAiEmbeddings => openai::error_response(class, message),
             IngressProtocol::AnthropicMessages => anthropic::error_response(class, message),
         };
         let error_code = match protocol {
-            IngressProtocol::OpenAiChat | IngressProtocol::OpenAiResponses => body
+            IngressProtocol::OpenAiChat
+            | IngressProtocol::OpenAiResponses
+            | IngressProtocol::OpenAiEmbeddings => body
                 .pointer("/error/code")
                 .and_then(Value::as_str)
                 .unwrap_or("error")
@@ -90,7 +94,9 @@ impl ApiFailure {
         message: impl AsRef<str>,
     ) -> Self {
         let body = match protocol {
-            IngressProtocol::OpenAiChat | IngressProtocol::OpenAiResponses => {
+            IngressProtocol::OpenAiChat
+            | IngressProtocol::OpenAiResponses
+            | IngressProtocol::OpenAiEmbeddings => {
                 openai::error_body(message, error_type, Some(code))
             }
             IngressProtocol::AnthropicMessages => anthropic::error_body(message, error_type),

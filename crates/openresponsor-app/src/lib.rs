@@ -20,6 +20,23 @@ use thiserror::Error;
 pub const ADMIN_TOKEN_SETTING: &str = "admin_token_hash";
 pub const DEFAULT_KEY_SCOPES: [&str; 2] = ["models", "chat"];
 
+fn discovered_capabilities(model_id: &str, metadata: &Value) -> Capabilities {
+    let searchable = format!("{model_id} {metadata}").to_ascii_lowercase();
+    if searchable.contains("embedding") {
+        Capabilities {
+            chat: false,
+            streaming: false,
+            tools: false,
+            vision: false,
+            structured_output: false,
+            reasoning: false,
+            embeddings: true,
+        }
+    } else {
+        Capabilities::default()
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum AppError {
     #[error(transparent)]
@@ -615,18 +632,20 @@ impl App {
             let mut errors = Vec::new();
             for remote in remote_models {
                 let ts = now();
+                let remote_id = remote.id;
+                let metadata = remote.metadata;
                 let model = Model {
-                    id: format!("{}/{}", provider.name, remote.id),
+                    id: format!("{}/{}", provider.name, remote_id),
                     provider_id: provider.id.clone(),
-                    upstream_model_id: remote.id.clone(),
-                    display_name: remote.display_name.or(Some(remote.id)),
-                    capabilities: Capabilities::default(),
+                    upstream_model_id: remote_id.clone(),
+                    display_name: remote.display_name.or(Some(remote_id.clone())),
+                    capabilities: discovered_capabilities(&remote_id, &metadata),
                     context_window: None,
                     max_output_tokens: None,
                     pricing: None,
                     enabled: true,
                     source: ModelSource::Discovered,
-                    metadata: remote.metadata,
+                    metadata,
                     created_at: ts,
                     updated_at: ts,
                 };
@@ -2037,6 +2056,12 @@ mod tests {
         assert!(results[0].discovered >= 1);
         let models = app.list_models(Some("mock")).await.expect("list models");
         assert!(models.iter().any(|m| m.id == "mock/mock-model"));
+        let embedding = models
+            .iter()
+            .find(|m| m.id == "mock/text-embedding-3-small")
+            .expect("embedding model");
+        assert!(embedding.capabilities.embeddings);
+        assert!(!embedding.capabilities.chat);
         assert!(models.iter().all(|m| m.source == ModelSource::Discovered));
 
         let tested = app.test_provider("mock").await.expect("test provider");

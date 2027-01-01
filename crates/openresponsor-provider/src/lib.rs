@@ -5,7 +5,8 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use openresponsor_core::{classify_http_status, AuthType, ErrorClass, Provider, ProviderKind};
 use openresponsor_protocol::{
-    gemini_response_to_openai, openai_to_gemini_request, GeminiToOpenAiStream, SseParser,
+    estimate_embedding_tokens, gemini_response_to_openai, normalize_embeddings_response,
+    openai_to_gemini_request, prepare_embeddings_request, GeminiToOpenAiStream, SseParser,
     SseTranslator,
 };
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, RETRY_AFTER};
@@ -63,6 +64,24 @@ pub enum ChatOutcome {
         status: u16,
         content_type: Option<String>,
         stream: ByteStream,
+    },
+    HttpError {
+        status: u16,
+        body: Bytes,
+        class: ErrorClass,
+        retry_after: Option<Duration>,
+    },
+    Transport {
+        class: ErrorClass,
+        message: String,
+    },
+}
+
+pub enum EmbeddingOutcome {
+    Success {
+        status: u16,
+        content_type: Option<String>,
+        body: Bytes,
     },
     HttpError {
         status: u16,
@@ -272,6 +291,74 @@ impl ProviderClient {
         let url = chat_completions_url(provider);
         self.send_chat_like(provider, secret, &url, prepared_body, streaming)
             .await
+    }
+
+    /// Execute an OpenAI Embeddings request against an OpenAI-compatible upstream.
+    pub async fn embeddings(
+        &self,
+        provider: &Provider,
+        secret: Option<&str>,
+        prepared_body: &Value,
+    ) -> Result<EmbeddingOutcome, ProviderError> {
+        if provider.kind.is_anthropic() || provider.kind == ProviderKind::Gemini {
+            return Err(ProviderError::Unsupported(format!(
+                "provider kind '{}' does not support the OpenAI Embeddings API",
+                provider.kind
+            )));
+        }
+        let model = prepared_body
+            .get("model")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ProviderError::InvalidConfig("Embeddings request is missing model".into())
+            })?;
+        let body = prepare_embeddings_request(prepared_body, model)
+            .map_err(|err| ProviderError::InvalidConfig(err.to_string()))?;
+        let input_estimate = estimate_embedding_tokens(&body);
+        let outcome = self
+            .send_chat_like(provider, secret, &embeddings_url(provider), &body, false)
+            .await?;
+        match outcome {
+            ChatOutcome::Success {
+                status,
+                content_type,
+                body,
+            } => {
+                let value: Value = serde_json::from_slice(&body).map_err(|err| {
+                    ProviderError::InvalidResponse(format!(
+                        "invalid embeddings response JSON: {err}"
+                    ))
+                })?;
+                let normalized = normalize_embeddings_response(&value, input_estimate)
+                    .map_err(|err| ProviderError::InvalidResponse(err.to_string()))?;
+                Ok(EmbeddingOutcome::Success {
+                    status,
+                    content_type: Some(
+                        content_type.unwrap_or_else(|| "application/json".to_string()),
+                    ),
+                    body: serde_json::to_vec(&normalized)
+                        .map(Bytes::from)
+                        .map_err(|err| ProviderError::InvalidResponse(err.to_string()))?,
+                })
+            }
+            ChatOutcome::HttpError {
+                status,
+                body,
+                class,
+                retry_after,
+            } => Ok(EmbeddingOutcome::HttpError {
+                status,
+                body,
+                class,
+                retry_after,
+            }),
+            ChatOutcome::Transport { class, message } => {
+                Ok(EmbeddingOutcome::Transport { class, message })
+            }
+            ChatOutcome::Stream { .. } => Err(ProviderError::InvalidResponse(
+                "embeddings upstream unexpectedly returned a stream".to_string(),
+            )),
+        }
     }
 
     /// Execute a prepared Anthropic Messages request (`POST /v1/messages`).
@@ -505,6 +592,15 @@ pub fn models_url(provider: &Provider) -> String {
     }
 }
 
+pub fn embeddings_url(provider: &Provider) -> String {
+    let base = provider.base_url.trim_end_matches('/');
+    if base.ends_with("/embeddings") {
+        base.to_string()
+    } else {
+        format!("{base}/embeddings")
+    }
+}
+
 pub fn gemini_models_url(provider: &Provider) -> String {
     let base = provider.base_url.trim_end_matches('/');
     if base.ends_with("/models") {
@@ -686,6 +782,7 @@ mod tests {
             "https://api.openai.com/v1/chat/completions"
         );
         assert_eq!(models_url(&p), "https://api.openai.com/v1/models");
+        assert_eq!(embeddings_url(&p), "https://api.openai.com/v1/embeddings");
 
         let p = provider(ProviderKind::Ollama, "http://localhost:11434/v1");
         assert_eq!(ollama_tags_url(&p), "http://localhost:11434/api/tags");

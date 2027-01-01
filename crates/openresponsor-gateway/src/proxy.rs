@@ -12,10 +12,10 @@ use openresponsor_core::{
     TokenUsage, UsageRecord,
 };
 use openresponsor_protocol::{
-    anthropic, convert, openai, AnthropicPassthroughTracker, AnthropicToOpenAiStream,
+    anthropic, convert, embeddings, openai, AnthropicPassthroughTracker, AnthropicToOpenAiStream,
     OpenAiPassthroughTracker, OpenAiToAnthropicStream, ResponsesStream, SseTranslator,
 };
-use openresponsor_provider::{include_stream_usage, ChatOutcome, ProviderError};
+use openresponsor_provider::{include_stream_usage, ChatOutcome, EmbeddingOutcome, ProviderError};
 use openresponsor_router::RouteCandidate;
 use openresponsor_usage::compute_cost;
 use serde_json::{json, Value};
@@ -343,6 +343,7 @@ struct Requirements {
     streaming: bool,
     tools: bool,
     vision: bool,
+    embeddings: bool,
 }
 
 struct Candidate {
@@ -386,6 +387,7 @@ fn detect_requirements(body: &Value) -> Requirements {
         streaming,
         tools,
         vision,
+        embeddings: false,
     }
 }
 
@@ -398,6 +400,9 @@ fn capability_violation(model: &Model, requirements: &Requirements) -> Option<&'
     }
     if requirements.vision && !model.capabilities.vision {
         return Some("vision");
+    }
+    if requirements.embeddings && !model.capabilities.embeddings {
+        return Some("embeddings");
     }
     None
 }
@@ -628,6 +633,9 @@ fn prepare_upstream_request(
     streaming: bool,
 ) -> Result<Value, String> {
     match (ingress, upstream) {
+        (IngressProtocol::OpenAiEmbeddings, _) => {
+            Err("Embeddings requests use the dedicated embeddings upstream path.".to_string())
+        }
         (
             IngressProtocol::OpenAiChat | IngressProtocol::OpenAiResponses,
             UpstreamProtocol::OpenAiChat,
@@ -899,6 +907,10 @@ pub(crate) async fn anthropic_messages(
     request: Request,
 ) -> Response {
     handle_proxy(state, IngressProtocol::AnthropicMessages, request).await
+}
+
+pub(crate) async fn embeddings(State(state): State<GatewayState>, request: Request) -> Response {
+    handle_embeddings(state, request).await
 }
 
 async fn handle_proxy(
@@ -1544,6 +1556,9 @@ async fn handle_proxy(
                                 )),
                                 false,
                             ),
+                            (IngressProtocol::OpenAiEmbeddings, _) => {
+                                unreachable!("embeddings requests do not stream")
+                            }
                         };
                     return stream_response(
                         state.clone(),
@@ -1677,6 +1692,632 @@ async fn handle_proxy(
                     return response;
                 }
                 ChatOutcome::Transport { class, message } => {
+                    if let Some(credential) = &credential_option {
+                        state
+                            .inner
+                            .health
+                            .record_failure(&credential.id, class, None, now());
+                        let _ = state
+                            .inner
+                            .store
+                            .update_credential_status(&credential.id, Some(&message), false)
+                            .await;
+                    }
+                    state
+                        .inner
+                        .routing
+                        .record_failure(&candidate.route_id, now());
+                    last_failure = Some((class, message, None));
+                    continue;
+                }
+            }
+        }
+    }
+
+    let Some((class, message, upstream_status)) = last_failure else {
+        let failure = if decrypt_failures > 0 {
+            ApiFailure::internal(
+                protocol,
+                "No usable provider credential could be decrypted.",
+            )
+        } else {
+            ApiFailure::custom(
+                protocol,
+                503,
+                "server_error",
+                "no_available_target",
+                "No route target could be attempted.",
+            )
+        };
+        record_failure(
+            &state,
+            &ctx,
+            failure.status,
+            failure.class,
+            &failure.error_code,
+            None,
+        )
+        .await;
+        return failure.into_response();
+    };
+
+    let failure = if class == ErrorClass::Auth {
+        ApiFailure::custom(
+            protocol,
+            502,
+            "server_error",
+            "upstream_auth_failed",
+            format!("Provider rejected all configured credentials: {message}"),
+        )
+    } else {
+        ApiFailure::from_class(
+            protocol,
+            class,
+            format!("Upstream request failed after {total_attempts} attempt(s): {message}"),
+        )
+    };
+    record_failure(
+        &state,
+        &ctx,
+        failure.status,
+        class,
+        &failure.error_code,
+        upstream_status,
+    )
+    .await;
+    let mut response = failure.into_response();
+    if let Some(model_id) = &ctx.resolved_model {
+        if let Some(provider_name) = &ctx.provider_name {
+            apply_trace_headers(&mut response, model_id, provider_name);
+        }
+    }
+    response
+}
+
+async fn handle_embeddings(state: GatewayState, request: Request) -> Response {
+    let started = Instant::now();
+    let request_id = request
+        .extensions()
+        .get::<RequestId>()
+        .map(|id| id.0.clone())
+        .unwrap_or_else(|| Uuid::now_v7().to_string());
+    let (parts, body) = request.into_parts();
+    let client_ip = peer_ip(&parts.extensions);
+    let user_agent = parts
+        .headers
+        .get(USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .map(ToString::to_string);
+    let protocol = IngressProtocol::OpenAiEmbeddings;
+
+    let auth = match authenticate(
+        &state,
+        &parts.headers,
+        client_ip.as_deref(),
+        "chat",
+        protocol,
+    )
+    .await
+    {
+        Ok(auth) => auth,
+        Err(failure) => {
+            debug!(request_id = %request_id, code = %failure.error_code, "authentication failed");
+            return failure.into_response();
+        }
+    };
+
+    let mut ctx = LogContext {
+        request_id: request_id.clone(),
+        api_key_id: auth.api_key_id.clone(),
+        requested_model: None,
+        resolved_model: None,
+        model_id: None,
+        provider_id: None,
+        provider_name: None,
+        credential_id: None,
+        endpoint: protocol.endpoint(),
+        stream: false,
+        client_ip,
+        user_agent,
+        bytes_in: 0,
+        started,
+    };
+    let _concurrency_permit = match enforce_key_limits(&state, protocol, &auth, &ctx).await {
+        Ok(permit) => permit,
+        Err(failure) => return failure.into_response(),
+    };
+
+    let limit = state.inner.config.server.request_body_limit_bytes;
+    let bytes = match to_bytes(body, limit).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            let failure = ApiFailure::from_class(
+                protocol,
+                ErrorClass::BadRequest,
+                format!("Request body is invalid or exceeds the {limit} byte limit."),
+            );
+            record_failure(
+                &state,
+                &ctx,
+                failure.status,
+                failure.class,
+                &failure.error_code,
+                None,
+            )
+            .await;
+            return failure.into_response();
+        }
+    };
+    ctx.bytes_in = bytes.len() as i64;
+
+    let request_json: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(err) => {
+            let failure = ApiFailure::from_class(
+                protocol,
+                ErrorClass::BadRequest,
+                format!("Invalid JSON request body: {err}."),
+            );
+            record_failure(
+                &state,
+                &ctx,
+                failure.status,
+                failure.class,
+                &failure.error_code,
+                None,
+            )
+            .await;
+            return failure.into_response();
+        }
+    };
+    let Some(requested_model) = request_json
+        .get("model")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+    else {
+        let failure = ApiFailure::from_class(
+            protocol,
+            ErrorClass::BadRequest,
+            "Request body must include a string 'model' field.",
+        );
+        record_failure(
+            &state,
+            &ctx,
+            failure.status,
+            failure.class,
+            &failure.error_code,
+            None,
+        )
+        .await;
+        return failure.into_response();
+    };
+    if requested_model.trim().is_empty() {
+        let failure = ApiFailure::from_class(
+            protocol,
+            ErrorClass::BadRequest,
+            "Request body 'model' field must not be empty.",
+        );
+        record_failure(
+            &state,
+            &ctx,
+            failure.status,
+            failure.class,
+            &failure.error_code,
+            None,
+        )
+        .await;
+        return failure.into_response();
+    }
+    ctx.requested_model = Some(requested_model.clone());
+
+    let validated = match embeddings::prepare_embeddings_request(&request_json, &requested_model) {
+        Ok(value) => value,
+        Err(err) => {
+            let failure = ApiFailure::custom(
+                protocol,
+                400,
+                "invalid_request_error",
+                "invalid_request",
+                err.to_string(),
+            );
+            record_failure(
+                &state,
+                &ctx,
+                failure.status,
+                failure.class,
+                &failure.error_code,
+                None,
+            )
+            .await;
+            return failure.into_response();
+        }
+    };
+
+    if let Err(failure) = enforce_budget(&state, protocol, &auth, &ctx).await {
+        return failure.into_response();
+    }
+
+    let reserved_tokens = embeddings::estimate_embedding_tokens(&validated).max(0) as u64;
+    let mut tpm_reservation = if let Some(api_key) = &auth.api_key {
+        if let Some(limit) = api_key.tpm_limit {
+            match state
+                .inner
+                .limiter
+                .reserve_tpm(&api_key.id, limit, reserved_tokens)
+            {
+                Ok(reservation) => Some(reservation),
+                Err(retry_after) => {
+                    state.inner.metrics.record_rate_limited("tpm");
+                    let failure = ApiFailure::custom(
+                        protocol,
+                        429,
+                        "rate_limit_error",
+                        "rate_limit_exceeded",
+                        format!(
+                            "Token rate limit exceeded: at most {limit} tokens per minute for this API key."
+                        ),
+                    )
+                    .with_retry_after(retry_after.as_secs().max(1));
+                    record_failure(
+                        &state,
+                        &ctx,
+                        failure.status,
+                        failure.class,
+                        &failure.error_code,
+                        None,
+                    )
+                    .await;
+                    return failure.into_response();
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let requirements = Requirements {
+        embeddings: true,
+        ..Requirements::default()
+    };
+    let resolution =
+        match resolve_candidates(&state, protocol, &requested_model, &requirements, &auth).await {
+            Ok(resolution) => resolution,
+            Err(failure) => {
+                record_failure(
+                    &state,
+                    &ctx,
+                    failure.status,
+                    failure.class,
+                    &failure.error_code,
+                    None,
+                )
+                .await;
+                return failure.into_response();
+            }
+        };
+
+    let total_candidates = resolution.candidates.len();
+    let mut total_attempts = 0usize;
+    let mut last_failure: Option<(ErrorClass, String, Option<i32>)> = None;
+    let mut decrypt_failures = 0usize;
+
+    for candidate in resolution.candidates {
+        ctx.resolved_model = Some(candidate.model.id.clone());
+        ctx.model_id = Some(candidate.model.id.clone());
+        ctx.provider_id = Some(candidate.provider.id.clone());
+        ctx.provider_name = Some(candidate.provider.name.clone());
+        ctx.credential_id = None;
+
+        let credentials = match state
+            .inner
+            .store
+            .list_enabled_credentials(&candidate.provider.id)
+            .await
+        {
+            Ok(credentials) => credentials,
+            Err(err) => {
+                error!("failed to load credentials: {err}");
+                let failure =
+                    ApiFailure::internal(protocol, "Failed to load provider credentials.");
+                record_failure(
+                    &state,
+                    &ctx,
+                    failure.status,
+                    failure.class,
+                    &failure.error_code,
+                    None,
+                )
+                .await;
+                return failure.into_response();
+            }
+        };
+        let attempts: Vec<Option<Credential>> = if candidate.provider.auth_type == AuthType::None {
+            vec![None]
+        } else {
+            let ordered = state.inner.health.order_credentials(&credentials, now());
+            if ordered.is_empty() {
+                let failure = ApiFailure::custom(
+                    protocol,
+                    503,
+                    "server_error",
+                    "no_available_credential",
+                    "No enabled credential is configured for this provider.",
+                );
+                record_failure(
+                    &state,
+                    &ctx,
+                    failure.status,
+                    failure.class,
+                    &failure.error_code,
+                    None,
+                )
+                .await;
+                return failure.into_response();
+            }
+            ordered.into_iter().map(Some).collect()
+        };
+
+        let prepared = match embeddings::prepare_embeddings_request(
+            &validated,
+            &candidate.model.upstream_model_id,
+        ) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                let failure = ApiFailure::custom(
+                    protocol,
+                    400,
+                    "invalid_request_error",
+                    "invalid_request",
+                    err.to_string(),
+                );
+                record_failure(
+                    &state,
+                    &ctx,
+                    failure.status,
+                    failure.class,
+                    &failure.error_code,
+                    None,
+                )
+                .await;
+                return failure.into_response();
+            }
+        };
+        let input_estimate = embeddings::estimate_embedding_tokens(&prepared);
+
+        for credential_option in attempts {
+            total_attempts += 1;
+            ctx.credential_id = credential_option
+                .as_ref()
+                .map(|credential| credential.id.clone());
+            let secret = match &credential_option {
+                Some(credential) => match state.inner.vault.decrypt(&credential.secret_encrypted) {
+                    Ok(secret) => Some(secret),
+                    Err(err) => {
+                        error!(credential_id = %credential.id, "failed to decrypt credential: {err}");
+                        decrypt_failures += 1;
+                        let _ = state
+                            .inner
+                            .store
+                            .update_credential_status(
+                                &credential.id,
+                                Some("failed to decrypt credential"),
+                                false,
+                            )
+                            .await;
+                        continue;
+                    }
+                },
+                None => None,
+            };
+
+            let outcome = match state
+                .inner
+                .provider
+                .embeddings(&candidate.provider, secret.as_deref(), &prepared)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    error!(request_id = %request_id, "failed to build upstream embeddings request: {err}");
+                    let failure = match err {
+                        ProviderError::InvalidConfig(message)
+                        | ProviderError::Unsupported(message) => ApiFailure::custom(
+                            protocol,
+                            400,
+                            "invalid_request_error",
+                            "invalid_request",
+                            message,
+                        ),
+                        ProviderError::InvalidResponse(message) => ApiFailure::custom(
+                            protocol,
+                            502,
+                            "server_error",
+                            "upstream_error",
+                            message,
+                        ),
+                        _ => ApiFailure::internal(
+                            protocol,
+                            "Failed to build the upstream embeddings request.",
+                        ),
+                    };
+                    record_failure(
+                        &state,
+                        &ctx,
+                        failure.status,
+                        failure.class,
+                        &failure.error_code,
+                        None,
+                    )
+                    .await;
+                    return failure.into_response();
+                }
+            };
+
+            match outcome {
+                EmbeddingOutcome::Success {
+                    status,
+                    content_type,
+                    body,
+                } => {
+                    state.inner.routing.record_success(&candidate.route_id);
+                    if let Some(credential) = &credential_option {
+                        state.inner.health.record_success(&credential.id);
+                        let _ = state
+                            .inner
+                            .store
+                            .update_credential_status(&credential.id, None, true)
+                            .await;
+                    }
+                    let parsed: Option<Value> = serde_json::from_slice(&body).ok();
+                    let usage = parsed
+                        .as_ref()
+                        .map(|value| {
+                            embeddings::embedding_usage_from_response(value, input_estimate)
+                        })
+                        .unwrap_or(TokenUsage {
+                            input_tokens: input_estimate,
+                            output_tokens: 0,
+                            cached_input_tokens: 0,
+                            reasoning_tokens: 0,
+                            estimated: true,
+                        });
+                    let cost = compute_cost(candidate.model.pricing.as_ref(), &usage);
+                    if let Some(reservation) = tpm_reservation.take() {
+                        reservation.settle(usage.total().max(0) as u64);
+                    }
+                    state.inner.metrics.record_usage(
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.cached_input_tokens,
+                        cost.as_ref().map(|(micros, _)| *micros),
+                    );
+                    let usage_record = make_usage_record(
+                        &ctx,
+                        &usage,
+                        cost,
+                        status as i32,
+                        None,
+                        Some(status as i32),
+                        None,
+                    );
+                    let log = make_request_log(
+                        &ctx,
+                        status as i32,
+                        None,
+                        body.len() as i64,
+                        None,
+                        json!({
+                            "attempts": total_attempts,
+                            "candidates": total_candidates,
+                        }),
+                    );
+                    if let Err(err) = state
+                        .inner
+                        .store
+                        .insert_usage_and_log(&usage_record, &log)
+                        .await
+                    {
+                        warn!(request_id = %request_id, "failed to persist embeddings usage: {err}");
+                    }
+                    let mut response = Response::new(axum::body::Body::from(body));
+                    *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+                    response.headers_mut().insert(
+                        CONTENT_TYPE,
+                        HeaderValue::from_str(
+                            content_type.as_deref().unwrap_or("application/json"),
+                        )
+                        .unwrap_or(HeaderValue::from_static("application/json")),
+                    );
+                    apply_trace_headers(
+                        &mut response,
+                        &candidate.model.id,
+                        &candidate.provider.name,
+                    );
+                    return response;
+                }
+                EmbeddingOutcome::HttpError {
+                    status,
+                    body,
+                    class,
+                    retry_after,
+                } => {
+                    let body_text: String =
+                        String::from_utf8_lossy(&body).chars().take(300).collect();
+                    let message = format!("upstream HTTP {status}: {}", body_text.trim());
+                    if class.retryable_with_another_credential() {
+                        if let Some(credential) = &credential_option {
+                            state.inner.health.record_failure(
+                                &credential.id,
+                                class,
+                                retry_after,
+                                now(),
+                            );
+                            let _ = state
+                                .inner
+                                .store
+                                .update_credential_status(&credential.id, Some(&message), false)
+                                .await;
+                        }
+                        state
+                            .inner
+                            .routing
+                            .record_failure(&candidate.route_id, now());
+                        last_failure = Some((class, message, Some(status as i32)));
+                        continue;
+                    }
+
+                    state.inner.routing.record_success(&candidate.route_id);
+                    let usage = TokenUsage::default();
+                    let usage_record = make_usage_record(
+                        &ctx,
+                        &usage,
+                        None,
+                        status as i32,
+                        Some(class.as_str().to_string()),
+                        Some(status as i32),
+                        None,
+                    );
+                    let log = make_request_log(
+                        &ctx,
+                        status as i32,
+                        Some(class_error_code(class).to_string()),
+                        body.len() as i64,
+                        None,
+                        json!({
+                            "attempts": total_attempts,
+                            "candidates": total_candidates,
+                        }),
+                    );
+                    if let Err(err) = state
+                        .inner
+                        .store
+                        .insert_usage_and_log(&usage_record, &log)
+                        .await
+                    {
+                        warn!(request_id = %request_id, "failed to persist embeddings error: {err}");
+                    }
+                    let is_json = serde_json::from_slice::<Value>(&body).is_ok();
+                    let mut response = Response::new(axum::body::Body::from(body));
+                    *response.status_mut() =
+                        StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
+                    response.headers_mut().insert(
+                        CONTENT_TYPE,
+                        HeaderValue::from_static(if is_json {
+                            "application/json"
+                        } else {
+                            "text/plain"
+                        }),
+                    );
+                    apply_trace_headers(
+                        &mut response,
+                        &candidate.model.id,
+                        &candidate.provider.name,
+                    );
+                    return response;
+                }
+                EmbeddingOutcome::Transport { class, message } => {
                     if let Some(credential) = &credential_option {
                         state
                             .inner
