@@ -360,6 +360,8 @@
       base_url: String(form.get("base_url")).trim(),
       auth_type: form.get("auth_type"),
     };
+    const apiVersion = String(form.get("api_version") || "").trim();
+    if (apiVersion) body.api_version = apiVersion;
     if (secret) body.credential = { label: "default", secret, priority: 1 };
     try {
       await api("/api/v1/providers", { method: "POST", body: JSON.stringify(body) });

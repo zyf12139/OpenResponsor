@@ -127,6 +127,7 @@ fn provider_view(provider: &Provider, credentials: &[Credential]) -> Value {
         "auth_type": provider.auth_type.as_str(),
         "auth_header": provider.auth_header,
         "headers": provider.settings.headers,
+        "api_version": provider.settings.api_version,
         "enabled": provider.enabled,
         "created_at": provider.created_at,
         "updated_at": provider.updated_at,
@@ -404,6 +405,7 @@ pub(crate) async fn create_provider(
             Err(err) => return bad_request(format!("invalid headers: {err}")).into_response(),
         },
     };
+    let api_version = opt_string(&payload, "api_version");
     let secret_input = match payload.get("credential") {
         None | Some(Value::Null) => None,
         Some(credential) => {
@@ -444,6 +446,7 @@ pub(crate) async fn create_provider(
                 auth_type,
                 auth_header: opt_string(&payload, "auth_header"),
                 headers,
+                api_version,
             },
             secret_input,
         )

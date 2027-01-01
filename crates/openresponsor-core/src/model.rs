@@ -11,6 +11,7 @@ use serde_json::Value;
 pub enum ProviderKind {
     OpenAi,
     OpenAiCompatible,
+    AzureOpenAi,
     Anthropic,
     Gemini,
     Ollama,
@@ -21,6 +22,7 @@ impl ProviderKind {
         match self {
             Self::OpenAi => "openai",
             Self::OpenAiCompatible => "openai_compatible",
+            Self::AzureOpenAi => "azure_openai",
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
             Self::Ollama => "ollama",
@@ -46,6 +48,7 @@ impl FromStr for ProviderKind {
         match value.to_ascii_lowercase().replace('-', "_").as_str() {
             "openai" => Ok(Self::OpenAi),
             "openai_compatible" | "compatible" => Ok(Self::OpenAiCompatible),
+            "azure" | "azure_openai" | "azure_openai_compatible" => Ok(Self::AzureOpenAi),
             "anthropic" => Ok(Self::Anthropic),
             "gemini" | "google_gemini" => Ok(Self::Gemini),
             "ollama" => Ok(Self::Ollama),
@@ -137,6 +140,8 @@ impl FromStr for MasterKeySource {
 pub struct ProviderSettings {
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub api_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -183,6 +183,11 @@ impl ProviderClient {
         provider: &Provider,
         secret: Option<&str>,
     ) -> Result<Vec<RemoteModel>, ProviderError> {
+        if provider.kind == ProviderKind::AzureOpenAi {
+            return Err(ProviderError::Unsupported(
+                "Azure OpenAI model discovery is not available; add each deployment manually with its deployment name as the upstream model id".to_string(),
+            ));
+        }
         if provider.kind == ProviderKind::Gemini {
             return self.fetch_gemini_models(provider, secret).await;
         }
@@ -346,7 +351,11 @@ impl ProviderClient {
                 .send_gemini(provider, secret, prepared_body, streaming)
                 .await;
         }
-        let url = chat_completions_url(provider);
+        let model = prepared_body
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let url = chat_completions_url_for(provider, model);
         self.send_chat_like(provider, secret, &url, prepared_body, streaming)
             .await
     }
@@ -374,7 +383,13 @@ impl ProviderClient {
             .map_err(|err| ProviderError::InvalidConfig(err.to_string()))?;
         let input_estimate = estimate_embedding_tokens(&body);
         let outcome = self
-            .send_chat_like(provider, secret, &embeddings_url(provider), &body, false)
+            .send_chat_like(
+                provider,
+                secret,
+                &embeddings_url_for(provider, model),
+                &body,
+                false,
+            )
             .await?;
         match outcome {
             ChatOutcome::Success {
@@ -441,7 +456,13 @@ impl ProviderClient {
         let body = prepare_image_generation_request(prepared_body, model)
             .map_err(|err| ProviderError::InvalidConfig(err.to_string()))?;
         let outcome = self
-            .send_chat_like(provider, secret, &images_url(provider), &body, false)
+            .send_chat_like(
+                provider,
+                secret,
+                &images_url_for(provider, model),
+                &body,
+                false,
+            )
             .await?;
         match outcome {
             ChatOutcome::Success {
@@ -613,7 +634,7 @@ impl ProviderClient {
         let headers = build_headers(provider, secret)?;
         let response = match self
             .http
-            .post(image_multipart_url(provider, operation))
+            .post(image_multipart_url_for(provider, model, operation))
             .headers(headers)
             .multipart(form)
             .timeout(self.timeouts.total)
@@ -757,7 +778,7 @@ impl ProviderClient {
         let headers = build_headers(provider, secret)?;
         let response = match self
             .http
-            .post(audio_transcriptions_url(provider))
+            .post(audio_transcriptions_url_for(provider, model))
             .headers(headers)
             .multipart(form)
             .timeout(self.timeouts.total)
@@ -855,7 +876,7 @@ impl ProviderClient {
         let headers = build_headers(provider, secret)?;
         let response = match self
             .http
-            .post(audio_speech_url(provider))
+            .post(audio_speech_url_for(provider, model))
             .headers(headers)
             .json(&body)
             .timeout(self.timeouts.total)
@@ -1140,11 +1161,22 @@ pub fn include_stream_usage(provider: &Provider) -> bool {
 }
 
 pub fn chat_completions_url(provider: &Provider) -> String {
+    if provider.kind == ProviderKind::AzureOpenAi {
+        return azure_operation_url(provider, "{deployment}", "chat/completions");
+    }
     let base = provider.base_url.trim_end_matches('/');
     if base.ends_with("/chat/completions") {
         base.to_string()
     } else {
         format!("{base}/chat/completions")
+    }
+}
+
+fn chat_completions_url_for(provider: &Provider, deployment: &str) -> String {
+    if provider.kind == ProviderKind::AzureOpenAi {
+        azure_operation_url(provider, deployment, "chat/completions")
+    } else {
+        chat_completions_url(provider)
     }
 }
 
@@ -1167,6 +1199,9 @@ pub fn models_url(provider: &Provider) -> String {
 }
 
 pub fn embeddings_url(provider: &Provider) -> String {
+    if provider.kind == ProviderKind::AzureOpenAi {
+        return azure_operation_url(provider, "{deployment}", "embeddings");
+    }
     let base = provider.base_url.trim_end_matches('/');
     if base.ends_with("/embeddings") {
         base.to_string()
@@ -1175,12 +1210,31 @@ pub fn embeddings_url(provider: &Provider) -> String {
     }
 }
 
+fn embeddings_url_for(provider: &Provider, deployment: &str) -> String {
+    if provider.kind == ProviderKind::AzureOpenAi {
+        azure_operation_url(provider, deployment, "embeddings")
+    } else {
+        embeddings_url(provider)
+    }
+}
+
 pub fn images_url(provider: &Provider) -> String {
+    if provider.kind == ProviderKind::AzureOpenAi {
+        return azure_operation_url(provider, "{deployment}", "images/generations");
+    }
     let base = provider.base_url.trim_end_matches('/');
     if base.ends_with("/images/generations") {
         base.to_string()
     } else {
         format!("{base}/images/generations")
+    }
+}
+
+fn images_url_for(provider: &Provider, deployment: &str) -> String {
+    if provider.kind == ProviderKind::AzureOpenAi {
+        azure_operation_url(provider, deployment, "images/generations")
+    } else {
+        images_url(provider)
     }
 }
 
@@ -1193,6 +1247,17 @@ pub fn image_variations_url(provider: &Provider) -> String {
 }
 
 fn image_multipart_url(provider: &Provider, operation: &str) -> String {
+    if provider.kind == ProviderKind::AzureOpenAi {
+        return azure_operation_url(
+            provider,
+            "{deployment}",
+            if operation == "edit" {
+                "images/edits"
+            } else {
+                "images/variations"
+            },
+        );
+    }
     let base = provider.base_url.trim_end_matches('/');
     let suffix = if operation == "edit" {
         "/images/edits"
@@ -1206,7 +1271,26 @@ fn image_multipart_url(provider: &Provider, operation: &str) -> String {
     }
 }
 
+fn image_multipart_url_for(provider: &Provider, deployment: &str, operation: &str) -> String {
+    if provider.kind == ProviderKind::AzureOpenAi {
+        azure_operation_url(
+            provider,
+            deployment,
+            if operation == "edit" {
+                "images/edits"
+            } else {
+                "images/variations"
+            },
+        )
+    } else {
+        image_multipart_url(provider, operation)
+    }
+}
+
 pub fn audio_transcriptions_url(provider: &Provider) -> String {
+    if provider.kind == ProviderKind::AzureOpenAi {
+        return azure_operation_url(provider, "{deployment}", "audio/transcriptions");
+    }
     let base = provider.base_url.trim_end_matches('/');
     if base.ends_with("/audio/transcriptions") {
         base.to_string()
@@ -1215,13 +1299,76 @@ pub fn audio_transcriptions_url(provider: &Provider) -> String {
     }
 }
 
+fn audio_transcriptions_url_for(provider: &Provider, deployment: &str) -> String {
+    if provider.kind == ProviderKind::AzureOpenAi {
+        azure_operation_url(provider, deployment, "audio/transcriptions")
+    } else {
+        audio_transcriptions_url(provider)
+    }
+}
+
 pub fn audio_speech_url(provider: &Provider) -> String {
+    if provider.kind == ProviderKind::AzureOpenAi {
+        return azure_operation_url(provider, "{deployment}", "audio/speech");
+    }
     let base = provider.base_url.trim_end_matches('/');
     if base.ends_with("/audio/speech") {
         base.to_string()
     } else {
         format!("{base}/audio/speech")
     }
+}
+
+fn audio_speech_url_for(provider: &Provider, deployment: &str) -> String {
+    if provider.kind == ProviderKind::AzureOpenAi {
+        azure_operation_url(provider, deployment, "audio/speech")
+    } else {
+        audio_speech_url(provider)
+    }
+}
+
+fn azure_operation_url(provider: &Provider, deployment: &str, operation: &str) -> String {
+    let base = provider.base_url.trim_end_matches('/');
+    let base = base.strip_suffix("/openai").unwrap_or(base);
+    let deployment = if deployment.is_empty() {
+        "{deployment}".to_string()
+    } else {
+        escape_path_segment(deployment)
+    };
+    let api_version = provider
+        .settings
+        .api_version
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("2024-02-01");
+    format!(
+        "{base}/openai/deployments/{deployment}/{operation}?api-version={}",
+        escape_query_value(api_version)
+    )
+}
+
+fn escape_path_segment(value: &str) -> String {
+    percent_encode(value, true)
+}
+
+fn escape_query_value(value: &str) -> String {
+    percent_encode(value, false)
+}
+
+fn percent_encode(value: &str, allow_path_segment: bool) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        let safe = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'.' | b'~')
+            || (allow_path_segment && byte == b':');
+        if safe {
+            encoded.push(byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push_str(&format!("{byte:02X}"));
+        }
+    }
+    encoded
 }
 
 pub fn gemini_models_url(provider: &Provider) -> String {
@@ -1288,6 +1435,8 @@ pub fn build_headers(
             let header_name = provider.auth_header.as_deref().unwrap_or_else(|| {
                 if provider.kind == ProviderKind::Gemini {
                     "x-goog-api-key"
+                } else if provider.kind == ProviderKind::AzureOpenAi {
+                    "api-key"
                 } else {
                     "x-api-key"
                 }
@@ -1488,6 +1637,63 @@ mod tests {
         p.auth_type = AuthType::None;
         let headers = build_headers(&p, None).expect("headers");
         assert!(headers.is_empty());
+    }
+
+    #[test]
+    fn azure_urls_use_deployment_and_api_version() {
+        let mut p = provider(
+            ProviderKind::AzureOpenAi,
+            "https://resource.openai.azure.com",
+        );
+        p.auth_type = AuthType::Header;
+        p.auth_header = Some("api-key".to_string());
+        p.settings.api_version = Some("2024-06-01 preview".to_string());
+
+        assert_eq!(
+            chat_completions_url_for(&p, "gpt 4o/prod"),
+            "https://resource.openai.azure.com/openai/deployments/gpt%204o%2Fprod/chat/completions?api-version=2024-06-01%20preview"
+        );
+        assert_eq!(
+            embeddings_url_for(&p, "embed-prod"),
+            "https://resource.openai.azure.com/openai/deployments/embed-prod/embeddings?api-version=2024-06-01%20preview"
+        );
+        assert_eq!(
+            audio_speech_url_for(&p, "tts-prod"),
+            "https://resource.openai.azure.com/openai/deployments/tts-prod/audio/speech?api-version=2024-06-01%20preview"
+        );
+    }
+
+    #[test]
+    fn azure_defaults_to_api_key_header_and_api_version() {
+        let mut p = provider(
+            ProviderKind::AzureOpenAi,
+            "https://resource.openai.azure.com/openai/",
+        );
+        p.auth_type = AuthType::Header;
+        p.auth_header = None;
+        let headers = build_headers(&p, Some("azure-secret")).expect("headers");
+        assert_eq!(headers.get("api-key").unwrap(), "azure-secret");
+        assert_eq!(
+            chat_completions_url_for(&p, "deployment"),
+            "https://resource.openai.azure.com/openai/deployments/deployment/chat/completions?api-version=2024-02-01"
+        );
+    }
+
+    #[tokio::test]
+    async fn azure_model_discovery_returns_stable_unsupported_error() {
+        let client = ProviderClient::new(UpstreamTimeouts::default()).expect("client");
+        let p = provider(
+            ProviderKind::AzureOpenAi,
+            "https://resource.openai.azure.com",
+        );
+        let err = client
+            .list_models(&p, Some("azure-secret"))
+            .await
+            .expect_err("Azure discovery must be explicit");
+        assert_eq!(
+            err.to_string(),
+            "operation is not supported: Azure OpenAI model discovery is not available; add each deployment manually with its deployment name as the upstream model id"
+        );
     }
 
     #[test]

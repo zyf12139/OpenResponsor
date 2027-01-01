@@ -373,6 +373,8 @@ impl App {
                     Some("x-goog-api-key".to_string())
                 } else if input.kind.is_anthropic() {
                     Some("x-api-key".to_string())
+                } else if input.kind == ProviderKind::AzureOpenAi {
+                    Some("api-key".to_string())
                 } else {
                     None
                 }
@@ -390,6 +392,7 @@ impl App {
             auth_header,
             settings: ProviderSettings {
                 headers: input.headers,
+                api_version: input.api_version,
             },
             enabled: true,
             created_at: ts,
@@ -1055,6 +1058,10 @@ impl App {
                                     .and_then(Value::as_str)
                                     .map(ToString::to_string),
                                 headers,
+                                api_version: entry
+                                    .get("api_version")
+                                    .and_then(Value::as_str)
+                                    .map(ToString::to_string),
                             },
                             None,
                         )
@@ -1690,6 +1697,7 @@ pub struct AddProviderInput {
     pub auth_type: AuthType,
     pub auth_header: Option<String>,
     pub headers: std::collections::BTreeMap<String, String>,
+    pub api_version: Option<String>,
 }
 
 pub struct SecretInput {
@@ -1889,7 +1897,9 @@ fn normalize_base_url(input: &str) -> Result<String, AppError> {
 pub fn default_auth_type(kind: ProviderKind) -> AuthType {
     match kind {
         ProviderKind::Ollama => AuthType::None,
-        ProviderKind::Anthropic | ProviderKind::Gemini => AuthType::Header,
+        ProviderKind::Anthropic | ProviderKind::Gemini | ProviderKind::AzureOpenAi => {
+            AuthType::Header
+        }
         ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => AuthType::Bearer,
     }
 }
@@ -1960,6 +1970,7 @@ mod tests {
                     auth_type: AuthType::Bearer,
                     auth_header: None,
                     headers: BTreeMap::new(),
+                    api_version: None,
                 },
                 Some(SecretInput {
                     label: "primary".to_string(),
@@ -1995,6 +2006,7 @@ mod tests {
                     auth_type: AuthType::Bearer,
                     auth_header: None,
                     headers: BTreeMap::new(),
+                    api_version: None,
                 },
                 None,
             )
@@ -2065,6 +2077,7 @@ mod tests {
                     auth_type: AuthType::Bearer,
                     auth_header: None,
                     headers: BTreeMap::new(),
+                    api_version: None,
                 },
                 None,
             )
@@ -2081,6 +2094,7 @@ mod tests {
                     auth_type: AuthType::Bearer,
                     auth_header: None,
                     headers: BTreeMap::new(),
+                    api_version: None,
                 },
                 None,
             )
@@ -2107,6 +2121,7 @@ mod tests {
                 auth_type: AuthType::Bearer,
                 auth_header: None,
                 headers: BTreeMap::new(),
+                api_version: None,
             },
             Some(SecretInput {
                 label: "test".to_string(),
@@ -2173,6 +2188,7 @@ mod tests {
                     auth_type: default_auth_type(ProviderKind::Anthropic),
                     auth_header: None,
                     headers: BTreeMap::new(),
+                    api_version: None,
                 },
                 Some(SecretInput {
                     label: "work".to_string(),
@@ -2194,6 +2210,7 @@ mod tests {
                 auth_type: AuthType::Bearer,
                 auth_header: None,
                 headers: BTreeMap::new(),
+                api_version: None,
             },
             Some(SecretInput {
                 label: "work".to_string(),

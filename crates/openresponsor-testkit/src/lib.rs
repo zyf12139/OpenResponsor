@@ -7,7 +7,7 @@ use async_stream::stream;
 use axum::body::{Body, Bytes};
 use axum::extract::{Multipart, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
@@ -70,6 +70,14 @@ impl MockUpstream {
             .route("/v1/models", get(models_handler))
             .route("/v1/chat/completions", post(chat_handler))
             .route("/v1/embeddings", post(embeddings_handler))
+            .route(
+                "/openai/deployments/{deployment}/chat/completions",
+                post(chat_handler),
+            )
+            .route(
+                "/openai/deployments/{deployment}/embeddings",
+                post(embeddings_handler),
+            )
             .route("/v1/images/generations", post(images_handler))
             .route("/v1/images/edits", post(image_edits_handler))
             .route("/v1/images/variations", post(image_variations_handler))
@@ -229,14 +237,19 @@ async fn models_handler(State(inner): State<Arc<MockInner>>, headers: HeaderMap)
 async fn embeddings_handler(
     State(inner): State<Arc<MockInner>>,
     headers: HeaderMap,
+    uri: Uri,
     body: Bytes,
 ) -> Response {
     let body_json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let authorization = header_string(&headers, AUTHORIZATION.as_str());
-    let api_key_header = header_string(&headers, "x-api-key");
+    let api_key_header =
+        header_string(&headers, "api-key").or_else(|| header_string(&headers, "x-api-key"));
     inner.requests.lock().expect("lock").push(RecordedRequest {
         method: "POST".to_string(),
-        path: "/v1/embeddings".to_string(),
+        path: uri
+            .path_and_query()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| uri.path().to_string()),
         authorization,
         api_key_header,
         body: body_json.clone(),
@@ -760,14 +773,19 @@ fn gemini_stream_response(_model: &str, config: &MockConfig) -> Response {
 async fn chat_handler(
     State(inner): State<Arc<MockInner>>,
     headers: HeaderMap,
+    uri: Uri,
     body: Bytes,
 ) -> Response {
     let body_json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let authorization = header_string(&headers, AUTHORIZATION.as_str());
-    let api_key_header = header_string(&headers, "x-api-key");
+    let api_key_header =
+        header_string(&headers, "api-key").or_else(|| header_string(&headers, "x-api-key"));
     inner.requests.lock().expect("lock").push(RecordedRequest {
         method: "POST".to_string(),
-        path: "/v1/chat/completions".to_string(),
+        path: uri
+            .path_and_query()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| uri.path().to_string()),
         authorization: authorization.clone(),
         api_key_header: api_key_header.clone(),
         body: body_json.clone(),

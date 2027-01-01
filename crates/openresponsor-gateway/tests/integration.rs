@@ -147,6 +147,53 @@ impl Harness {
         (provider, model)
     }
 
+    async fn seed_azure_provider(&self, secret: &str) -> (Provider, Model) {
+        let ts = now();
+        let provider = Provider {
+            id: new_id(),
+            name: "azure".to_string(),
+            kind: ProviderKind::AzureOpenAi,
+            display_name: Some("Mock Azure OpenAI".to_string()),
+            base_url: self.mock.base_url(),
+            auth_type: AuthType::Header,
+            auth_header: None,
+            settings: ProviderSettings {
+                api_version: Some("2024-06-01".to_string()),
+                ..ProviderSettings::default()
+            },
+            enabled: true,
+            created_at: ts,
+            updated_at: ts,
+        };
+        self.store
+            .insert_provider(&provider)
+            .await
+            .expect("insert Azure provider");
+        let credential = Credential {
+            id: new_id(),
+            provider_id: provider.id.clone(),
+            label: "azure-cred".to_string(),
+            secret_encrypted: self
+                .vault
+                .encrypt(secret)
+                .expect("encrypt Azure credential"),
+            metadata: json!({}),
+            priority: 1,
+            enabled: true,
+            expires_at: None,
+            last_used_at: None,
+            last_error: None,
+            created_at: ts,
+            updated_at: ts,
+        };
+        self.store
+            .insert_credential(&credential)
+            .await
+            .expect("insert Azure credential");
+        let model = self.add_model(&provider, "gpt-4o-deployment", None).await;
+        (provider, model)
+    }
+
     async fn add_model(
         &self,
         provider: &Provider,
@@ -1425,6 +1472,138 @@ async fn embeddings_proxy_supports_strings_arrays_limits_and_errors() {
     assert_eq!(response.status(), 400);
     let body: Value = response.json().await.expect("upstream error");
     assert_eq!(body["error"]["code"], "bad_input");
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn azure_openai_uses_deployment_urls_and_api_key_header() {
+    let harness = Harness::start().await;
+    let client = harness.client();
+    let (provider, chat_model) = harness.seed_azure_provider("azure-upstream-secret").await;
+    let embedding_model = harness
+        .add_model(&provider, "text-embedding-deployment", None)
+        .await;
+    let (key, _) = harness.create_key(None).await;
+
+    let response = post_chat(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": chat_model.id,
+            "messages": [{"role": "user", "content": "hello Azure"}]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.expect("Azure chat response");
+    assert_eq!(body["object"], "chat.completion");
+
+    let chat_request = harness
+        .mock
+        .requests()
+        .into_iter()
+        .find(|request| {
+            request
+                .path
+                .contains("/openai/deployments/gpt-4o-deployment/")
+        })
+        .expect("Azure chat upstream request");
+    assert_eq!(
+        chat_request.path,
+        "/openai/deployments/gpt-4o-deployment/chat/completions?api-version=2024-06-01"
+    );
+    assert_eq!(
+        chat_request.api_key_header.as_deref(),
+        Some("azure-upstream-secret")
+    );
+    assert!(chat_request.authorization.is_none());
+    assert_eq!(chat_request.body["model"], "gpt-4o-deployment");
+
+    let response = post_embeddings(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": embedding_model.id,
+            "input": ["one", "two"]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.expect("Azure embeddings response");
+    assert_eq!(body["data"].as_array().expect("embedding data").len(), 2);
+
+    let embedding_request = harness
+        .mock
+        .requests()
+        .into_iter()
+        .find(|request| {
+            request
+                .path
+                .contains("/openai/deployments/text-embedding-deployment/")
+        })
+        .expect("Azure embeddings upstream request");
+    assert_eq!(
+        embedding_request.path,
+        "/openai/deployments/text-embedding-deployment/embeddings?api-version=2024-06-01"
+    );
+    assert_eq!(
+        embedding_request.api_key_header.as_deref(),
+        Some("azure-upstream-secret")
+    );
+    assert_eq!(embedding_request.body["model"], "text-embedding-deployment");
+
+    harness.mock.force_error_for_model(
+        "gpt-4o-deployment",
+        400,
+        json!({
+            "error": {
+                "message": "invalid Azure credential",
+                "type": "invalid_request_error",
+                "code": "invalid_api_key"
+            }
+        }),
+    );
+    let response = post_chat(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": chat_model.id,
+            "messages": [{"role": "user", "content": "this should fail"}]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+    let body: Value = response.json().await.expect("Azure upstream error");
+    assert_eq!(body["error"]["code"], "invalid_api_key");
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn azure_model_sync_explains_manual_deployments() {
+    let harness = Harness::start().await;
+    let client = harness.client();
+    harness.seed_azure_provider("azure-upstream-secret").await;
+    harness.set_admin_token("admin-test-token").await;
+
+    let response = client
+        .post(format!("{}/api/v1/providers/azure/sync", harness.base_url))
+        .header("authorization", "Bearer admin-test-token")
+        .send()
+        .await
+        .expect("sync Azure models");
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.expect("Azure sync response");
+    assert_eq!(body["results"][0]["provider"], "azure");
+    assert_eq!(body["results"][0]["discovered"], 0);
+    assert_eq!(
+        body["results"][0]["error"],
+        "operation is not supported: Azure OpenAI model discovery is not available; add each deployment manually with its deployment name as the upstream model id"
+    );
 
     harness.shutdown().await;
 }

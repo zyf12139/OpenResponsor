@@ -4,7 +4,7 @@
 
 A local-first, cross-platform model API gateway and centralized model manager written in Rust.
 
-> 当前进度：M0 工程底座 + M1 OpenAI-compatible 代理闭环 + M2 多提供商/多协议与虚拟模型路由 + M3 配额、管理 API 与可观测性 + M4 内嵌管理 Web UI 管理闭环 + M5 Responses、Gemini Provider、Embeddings、Images、Audio Transcriptions、Audio Speech 与 Images edit/variations 第一切片。
+> 当前进度：M0 工程底座 + M1 OpenAI-compatible 代理闭环 + M2 多提供商/多协议与虚拟模型路由 + M3 配额、管理 API 与可观测性 + M4 内嵌管理 Web UI 管理闭环 + M5 Responses、Gemini Provider、Azure OpenAI、Embeddings、Images、Audio Transcriptions、Audio Speech 与 Images edit/variations 第一切片。
 > Web UI、协议扩展与桌面端等后续里程碑见会话规划 `plan.md` 与下文「当前范围」。
 
 ## 特性（M0–M5）
@@ -115,6 +115,28 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 ```
 
 当前 Gemini 适配支持文本、多轮消息、system instruction、基本函数工具、非流式与基本 SSE；图片/文件输入、结构化输出专属参数及其他未支持字段会返回明确的 `400 invalid_request`。
+
+### 使用 Azure OpenAI 提供商
+
+Azure OpenAI 使用资源 endpoint、deployment 名称和 `api-version` 构建上游请求，并默认通过 `api-key` header 发送凭据。Azure deployment 不是全局 OpenAI 模型目录，因此不会调用 `/models` 假装发现目录；请把 deployment 名称作为 `upstream_model_id` 手动添加模型。
+
+```bash
+openresponsor --data-dir ./data provider add \
+  --name azure --kind azure_openai \
+  --base-url https://my-resource.openai.azure.com \
+  --api-version 2024-02-01 \
+  --api-key-env AZURE_OPENAI_API_KEY
+
+openresponsor --data-dir ./data model add \
+  --provider azure --upstream-id my-gpt4o-deployment
+
+curl http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer or_live_xxx" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"azure/my-gpt4o-deployment","messages":[{"role":"user","content":"hi"}]}'
+```
+
+Azure 复用现有 OpenAI-compatible chat、embeddings、images 和 audio 端点；请求会发送到 `/openai/deployments/{deployment}/{operation}?api-version=...`。模型同步/Provider 测试中的 Azure discovery 会返回明确提示，要求管理员手动添加 deployment。
 
 ### 使用 OpenAI Responses API
 
@@ -297,7 +319,7 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 | `init` | 初始化数据目录、`config.toml`、SQLite 数据库、master key、admin token |
 | `doctor` | 检查配置、数据库、master key、admin token、监听配置；失败返回非零退出码 |
 | `serve` | 前台启动代理服务，支持 Ctrl-C/SIGTERM 优雅关闭 |
-| `provider add --name --kind --base-url [--auth-type] [--auth-header] [--header K=V] [--api-key-env V]` | 添加提供商（`--kind openai / openai-compatible / anthropic / ollama`），可选同时写入首个凭据 |
+| `provider add --name --kind --base-url [--auth-type] [--auth-header] [--api-version] [--header K=V] [--api-key-env V]` | 添加提供商（`--kind openai / openai-compatible / azure_openai / anthropic / ollama`），可选同时写入首个凭据 |
 | `provider credential-add --provider --label [--api-key-env V] [--priority]` | 为已有提供商添加凭据（优先级数字越小越先尝试） |
 | `provider list` / `provider test <name>` / `provider remove <name>` | 查看 / 测试远端模型列表 / 删除提供商（级联凭据、模型与路由目标） |
 | `model sync [--provider]` | 从提供商发现模型并 upsert（不覆盖 `manual` 模型） |
@@ -499,6 +521,7 @@ enabled = true
 - Gemini 原生 Provider：`models` 发现、`generateContent`/`streamGenerateContent`、文本/多轮/system instruction/函数工具转换、usage metadata、认证与错误映射
 - OpenAI Embeddings `/v1/embeddings` 最小适配：单字符串/字符串数组、encoding format、dimensions、usage、模型能力发现、鉴权/路由/限流/预算/凭据轮换与错误透传
 - OpenAI Images `/v1/images/generations`、`/v1/images/edits`、`/v1/images/variations` 最小适配：JSON 生成与 multipart 编辑/变体、mask、URL/base64 响应、模型能力发现、鉴权/路由/限流/预算/凭据轮换与错误透传
+- Azure OpenAI 上游适配：deployment URL、`api-version`、`api-key` header，以及 chat/embeddings/images/audio 的 OpenAI-compatible 调用；Azure 模型目录要求手动添加 deployment
 - 同协议透传、OpenAI ↔ Anthropic 请求/响应/SSE 双向转换（含工具调用、图片、用量映射）
 - 虚拟模型与目标管理；failover/weighted/round_robin；跨模型/提供商/协议故障转移；目标级熔断；凭据轮换与冷却
 - 能力检查与目标过滤；模型目录同步、手动添加/更新与价格元数据；用量/成本/请求日志
@@ -512,7 +535,7 @@ enabled = true
 
 - 桌面端
 - Responses 的完整状态持久化、previous response/conversation、reasoning 专属事件、图像输入与更完整的工具事件语义
-- Azure OpenAI、Image edit/variation、Audio 等端点
+- 更完整的 Azure 专属能力发现与资源级 deployment 管理
 - 模型内置价格目录、后台自动清理任务
 - 更复杂的路由条件（按请求参数/上下文窗口选择目标）与参数级策略
 

@@ -132,6 +132,9 @@ enum ProviderCommand {
         auth_type: Option<AuthType>,
         #[arg(long)]
         auth_header: Option<String>,
+        /// Azure OpenAI API version, for example 2024-02-01
+        #[arg(long)]
+        api_version: Option<String>,
         /// Extra upstream header in NAME=VALUE form (repeatable)
         #[arg(long = "header", value_name = "NAME=VALUE")]
         headers: Vec<String>,
@@ -545,6 +548,7 @@ async fn cmd_provider(loaded: LoadedConfig, command: ProviderCommand, json: bool
             display_name,
             auth_type,
             auth_header,
+            api_version,
             headers,
             api_key,
             api_key_env,
@@ -587,6 +591,7 @@ async fn cmd_provider(loaded: LoadedConfig, command: ProviderCommand, json: bool
                         auth_type,
                         auth_header,
                         headers: parsed_headers,
+                        api_version,
                     },
                     secret_input,
                 )
