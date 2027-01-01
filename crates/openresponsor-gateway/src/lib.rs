@@ -90,6 +90,7 @@ impl GatewayState {
                 "/v1/audio/transcriptions",
                 post(proxy::audio_transcriptions),
             )
+            .route("/v1/audio/speech", post(proxy::audio_speech))
             .route("/v1/messages", post(proxy::anthropic_messages))
             .route("/api/v1/overview", get(admin::overview))
             .route(

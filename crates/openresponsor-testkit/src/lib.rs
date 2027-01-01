@@ -75,6 +75,7 @@ impl MockUpstream {
                 "/v1/audio/transcriptions",
                 post(audio_transcriptions_handler),
             )
+            .route("/v1/audio/speech", post(audio_speech_handler))
             .route("/v1/messages", post(anthropic_handler))
             .route("/v1beta/models", get(gemini_models_handler))
             .route("/v1beta/{*path}", post(gemini_path_handler))
@@ -216,7 +217,8 @@ async fn models_handler(State(inner): State<Arc<MockInner>>, headers: HeaderMap)
                 {"id": "mock-model-2", "object": "model", "created": 0, "owned_by": "mock"},
                 {"id": "text-embedding-3-small", "object": "model", "created": 0, "owned_by": "mock"},
                 {"id": "dall-e-3", "object": "model", "created": 0, "owned_by": "mock"},
-                {"id": "whisper-1", "object": "model", "created": 0, "owned_by": "mock"}
+                {"id": "whisper-1", "object": "model", "created": 0, "owned_by": "mock"},
+                {"id": "tts-1", "object": "model", "created": 0, "owned_by": "mock"}
             ]
         }),
     )
@@ -449,6 +451,48 @@ async fn audio_transcriptions_handler(
         ),
         _ => json_response(200, json!({"text": "Hello from transcription"})),
     }
+}
+
+async fn audio_speech_handler(
+    State(inner): State<Arc<MockInner>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let body_json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let authorization = header_string(&headers, AUTHORIZATION.as_str());
+    let api_key_header = header_string(&headers, "x-api-key");
+    inner.requests.lock().expect("lock").push(RecordedRequest {
+        method: "POST".to_string(),
+        path: "/v1/audio/speech".to_string(),
+        authorization,
+        api_key_header,
+        body: body_json.clone(),
+    });
+    let config = inner.config.lock().expect("lock").clone();
+    if let Some((status, body)) = &config.forced_error {
+        return json_response(*status, body.clone());
+    }
+    let model = body_json
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("tts-1")
+        .to_string();
+    if let Some((status, body)) = config.model_errors.get(&model) {
+        return json_response(*status, body.clone());
+    }
+    let response_format = body_json
+        .get("response_format")
+        .and_then(Value::as_str)
+        .unwrap_or("mp3");
+    let (content_type, marker) = match response_format {
+        "opus" => ("audio/ogg", b"FAKE-OPUS".as_slice()),
+        "aac" => ("audio/aac", b"FAKE-AAC".as_slice()),
+        "flac" => ("audio/flac", b"FAKE-FLAC".as_slice()),
+        "wav" => ("audio/wav", b"FAKE-WAV".as_slice()),
+        "pcm" => ("audio/pcm", b"FAKE-PCM".as_slice()),
+        _ => ("audio/mpeg", b"FAKE-MP3".as_slice()),
+    };
+    audio_response(200, marker, content_type)
 }
 
 async fn ollama_tags_handler(State(inner): State<Arc<MockInner>>, headers: HeaderMap) -> Response {
@@ -956,6 +1000,16 @@ fn json_response(status: u16, body: Value) -> Response {
 
 fn text_response(status: u16, body: &str, content_type: &'static str) -> Response {
     let mut response = Response::new(Body::from(body.to_string()));
+    *response.status_mut() =
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    response
+}
+
+fn audio_response(status: u16, body: &[u8], content_type: &'static str) -> Response {
+    let mut response = Response::new(Body::from(body.to_vec()));
     *response.status_mut() =
         StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     response

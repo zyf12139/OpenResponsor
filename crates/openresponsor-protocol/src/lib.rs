@@ -6,6 +6,7 @@ pub mod gemini;
 pub mod images;
 pub mod openai;
 pub mod responses;
+pub mod speech;
 pub mod sse;
 pub mod stream;
 
@@ -15,5 +16,6 @@ pub use embeddings::*;
 pub use gemini::*;
 pub use images::*;
 pub use responses::*;
+pub use speech::*;
 pub use sse::{SseError, SseEvent, SseParser};
 pub use stream::*;

@@ -12,6 +12,7 @@ pub(crate) enum IngressProtocol {
     OpenAiEmbeddings,
     OpenAiImages,
     OpenAiAudioTranscriptions,
+    OpenAiAudioSpeech,
     AnthropicMessages,
 }
 
@@ -23,6 +24,7 @@ impl IngressProtocol {
             Self::OpenAiEmbeddings => "/v1/embeddings",
             Self::OpenAiImages => "/v1/images/generations",
             Self::OpenAiAudioTranscriptions => "/v1/audio/transcriptions",
+            Self::OpenAiAudioSpeech => "/v1/audio/speech",
             Self::AnthropicMessages => "/v1/messages",
         }
     }
@@ -61,7 +63,8 @@ impl ApiFailure {
             | IngressProtocol::OpenAiResponses
             | IngressProtocol::OpenAiEmbeddings
             | IngressProtocol::OpenAiImages
-            | IngressProtocol::OpenAiAudioTranscriptions => openai::error_response(class, message),
+            | IngressProtocol::OpenAiAudioTranscriptions
+            | IngressProtocol::OpenAiAudioSpeech => openai::error_response(class, message),
             IngressProtocol::AnthropicMessages => anthropic::error_response(class, message),
         };
         let error_code = match protocol {
@@ -69,7 +72,8 @@ impl ApiFailure {
             | IngressProtocol::OpenAiResponses
             | IngressProtocol::OpenAiEmbeddings
             | IngressProtocol::OpenAiImages
-            | IngressProtocol::OpenAiAudioTranscriptions => body
+            | IngressProtocol::OpenAiAudioTranscriptions
+            | IngressProtocol::OpenAiAudioSpeech => body
                 .pointer("/error/code")
                 .and_then(Value::as_str)
                 .unwrap_or("error")
@@ -107,6 +111,9 @@ impl ApiFailure {
             | IngressProtocol::OpenAiEmbeddings
             | IngressProtocol::OpenAiImages
             | IngressProtocol::OpenAiAudioTranscriptions => {
+                openai::error_body(message, error_type, Some(code))
+            }
+            IngressProtocol::OpenAiAudioSpeech => {
                 openai::error_body(message, error_type, Some(code))
             }
             IngressProtocol::AnthropicMessages => anthropic::error_body(message, error_type),

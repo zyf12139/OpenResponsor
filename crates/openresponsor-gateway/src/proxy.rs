@@ -12,12 +12,13 @@ use openresponsor_core::{
     TokenUsage, UsageRecord,
 };
 use openresponsor_protocol::{
-    anthropic, audio, convert, embeddings, images, openai, AnthropicPassthroughTracker,
+    anthropic, audio, convert, embeddings, images, openai, speech, AnthropicPassthroughTracker,
     AnthropicToOpenAiStream, OpenAiPassthroughTracker, OpenAiToAnthropicStream, ResponsesStream,
     SseTranslator,
 };
 use openresponsor_provider::{
     include_stream_usage, AudioOutcome, ChatOutcome, EmbeddingOutcome, ImageOutcome, ProviderError,
+    SpeechOutcome,
 };
 use openresponsor_router::RouteCandidate;
 use openresponsor_usage::compute_cost;
@@ -654,7 +655,8 @@ fn prepare_upstream_request(
         (
             IngressProtocol::OpenAiEmbeddings
             | IngressProtocol::OpenAiImages
-            | IngressProtocol::OpenAiAudioTranscriptions,
+            | IngressProtocol::OpenAiAudioTranscriptions
+            | IngressProtocol::OpenAiAudioSpeech,
             _,
         ) => Err("Specialized requests use their dedicated upstream path.".to_string()),
         (
@@ -946,6 +948,10 @@ pub(crate) async fn audio_transcriptions(
     request: Request,
 ) -> Response {
     handle_audio_transcriptions(state, request).await
+}
+
+pub(crate) async fn audio_speech(State(state): State<GatewayState>, request: Request) -> Response {
+    handle_audio_speech(state, request).await
 }
 
 async fn handle_proxy(
@@ -1599,6 +1605,9 @@ async fn handle_proxy(
                             }
                             (IngressProtocol::OpenAiAudioTranscriptions, _) => {
                                 unreachable!("audio transcription requests do not stream")
+                            }
+                            (IngressProtocol::OpenAiAudioSpeech, _) => {
+                                unreachable!("audio speech requests do not stream")
                             }
                         };
                     return stream_response(
@@ -3075,6 +3084,13 @@ async fn audio_failure(state: &GatewayState, ctx: &LogContext, failure: ApiFailu
     failure.into_response()
 }
 
+fn summarize_speech_error(body: &[u8]) -> String {
+    match std::str::from_utf8(body) {
+        Ok(text) => text.trim().chars().take(300).collect(),
+        Err(_) => format!("binary upstream error body ({} bytes)", body.len()),
+    }
+}
+
 async fn handle_audio_transcriptions(state: GatewayState, request: Request) -> Response {
     let started = Instant::now();
     let request_id = request
@@ -3801,6 +3817,555 @@ async fn handle_audio_transcriptions(state: GatewayState, request: Request) -> R
                     return response;
                 }
                 AudioOutcome::Transport { class, message } => {
+                    if let Some(credential) = &credential_option {
+                        state
+                            .inner
+                            .health
+                            .record_failure(&credential.id, class, None, now());
+                        let _ = state
+                            .inner
+                            .store
+                            .update_credential_status(&credential.id, Some(&message), false)
+                            .await;
+                    }
+                    state
+                        .inner
+                        .routing
+                        .record_failure(&candidate.route_id, now());
+                    last_failure = Some((class, message, None));
+                    continue;
+                }
+            }
+        }
+    }
+
+    let Some((class, message, upstream_status)) = last_failure else {
+        let failure = if decrypt_failures > 0 {
+            ApiFailure::internal(
+                protocol,
+                "No usable provider credential could be decrypted.",
+            )
+        } else {
+            ApiFailure::custom(
+                protocol,
+                503,
+                "server_error",
+                "no_available_target",
+                "No route target could be attempted.",
+            )
+        };
+        return audio_failure(&state, &ctx, failure).await;
+    };
+
+    let failure = if class == ErrorClass::Auth {
+        ApiFailure::custom(
+            protocol,
+            502,
+            "server_error",
+            "upstream_auth_failed",
+            format!("Provider rejected all configured credentials: {message}"),
+        )
+    } else {
+        ApiFailure::from_class(
+            protocol,
+            class,
+            format!("Upstream request failed after {total_attempts} attempt(s): {message}"),
+        )
+    };
+    record_failure(
+        &state,
+        &ctx,
+        failure.status,
+        class,
+        &failure.error_code,
+        upstream_status,
+    )
+    .await;
+    let mut response = failure.into_response();
+    if let Some(model_id) = &ctx.resolved_model {
+        if let Some(provider_name) = &ctx.provider_name {
+            apply_trace_headers(&mut response, model_id, provider_name);
+        }
+    }
+    response
+}
+
+async fn handle_audio_speech(state: GatewayState, request: Request) -> Response {
+    let started = Instant::now();
+    let request_id = request
+        .extensions()
+        .get::<RequestId>()
+        .map(|id| id.0.clone())
+        .unwrap_or_else(|| Uuid::now_v7().to_string());
+    let (parts, body) = request.into_parts();
+    let client_ip = peer_ip(&parts.extensions);
+    let user_agent = parts
+        .headers
+        .get(USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .map(ToString::to_string);
+    let protocol = IngressProtocol::OpenAiAudioSpeech;
+
+    let auth = match authenticate(
+        &state,
+        &parts.headers,
+        client_ip.as_deref(),
+        "chat",
+        protocol,
+    )
+    .await
+    {
+        Ok(auth) => auth,
+        Err(failure) => {
+            debug!(request_id = %request_id, code = %failure.error_code, "authentication failed");
+            return failure.into_response();
+        }
+    };
+
+    let mut ctx = LogContext {
+        request_id: request_id.clone(),
+        api_key_id: auth.api_key_id.clone(),
+        requested_model: None,
+        resolved_model: None,
+        model_id: None,
+        provider_id: None,
+        provider_name: None,
+        credential_id: None,
+        endpoint: protocol.endpoint(),
+        stream: false,
+        client_ip,
+        user_agent,
+        bytes_in: 0,
+        started,
+    };
+    let _concurrency_permit = match enforce_key_limits(&state, protocol, &auth, &ctx).await {
+        Ok(permit) => permit,
+        Err(failure) => return failure.into_response(),
+    };
+
+    let limit = state.inner.config.server.request_body_limit_bytes;
+    let bytes = match to_bytes(body, limit).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return audio_failure(
+                &state,
+                &ctx,
+                ApiFailure::from_class(
+                    protocol,
+                    ErrorClass::BadRequest,
+                    format!("Request body is invalid or exceeds the {limit} byte limit."),
+                ),
+            )
+            .await;
+        }
+    };
+    ctx.bytes_in = bytes.len() as i64;
+
+    let request_json: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(err) => {
+            return audio_failure(
+                &state,
+                &ctx,
+                ApiFailure::from_class(
+                    protocol,
+                    ErrorClass::BadRequest,
+                    format!("Invalid JSON request body: {err}."),
+                ),
+            )
+            .await;
+        }
+    };
+    let Some(requested_model) = request_json
+        .get("model")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+    else {
+        return audio_failure(
+            &state,
+            &ctx,
+            ApiFailure::custom(
+                protocol,
+                400,
+                "invalid_request_error",
+                "missing_model",
+                "Request body must include a string 'model' field.",
+            ),
+        )
+        .await;
+    };
+    if requested_model.trim().is_empty() {
+        return audio_failure(
+            &state,
+            &ctx,
+            ApiFailure::custom(
+                protocol,
+                400,
+                "invalid_request_error",
+                "invalid_model",
+                "Request body 'model' field must not be empty.",
+            ),
+        )
+        .await;
+    }
+    ctx.requested_model = Some(requested_model.clone());
+
+    let validated = match speech::prepare_audio_speech_request(&request_json, &requested_model) {
+        Ok(value) => value,
+        Err(err) => {
+            return audio_failure(
+                &state,
+                &ctx,
+                ApiFailure::custom(
+                    protocol,
+                    400,
+                    "invalid_request_error",
+                    "invalid_request",
+                    err.to_string(),
+                ),
+            )
+            .await;
+        }
+    };
+
+    if let Err(failure) = enforce_budget(&state, protocol, &auth, &ctx).await {
+        return failure.into_response();
+    }
+
+    let reserved_tokens = speech::estimate_audio_speech_tokens(&validated).max(0) as u64;
+    let mut tpm_reservation = if let Some(api_key) = &auth.api_key {
+        if let Some(limit) = api_key.tpm_limit {
+            match state
+                .inner
+                .limiter
+                .reserve_tpm(&api_key.id, limit, reserved_tokens)
+            {
+                Ok(reservation) => Some(reservation),
+                Err(retry_after) => {
+                    state.inner.metrics.record_rate_limited("tpm");
+                    let failure = ApiFailure::custom(
+                        protocol,
+                        429,
+                        "rate_limit_error",
+                        "rate_limit_exceeded",
+                        format!(
+                            "Token rate limit exceeded: at most {limit} tokens per minute for this API key."
+                        ),
+                    )
+                    .with_retry_after(retry_after.as_secs().max(1));
+                    return audio_failure(&state, &ctx, failure).await;
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let requirements = Requirements {
+        audio: true,
+        ..Requirements::default()
+    };
+    let resolution =
+        match resolve_candidates(&state, protocol, &requested_model, &requirements, &auth).await {
+            Ok(resolution) => resolution,
+            Err(failure) => return audio_failure(&state, &ctx, failure).await,
+        };
+
+    let total_candidates = resolution.candidates.len();
+    let mut total_attempts = 0usize;
+    let mut last_failure: Option<(ErrorClass, String, Option<i32>)> = None;
+    let mut decrypt_failures = 0usize;
+
+    for candidate in resolution.candidates {
+        ctx.resolved_model = Some(candidate.model.id.clone());
+        ctx.model_id = Some(candidate.model.id.clone());
+        ctx.provider_id = Some(candidate.provider.id.clone());
+        ctx.provider_name = Some(candidate.provider.name.clone());
+        ctx.credential_id = None;
+
+        let credentials = match state
+            .inner
+            .store
+            .list_enabled_credentials(&candidate.provider.id)
+            .await
+        {
+            Ok(credentials) => credentials,
+            Err(err) => {
+                error!("failed to load credentials: {err}");
+                return audio_failure(
+                    &state,
+                    &ctx,
+                    ApiFailure::internal(protocol, "Failed to load provider credentials."),
+                )
+                .await;
+            }
+        };
+        let attempts: Vec<Option<Credential>> = if candidate.provider.auth_type == AuthType::None {
+            vec![None]
+        } else {
+            let ordered = state.inner.health.order_credentials(&credentials, now());
+            if ordered.is_empty() {
+                return audio_failure(
+                    &state,
+                    &ctx,
+                    ApiFailure::custom(
+                        protocol,
+                        503,
+                        "server_error",
+                        "no_available_credential",
+                        "No enabled credential is configured for this provider.",
+                    ),
+                )
+                .await;
+            }
+            ordered.into_iter().map(Some).collect()
+        };
+
+        let prepared = match speech::prepare_audio_speech_request(
+            &validated,
+            &candidate.model.upstream_model_id,
+        ) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                return audio_failure(
+                    &state,
+                    &ctx,
+                    ApiFailure::custom(
+                        protocol,
+                        400,
+                        "invalid_request_error",
+                        "invalid_request",
+                        err.to_string(),
+                    ),
+                )
+                .await;
+            }
+        };
+        let input_estimate = speech::estimate_audio_speech_tokens(&prepared);
+        let response_format = prepared
+            .get("response_format")
+            .and_then(Value::as_str)
+            .unwrap_or("mp3")
+            .to_string();
+
+        for credential_option in attempts {
+            total_attempts += 1;
+            ctx.credential_id = credential_option
+                .as_ref()
+                .map(|credential| credential.id.clone());
+            let secret = match &credential_option {
+                Some(credential) => match state.inner.vault.decrypt(&credential.secret_encrypted) {
+                    Ok(secret) => Some(secret),
+                    Err(err) => {
+                        error!(credential_id = %credential.id, "failed to decrypt credential: {err}");
+                        decrypt_failures += 1;
+                        let _ = state
+                            .inner
+                            .store
+                            .update_credential_status(
+                                &credential.id,
+                                Some("failed to decrypt credential"),
+                                false,
+                            )
+                            .await;
+                        continue;
+                    }
+                },
+                None => None,
+            };
+
+            let outcome = match state
+                .inner
+                .provider
+                .audio_speech(&candidate.provider, secret.as_deref(), &prepared)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    error!(request_id = %request_id, "failed to build upstream audio speech request: {err}");
+                    let failure = match err {
+                        ProviderError::InvalidConfig(message)
+                        | ProviderError::Unsupported(message) => ApiFailure::custom(
+                            protocol,
+                            400,
+                            "invalid_request_error",
+                            "invalid_request",
+                            message,
+                        ),
+                        ProviderError::InvalidResponse(message) => ApiFailure::custom(
+                            protocol,
+                            502,
+                            "server_error",
+                            "upstream_error",
+                            message,
+                        ),
+                        _ => ApiFailure::internal(
+                            protocol,
+                            "Failed to build the upstream audio speech request.",
+                        ),
+                    };
+                    return audio_failure(&state, &ctx, failure).await;
+                }
+            };
+
+            match outcome {
+                SpeechOutcome::Success {
+                    status,
+                    content_type,
+                    body,
+                } => {
+                    state.inner.routing.record_success(&candidate.route_id);
+                    if let Some(credential) = &credential_option {
+                        state.inner.health.record_success(&credential.id);
+                        let _ = state
+                            .inner
+                            .store
+                            .update_credential_status(&credential.id, None, true)
+                            .await;
+                    }
+                    let usage = TokenUsage {
+                        input_tokens: input_estimate,
+                        output_tokens: 0,
+                        cached_input_tokens: 0,
+                        reasoning_tokens: 0,
+                        estimated: true,
+                    };
+                    let cost = compute_cost(candidate.model.pricing.as_ref(), &usage);
+                    if let Some(reservation) = tpm_reservation.take() {
+                        reservation.settle(usage.total().max(0) as u64);
+                    }
+                    state.inner.metrics.record_usage(
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.cached_input_tokens,
+                        cost.as_ref().map(|(micros, _)| *micros),
+                    );
+                    let usage_record = make_usage_record(
+                        &ctx,
+                        &usage,
+                        cost,
+                        status as i32,
+                        None,
+                        Some(status as i32),
+                        None,
+                    );
+                    let log = make_request_log(
+                        &ctx,
+                        status as i32,
+                        None,
+                        body.len() as i64,
+                        None,
+                        json!({
+                            "attempts": total_attempts,
+                            "candidates": total_candidates,
+                            "response_format": response_format,
+                        }),
+                    );
+                    if let Err(err) = state
+                        .inner
+                        .store
+                        .insert_usage_and_log(&usage_record, &log)
+                        .await
+                    {
+                        warn!(request_id = %request_id, "failed to persist audio speech usage: {err}");
+                    }
+                    let mut response = Response::new(axum::body::Body::from(body));
+                    *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+                    response.headers_mut().insert(
+                        CONTENT_TYPE,
+                        HeaderValue::from_str(&content_type)
+                            .unwrap_or(HeaderValue::from_static("application/octet-stream")),
+                    );
+                    apply_trace_headers(
+                        &mut response,
+                        &candidate.model.id,
+                        &candidate.provider.name,
+                    );
+                    return response;
+                }
+                SpeechOutcome::HttpError {
+                    status,
+                    body,
+                    class,
+                    retry_after,
+                } => {
+                    let message =
+                        format!("upstream HTTP {status}: {}", summarize_speech_error(&body));
+                    if class.retryable_with_another_credential() {
+                        if let Some(credential) = &credential_option {
+                            state.inner.health.record_failure(
+                                &credential.id,
+                                class,
+                                retry_after,
+                                now(),
+                            );
+                            let _ = state
+                                .inner
+                                .store
+                                .update_credential_status(&credential.id, Some(&message), false)
+                                .await;
+                        }
+                        state
+                            .inner
+                            .routing
+                            .record_failure(&candidate.route_id, now());
+                        last_failure = Some((class, message, Some(status as i32)));
+                        continue;
+                    }
+
+                    state.inner.routing.record_success(&candidate.route_id);
+                    let usage = TokenUsage::default();
+                    let usage_record = make_usage_record(
+                        &ctx,
+                        &usage,
+                        None,
+                        status as i32,
+                        Some(class.as_str().to_string()),
+                        Some(status as i32),
+                        None,
+                    );
+                    let log = make_request_log(
+                        &ctx,
+                        status as i32,
+                        Some(class_error_code(class).to_string()),
+                        body.len() as i64,
+                        None,
+                        json!({
+                            "attempts": total_attempts,
+                            "candidates": total_candidates,
+                        }),
+                    );
+                    if let Err(err) = state
+                        .inner
+                        .store
+                        .insert_usage_and_log(&usage_record, &log)
+                        .await
+                    {
+                        warn!(request_id = %request_id, "failed to persist audio speech error: {err}");
+                    }
+                    let content_type = if serde_json::from_slice::<Value>(&body).is_ok() {
+                        "application/json"
+                    } else if std::str::from_utf8(&body).is_ok() {
+                        "text/plain"
+                    } else {
+                        "application/octet-stream"
+                    };
+                    let mut response = Response::new(axum::body::Body::from(body));
+                    *response.status_mut() =
+                        StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
+                    response
+                        .headers_mut()
+                        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+                    apply_trace_headers(
+                        &mut response,
+                        &candidate.model.id,
+                        &candidate.provider.name,
+                    );
+                    return response;
+                }
+                SpeechOutcome::Transport { class, message } => {
                     if let Some(credential) = &credential_option {
                         state
                             .inner

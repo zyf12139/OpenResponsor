@@ -5,8 +5,9 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use openresponsor_core::{classify_http_status, AuthType, ErrorClass, Provider, ProviderKind};
 use openresponsor_protocol::{
-    estimate_embedding_tokens, gemini_response_to_openai, normalize_audio_transcription_response,
-    normalize_embeddings_response, normalize_image_generation_response, openai_to_gemini_request,
+    estimate_embedding_tokens, gemini_response_to_openai, normalize_audio_speech_content_type,
+    normalize_audio_transcription_response, normalize_embeddings_response,
+    normalize_image_generation_response, openai_to_gemini_request, prepare_audio_speech_request,
     prepare_audio_transcription_request, prepare_embeddings_request,
     prepare_image_generation_request, GeminiToOpenAiStream, SseParser, SseTranslator,
 };
@@ -119,6 +120,24 @@ pub enum AudioOutcome {
     Success {
         status: u16,
         content_type: Option<String>,
+        body: Bytes,
+    },
+    HttpError {
+        status: u16,
+        body: Bytes,
+        class: ErrorClass,
+        retry_after: Option<Duration>,
+    },
+    Transport {
+        class: ErrorClass,
+        message: String,
+    },
+}
+
+pub enum SpeechOutcome {
+    Success {
+        status: u16,
+        content_type: String,
         body: Bytes,
     },
     HttpError {
@@ -604,6 +623,114 @@ impl ProviderClient {
         })
     }
 
+    /// Execute an OpenAI Audio Speech request against an OpenAI-compatible upstream.
+    pub async fn audio_speech(
+        &self,
+        provider: &Provider,
+        secret: Option<&str>,
+        prepared_body: &Value,
+    ) -> Result<SpeechOutcome, ProviderError> {
+        if provider.kind.is_anthropic() || provider.kind == ProviderKind::Gemini {
+            return Err(ProviderError::Unsupported(format!(
+                "provider kind '{}' does not support the OpenAI Audio Speech API",
+                provider.kind
+            )));
+        }
+        let model = prepared_body
+            .get("model")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ProviderError::InvalidConfig("Audio Speech request is missing model".into())
+            })?;
+        let body = prepare_audio_speech_request(prepared_body, model)
+            .map_err(|err| ProviderError::InvalidConfig(err.to_string()))?;
+        let response_format = body
+            .get("response_format")
+            .and_then(Value::as_str)
+            .unwrap_or("mp3");
+        let headers = build_headers(provider, secret)?;
+        let response = match self
+            .http
+            .post(audio_speech_url(provider))
+            .headers(headers)
+            .json(&body)
+            .timeout(self.timeouts.total)
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(err) => {
+                let class = if err.is_timeout() {
+                    ErrorClass::Timeout
+                } else {
+                    ErrorClass::Upstream
+                };
+                return Ok(SpeechOutcome::Transport {
+                    class,
+                    message: err.to_string(),
+                });
+            }
+        };
+
+        let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok());
+        let content_type = content_type.map(ToString::to_string);
+        if response.status().is_success() {
+            let body_bytes = match response.bytes().await {
+                Ok(body) if !body.is_empty() => body,
+                Ok(_) => {
+                    return Err(ProviderError::InvalidResponse(
+                        "Audio Speech upstream returned an empty audio response".to_string(),
+                    ))
+                }
+                Err(err) => {
+                    let class = if err.is_timeout() {
+                        ErrorClass::Timeout
+                    } else {
+                        ErrorClass::Upstream
+                    };
+                    return Ok(SpeechOutcome::Transport {
+                        class,
+                        message: err.to_string(),
+                    });
+                }
+            };
+            let normalized_content_type =
+                normalize_audio_speech_content_type(response_format, content_type.as_deref())
+                    .map_err(|err| ProviderError::InvalidResponse(err.to_string()))?;
+            return Ok(SpeechOutcome::Success {
+                status,
+                content_type: normalized_content_type,
+                body: body_bytes,
+            });
+        }
+
+        let retry_after = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(parse_retry_after);
+        let body = match response.bytes().await {
+            Ok(body) => body,
+            Err(err) => {
+                return Ok(SpeechOutcome::Transport {
+                    class: ErrorClass::Upstream,
+                    message: err.to_string(),
+                });
+            }
+        };
+        let body_text = std::str::from_utf8(&body).unwrap_or_default();
+        let class = classify_http_status(status, body_text);
+        Ok(SpeechOutcome::HttpError {
+            status,
+            body,
+            class,
+            retry_after,
+        })
+    }
+
     /// Execute a prepared Anthropic Messages request (`POST /v1/messages`).
     pub async fn messages(
         &self,
@@ -862,6 +989,15 @@ pub fn audio_transcriptions_url(provider: &Provider) -> String {
     }
 }
 
+pub fn audio_speech_url(provider: &Provider) -> String {
+    let base = provider.base_url.trim_end_matches('/');
+    if base.ends_with("/audio/speech") {
+        base.to_string()
+    } else {
+        format!("{base}/audio/speech")
+    }
+}
+
 pub fn gemini_models_url(provider: &Provider) -> String {
     let base = provider.base_url.trim_end_matches('/');
     if base.ends_with("/models") {
@@ -1051,6 +1187,10 @@ mod tests {
         assert_eq!(
             audio_transcriptions_url(&p),
             "https://api.openai.com/v1/audio/transcriptions"
+        );
+        assert_eq!(
+            audio_speech_url(&p),
+            "https://api.openai.com/v1/audio/speech"
         );
 
         let p = provider(ProviderKind::Ollama, "http://localhost:11434/v1");

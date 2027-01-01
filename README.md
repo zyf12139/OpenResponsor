@@ -4,7 +4,7 @@
 
 A local-first, cross-platform model API gateway and centralized model manager written in Rust.
 
-> 当前进度：M0 工程底座 + M1 OpenAI-compatible 代理闭环 + M2 多提供商/多协议与虚拟模型路由 + M3 配额、管理 API 与可观测性 + M4 内嵌管理 Web UI 管理闭环 + M5 Responses、Gemini Provider、Embeddings、Images 与 Audio Transcriptions 第一切片。
+> 当前进度：M0 工程底座 + M1 OpenAI-compatible 代理闭环 + M2 多提供商/多协议与虚拟模型路由 + M3 配额、管理 API 与可观测性 + M4 内嵌管理 Web UI 管理闭环 + M5 Responses、Gemini Provider、Embeddings、Images、Audio Transcriptions 与 Audio Speech 第一切片。
 > Web UI、协议扩展与桌面端等后续里程碑见会话规划 `plan.md` 与下文「当前范围」。
 
 ## 特性（M0–M5）
@@ -16,6 +16,7 @@ A local-first, cross-platform model API gateway and centralized model manager wr
   - OpenAI Embeddings：`POST /v1/embeddings`（字符串/字符串数组输入）
   - OpenAI Images：`POST /v1/images/generations`（JSON 生成）
   - OpenAI Audio Transcriptions：`POST /v1/audio/transcriptions`（multipart 转写）
+  - OpenAI Audio Speech：`POST /v1/audio/speech`（JSON 音频生成）
   - Anthropic Messages：`POST /v1/messages`（流式 SSE + 非流式）
   - `GET /v1/models` 统一返回规范模型与虚拟模型
 - **上游适配**：OpenAI、通用 OpenAI-compatible（DeepSeek/OpenRouter/vLLM 等）、Anthropic、Google Gemini、Ollama
@@ -186,6 +187,26 @@ curl http://127.0.0.1:8787/v1/audio/transcriptions \
 ```
 
 当前支持 multipart 的 `file`、`model`、`language`、`prompt`、`response_format`（`text`/`json`/`verbose_json`/`srt`/`vtt`）、`temperature`（0–1）和 `timestamp_granularities`（`segment`/`word`，仅 `verbose_json`）。未知字段、空文件、无效参数和不支持的 Provider 返回明确的 `400 invalid_request`；当前仅实现转写，不包含 Audio Speech。
+
+### 使用 OpenAI Audio Speech API
+
+Audio Speech 复用现有 API Key、模型白名单、虚拟模型路由、凭据轮换、限流、预算、并发、用量与请求日志。模型同步会把 `tts-*`、`text-to-speech` 或 `speech_generation` 模型标记为 `audio` 能力，并从 Chat 路由中分离。
+
+```bash
+curl http://127.0.0.1:8787/v1/audio/speech \
+  -H "Authorization: Bearer or_live_xxx" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "openai/tts-1",
+    "input": "Hello from OpenResponsor",
+    "voice": "alloy",
+    "response_format": "mp3",
+    "speed": 1.0
+  }' \
+  --output speech.mp3
+```
+
+当前支持 JSON 的 `input`、`model`、`voice`、`response_format`（`mp3`/`opus`/`aac`/`flac`/`wav`/`pcm`）和 `speed`（0.25–4）。成功响应透传上游音频字节并规范化常见 `audio/*` content-type；未知字段、无效参数和不支持的 Provider 返回 JSON `400 invalid_request`，音频响应正文不会写入请求日志。
 
 ### 使用本地 Ollama
 

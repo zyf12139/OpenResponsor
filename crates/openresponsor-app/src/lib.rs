@@ -53,6 +53,9 @@ fn discovered_capabilities(model_id: &str, metadata: &Value) -> Capabilities {
     } else if searchable.contains("whisper")
         || searchable.contains("transcri")
         || searchable.contains("speech-to-text")
+        || searchable.contains("text-to-speech")
+        || searchable.contains("speech_generation")
+        || searchable.contains("tts-")
     {
         Capabilities {
             chat: false,
@@ -2115,6 +2118,12 @@ mod tests {
             .expect("audio model");
         assert!(audio.capabilities.audio);
         assert!(!audio.capabilities.chat);
+        let speech = models
+            .iter()
+            .find(|m| m.id == "mock/tts-1")
+            .expect("speech model");
+        assert!(speech.capabilities.audio);
+        assert!(!speech.capabilities.chat);
         assert!(models.iter().all(|m| m.source == ModelSource::Discovered));
 
         let tested = app.test_provider("mock").await.expect("test provider");

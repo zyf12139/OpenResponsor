@@ -186,6 +186,9 @@ impl Harness {
         } else if upstream_lower.contains("whisper")
             || upstream_lower.contains("transcri")
             || upstream_lower.contains("speech-to-text")
+            || upstream_lower.contains("text-to-speech")
+            || upstream_lower.contains("speech_generation")
+            || upstream_lower.contains("tts-")
         {
             Capabilities {
                 chat: false,
@@ -533,6 +536,21 @@ async fn post_audio(
         .expect("send audio transcription request")
 }
 
+async fn post_speech(
+    client: &reqwest::Client,
+    base_url: &str,
+    key: Option<&str>,
+    body: &Value,
+) -> reqwest::Response {
+    let mut request = client
+        .post(format!("{base_url}/v1/audio/speech"))
+        .json(body);
+    if let Some(key) = key {
+        request = request.header("authorization", format!("Bearer {key}"));
+    }
+    request.send().await.expect("send audio speech request")
+}
+
 #[tokio::test]
 async fn image_generation_supports_urls_base64_and_errors() {
     let harness = Harness::start().await;
@@ -855,6 +873,177 @@ async fn audio_transcriptions_support_multipart_formats_and_limits() {
     assert_eq!(response.status(), 400);
     assert_eq!(limited.mock.request_count(), 0);
     limited.shutdown().await;
+}
+
+#[tokio::test]
+async fn audio_speech_supports_json_audio_and_errors() {
+    let harness = Harness::start().await;
+    let client = harness.client();
+    let (provider, _chat_model) = harness
+        .seed_openai_provider(&["sk-test"], Some(pricing(2.0, 0.0)))
+        .await;
+    let speech_model = harness
+        .add_model(&provider, "tts-1", Some(pricing(2.0, 0.0)))
+        .await;
+    let (key, _) = harness.create_key(None).await;
+
+    let response = post_speech(
+        &client,
+        &harness.base_url,
+        Some(&key),
+        &json!({
+            "model": speech_model.id.clone(),
+            "input": "Hello from OpenResponsor",
+            "voice": "alloy",
+            "response_format": "wav",
+            "speed": 1.25
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let request_id = header_value(&response, "x-request-id");
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("audio/wav")
+    );
+    let audio = response.bytes().await.expect("speech audio bytes");
+    assert_eq!(audio.as_ref(), b"FAKE-WAV");
+    let upstream = harness
+        .mock
+        .requests()
+        .into_iter()
+        .find(|request| request.path == "/v1/audio/speech")
+        .expect("speech upstream request");
+    assert_eq!(upstream.body["model"], "tts-1");
+    assert_eq!(upstream.body["input"], "Hello from OpenResponsor");
+    assert_eq!(upstream.body["voice"], "alloy");
+    assert_eq!(upstream.body["response_format"], "wav");
+    assert_eq!(upstream.body["speed"], 1.25);
+    let usage = harness
+        .usage_row(&request_id)
+        .await
+        .expect("speech usage row");
+    assert_eq!(usage.0, 200);
+    assert!(usage.2 > 0);
+    assert_eq!(
+        harness
+            .usage_meta(&request_id)
+            .await
+            .expect("speech usage metadata")
+            .0,
+        "/v1/audio/speech"
+    );
+
+    for (format, expected_content_type, expected_body) in [
+        ("mp3", "audio/mpeg", b"FAKE-MP3".as_slice()),
+        ("opus", "audio/ogg", b"FAKE-OPUS".as_slice()),
+        ("aac", "audio/aac", b"FAKE-AAC".as_slice()),
+        ("flac", "audio/flac", b"FAKE-FLAC".as_slice()),
+        ("pcm", "audio/pcm", b"FAKE-PCM".as_slice()),
+    ] {
+        let response = post_speech(
+            &client,
+            &harness.base_url,
+            Some(&key),
+            &json!({
+                "model": speech_model.id.clone(),
+                "input": "format check",
+                "voice": "nova",
+                "response_format": format
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok()),
+            Some(expected_content_type)
+        );
+        assert_eq!(
+            response
+                .bytes()
+                .await
+                .expect("speech format bytes")
+                .as_ref(),
+            expected_body
+        );
+    }
+
+    let before = harness.mock.request_count();
+    let response = post_speech(
+        &client,
+        &harness.base_url,
+        Some(&key),
+        &json!({
+            "model": speech_model.id.clone(),
+            "input": "hello",
+            "voice": "alloy",
+            "instructions": "unsupported"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+    let body: Value = response
+        .json()
+        .await
+        .expect("unsupported speech field error");
+    assert_eq!(body["error"]["code"], "invalid_request");
+    assert_eq!(harness.mock.request_count(), before);
+
+    let response = post_speech(
+        &client,
+        &harness.base_url,
+        None,
+        &json!({
+            "model": speech_model.id.clone(),
+            "input": "hello",
+            "voice": "alloy"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 401);
+
+    let response = post_speech(
+        &client,
+        &harness.base_url,
+        Some(&key),
+        &json!({"input": "hello", "voice": "alloy"}),
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+
+    harness.mock.force_error_for_model(
+        "tts-1",
+        400,
+        json!({
+            "error": {
+                "message": "bad speech request",
+                "type": "invalid_request_error",
+                "code": "bad_input"
+            }
+        }),
+    );
+    let response = post_speech(
+        &client,
+        &harness.base_url,
+        Some(&key),
+        &json!({
+            "model": speech_model.id,
+            "input": "hello",
+            "voice": "alloy"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+    let body: Value = response.json().await.expect("speech upstream error");
+    assert_eq!(body["error"]["code"], "bad_input");
+
+    harness.shutdown().await;
 }
 
 #[tokio::test]
