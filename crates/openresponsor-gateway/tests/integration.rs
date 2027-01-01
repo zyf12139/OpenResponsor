@@ -1950,6 +1950,41 @@ async fn admin_management_actions_cover_provider_model_routing_and_keys() {
     assert_eq!(key["budget"]["daily_cost_micros"], 1000);
     assert_eq!(key["enabled"], false);
 
+    let response = client
+        .patch(format!(
+            "{}/api/v1/providers/managed-mock",
+            harness.base_url
+        ))
+        .header("x-admin-token", admin)
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .expect("disable managed provider");
+    assert_eq!(response.status(), 200);
+    let provider: Value = response.json().await.expect("provider update response");
+    assert_eq!(provider["enabled"], false);
+
+    let response = client
+        .patch(format!(
+            "{}/api/v1/providers/managed-mock/credentials/{}",
+            harness.base_url, primary_credential_id
+        ))
+        .header("x-admin-token", admin)
+        .json(&json!({
+            "priority": 7,
+            "enabled": false,
+            "expires_at": "2030-01-01T00:00:00Z"
+        }))
+        .send()
+        .await
+        .expect("update managed credential");
+    assert_eq!(response.status(), 200);
+    let credential: Value = response.json().await.expect("credential update response");
+    assert_eq!(credential["priority"], 7);
+    assert_eq!(credential["enabled"], false);
+    assert_eq!(credential["expires_at"], "2030-01-01T00:00:00Z");
+    assert!(credential.get("secret").is_none());
+
     assert_ne!(primary_credential_id, backup_id);
     harness.shutdown().await;
 }
@@ -1961,6 +1996,18 @@ async fn admin_api_audit_export_import_and_metrics_work() {
     let harness = Harness::start_with_config(config).await;
     harness.set_admin_token("admin-secret").await;
     let client = harness.client();
+
+    let response = client
+        .get(format!("{}/api/v1/status", harness.base_url))
+        .header("x-admin-token", "admin-secret")
+        .send()
+        .await
+        .expect("status");
+    assert_eq!(response.status(), 200);
+    let status: Value = response.json().await.expect("status json");
+    assert_eq!(status["status"], "ok");
+    assert_eq!(status["admin_token_configured"], true);
+    assert!(status.get("admin_token_hash").is_none());
 
     let response = client
         .get(format!("{}/api/v1/providers", harness.base_url))
@@ -2075,6 +2122,19 @@ async fn admin_api_audit_export_import_and_metrics_work() {
     assert_eq!(response.status(), 200);
     let audit: Value = response.json().await.expect("audit json");
     assert!(audit["data"].as_array().expect("audit data").len() >= 3);
+
+    let response = client
+        .post(format!("{}/api/v1/maintenance/prune", harness.base_url))
+        .header("x-admin-token", "admin-secret")
+        .json(&json!({ "days": 30 }))
+        .send()
+        .await
+        .expect("prune observability data");
+    assert_eq!(response.status(), 200);
+    let prune: Value = response.json().await.expect("prune json");
+    assert_eq!(prune["days"], 30);
+    assert!(prune.get("request_logs_deleted").is_some());
+    assert!(prune.get("usage_records_deleted").is_some());
 
     harness.shutdown().await;
 }

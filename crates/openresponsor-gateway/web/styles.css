@@ -117,6 +117,8 @@ tbody tr:hover { background: #fbfcff; }
 .badge.danger { background: #fdebed; color: var(--danger); }
 .stack { display: grid; gap: 4px; }
 .credential-row { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
+.credential-row > span:first-child { display: grid; gap: 3px; }
+.credential-actions { display: flex; gap: 8px; align-items: center; }
 .credential-row small { color: var(--muted); }
 .action-list, .target-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .target-list { display: grid; gap: 6px; }
@@ -141,6 +143,11 @@ tbody tr:hover { background: #fbfcff; }
 .settings-list > div { display: grid; grid-template-columns: 180px 1fr; gap: 18px; padding: 18px 20px; border-bottom: 1px solid #edf0f6; }
 .settings-list > div:last-child { border-bottom: 0; }
 .settings-list span { color: var(--muted); line-height: 1.55; }
+.config-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.config-grid > div { display: grid; gap: 5px; padding: 13px 14px; border-radius: 9px; background: var(--soft); }
+.config-grid span { color: var(--muted); font-size: 12px; }
+.config-grid strong { overflow-wrap: anywhere; }
+.file-input { padding: 8px 10px; }
 .modal-backdrop { position: fixed; inset: 0; z-index: 10; display: grid; place-items: center; padding: 24px; background: rgba(17, 26, 44, .58); }
 .modal-backdrop[hidden] { display: none; }
 .modal-card { width: min(720px, 100%); max-height: calc(100vh - 48px); overflow: auto; padding: 22px; border-radius: 14px; background: var(--panel); box-shadow: 0 24px 80px rgba(17, 26, 44, .28); }

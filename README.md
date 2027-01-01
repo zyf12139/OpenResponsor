@@ -27,7 +27,7 @@ A local-first, cross-platform model API gateway and centralized model manager wr
 - **模型管理**：同步自动发现 + 手动添加/更新（`model update` 可修改能力、上下文窗口、最大输出、价格与启用状态），手动修改后标记为 `manual` 不被同步覆盖
 - **客户端配额**：每个 API Key 可配置 RPM、TPM、并发数、日/月成本预算、过期时间、作用域与允许模型；超限返回 429 和 `Retry-After`
 - **管理 API**：`/api/v1/*` 提供 Provider、模型、虚拟模型、路由目标、API Key、用量、请求日志、审计、清理与配置导入导出
-- **内嵌管理 Web UI（M4 管理闭环）**：仪表盘、首次向导、Provider 测试/同步/凭据添加与删除、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 限额/预算/过期编辑与吊销、用量/日志、运行状态；静态资源直接嵌入 Rust 二进制
+- **内嵌管理 Web UI（M4 管理闭环）**：仪表盘、首次向导、Provider 测试/同步/启停、凭据添加/删除与优先级/启停/过期编辑、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 限额/预算/过期编辑与吊销、用量/日志/审计、控制面导出/导入、观测数据清理、运行配置摘要；静态资源直接嵌入 Rust 二进制
 - **可观测性**：管理 API 变更写入审计日志；`/metrics` 可选导出 Prometheus 指标；请求日志与用量记录支持查询和按保留天数清理
 - **安全基线**：默认仅监听 `127.0.0.1`；客户端 Key 仅存 SHA-256 哈希；上游凭据 ChaCha20-Poly1305 加密存储；默认不记录请求/响应正文
 - **用量与成本**：记录 request log 与 usage（Token、缓存 Token、推理 Token、延迟、TTFT、成本 micros，支持缓存/输入/输出分项定价）
@@ -191,9 +191,9 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 
 `[web] enabled = true`（默认）时，Gateway 在 `/` 提供管理 SPA，并在 `/assets/app.js` 和 `/assets/styles.css` 提供其静态资源。设置为 `false` 会让这些 UI 路由返回 404，不影响 OpenAI/Anthropic 代理或 `/api/v1/*` Admin API。
 
-前端不引入 Node 工具链：源码位于 `crates/openresponsor-gateway/web/`，由 Gateway 使用 Rust `include_str!` 嵌入二进制。开发时直接编辑 HTML/CSS/JavaScript，然后运行 `cargo fmt --all`、`cargo test -p openresponsor-gateway` 或 `cargo build --workspace`；发布时只需分发现有 Rust 二进制。
+前端不引入 Node 工具链：源码位于 `crates/openresponsor-gateway/web/`，由 Gateway 使用 Rust `include_str!` 嵌入二进制。开发时直接编辑 HTML/CSS/JavaScript，然后运行 `node --check crates/openresponsor-gateway/web/app.js`、`cargo fmt --all`、`cargo test -p openresponsor-gateway` 或 `cargo build --workspace`；发布时只需分发现有 Rust 二进制。
 
-UI 使用 `x-admin-token` 调用既有 Admin API。首次初始化请运行 `openresponsor init` 并保存一次性输出的 token；如果数据库中还没有 admin token，UI 会显示初始化提示。token 只保留在当前浏览器 tab 的 session storage，不写入源码，也不会由 Gateway 写入日志。
+UI 使用 `x-admin-token` 调用既有 Admin API。首次初始化请运行 `openresponsor init` 并保存一次性输出的 token；如果数据库中还没有 admin token，UI 会显示初始化提示。token 只保留在当前浏览器 tab 的 session storage，不写入源码，也不会由 Gateway 写入日志。Settings 页面显示有效监听、Web、metrics、匿名 localhost、请求体上限、日志保留期和 token 已配置状态，但不会显示 token 哈希。
 
 ### 数据目录布局
 
@@ -293,8 +293,8 @@ RPM、TPM、并发和预算超限均返回 HTTP 429。RPM/TPM/并发响应带 `R
 | 端点 | 说明 |
 |---|---|
 | `GET /api/v1/overview` | 控制面数量、用量汇总与分组统计 |
-| `GET/POST /api/v1/providers`、`DELETE /api/v1/providers/{name}` | Provider 列表与创建/删除 |
-| `POST /api/v1/providers/{name}/credentials`、`DELETE /api/v1/providers/{name}/credentials/{id}` | 添加 / 删除提供商凭据 |
+| `GET/POST/PATCH /api/v1/providers`、`DELETE /api/v1/providers/{name}` | Provider 列表、创建、启停与删除 |
+| `POST/PATCH /api/v1/providers/{name}/credentials`、`DELETE /api/v1/providers/{name}/credentials/{id}` | 添加、编辑优先级/启停/过期时间与删除提供商凭据 |
 | `POST /api/v1/providers/{name}/test`、`/sync` | 测试连接或同步模型 |
 | `GET/POST/PATCH/DELETE /api/v1/models...` | 模型目录 CRUD |
 | `GET/POST/PATCH/DELETE /api/v1/virtual-models...` | 虚拟模型与路由目标管理 |
@@ -302,6 +302,7 @@ RPM、TPM、并发和预算超限均返回 HTTP 429。RPM/TPM/并发响应带 `R
 | `GET /api/v1/logs`、`/usage`、`/audit` | 请求日志、用量和审计查询 |
 | `POST /api/v1/maintenance/prune` | 按天数清理请求日志和用量明细 |
 | `GET /api/v1/export`、`POST /api/v1/import` | 控制面 JSON 导出/导入 |
+| `GET /api/v1/status` | 受保护的有效配置与运行状态摘要，不返回 token 或密文 |
 
 包含 `/` 的规范模型 ID 使用通配路径，例如 `PATCH /api/v1/models/mock/mock-model`；客户端也可以对路径段进行 URL 编码。
 
@@ -351,12 +352,12 @@ enabled = true
 - API Key 作用域、模型白名单、RPM/TPM/并发/日月预算与过期时间
 - Admin API CRUD、admin token 鉴权、管理审计、请求日志/用量查询、保留期清理
 - 控制面 JSON 导出/导入与 Prometheus 指标端点
-- 内嵌管理 Web UI 静态壳、仪表盘、首次向导、Provider 测试/同步/凭据添加与删除、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 创建/编辑/吊销、用量/日志、运行状态与 admin token 连接状态提示
-- CLI、Mock 上游（OpenAI + Anthropic 协议）、单元测试与端到端集成测试、三平台 CI
+- 内嵌管理 Web UI 静态壳、仪表盘、首次向导、Provider 测试/同步/启停、凭据添加/删除与控制项编辑、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 创建/编辑/吊销、用量/日志/审计、控制面导出/导入、观测数据清理、运行配置摘要与 admin token 连接状态提示
+- CLI、Mock 上游（OpenAI + Anthropic 协议）、单元测试与端到端集成测试
 
 尚未实现（M4 后续切片及 M5+）：
 
-- Web UI 的控制面导出/导入、审计/清理、Provider 启停与凭据轮换/优先级编辑、桌面端
+- 桌面端
 - Gemini、Azure OpenAI、OpenAI Responses、Embeddings/Images/Audio 等端点
 - 模型内置价格目录、后台自动清理任务
 - 更复杂的路由条件（按请求参数/上下文窗口选择目标）与参数级策略

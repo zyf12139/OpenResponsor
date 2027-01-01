@@ -263,6 +263,28 @@ impl Store {
         Ok(result.rows_affected() > 0)
     }
 
+    pub async fn update_credential_controls(
+        &self,
+        id: &str,
+        priority: i32,
+        enabled: bool,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE credentials
+             SET priority = ?, enabled = ?, expires_at = ?, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(priority as i64)
+        .bind(enabled)
+        .bind(expires_at)
+        .bind(now())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn update_credential_status(
         &self,
         id: &str,

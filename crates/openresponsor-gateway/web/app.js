@@ -192,7 +192,7 @@
     $("#providers-table").innerHTML = state.providers.length ? state.providers.map((provider) => {
       const credentials = provider.credentials || [];
       const credentialHtml = credentials.length
-        ? `<div class="stack">${credentials.map((credential) => `<div class="credential-row"><span>${escapeHtml(credential.label)} <small>priority ${escapeHtml(credential.priority)}</small></span><button class="inline-button" type="button" data-provider-action="delete-credential" data-provider-name="${escapeHtml(provider.name)}" data-credential-id="${escapeHtml(credential.id)}">Delete</button></div>`).join("")}</div>`
+        ? `<div class="stack">${credentials.map((credential) => `<div class="credential-row"><span><strong>${escapeHtml(credential.label)}</strong> <span class="badge ${credential.enabled ? "success" : "danger"}">${credential.enabled ? "Enabled" : "Disabled"}</span><small>priority ${escapeHtml(credential.priority)} · expires ${escapeHtml(formatDate(credential.expires_at))}</small></span><span class="credential-actions"><button class="inline-button neutral" type="button" data-provider-action="edit-credential" data-provider-name="${escapeHtml(provider.name)}" data-credential-id="${escapeHtml(credential.id)}">Edit</button><button class="inline-button" type="button" data-provider-action="delete-credential" data-provider-name="${escapeHtml(provider.name)}" data-credential-id="${escapeHtml(credential.id)}">Delete</button></span></div>`).join("")}</div>`
         : '<span class="muted">None</span>';
       return `<tr>
         <td><strong>${escapeHtml(provider.display_name || provider.name)}</strong><div class="muted">${escapeHtml(provider.name)}</div></td>
@@ -204,6 +204,7 @@
           <button class="inline-button" type="button" data-provider-action="add-credential" data-provider-name="${escapeHtml(provider.name)}">Credential</button>
           <button class="inline-button neutral" type="button" data-provider-action="test" data-provider-name="${escapeHtml(provider.name)}">Test</button>
           <button class="inline-button neutral" type="button" data-provider-action="sync" data-provider-name="${escapeHtml(provider.name)}">Sync</button>
+          <button class="inline-button neutral" type="button" data-provider-action="toggle" data-provider-name="${escapeHtml(provider.name)}" data-provider-enabled="${provider.enabled}">${provider.enabled ? "Disable" : "Enable"}</button>
         </div></td>
       </tr>`;
     }).join("") : emptyRow(6, "No providers configured.");
@@ -282,10 +283,36 @@
         <td><span class="badge ${log.status >= 200 && log.status < 400 ? "success" : "danger"}">${escapeHtml(log.status)}</span></td>
         <td>${escapeHtml(log.latency_ms)} ms</td>
       </tr>`).join("") : emptyRow(6, "No request logs recorded.");
+    const audit = await api("/api/v1/audit?limit=100");
+    const auditRows = audit.data || [];
+    $("#audit-table").innerHTML = auditRows.length ? auditRows.map((entry) => `
+      <tr>
+        <td>${escapeHtml(formatDate(entry.created_at))}</td>
+        <td><strong>${escapeHtml(entry.action)}</strong></td>
+        <td>${escapeHtml(entry.resource_type)}${entry.resource_id ? `<div class="muted">${escapeHtml(entry.resource_id)}</div>` : ""}</td>
+        <td>${escapeHtml(entry.actor)}</td>
+        <td>${escapeHtml(entry.ip || "—")}</td>
+      </tr>`).join("") : emptyRow(5, "No audit entries recorded.");
   }
 
   async function loadSettings() {
+    const status = await api("/api/v1/status");
+    renderConfiguration(status);
     await probeRuntime();
+  }
+
+  function renderConfiguration(status) {
+    const items = [
+      ["Listen", status.listen],
+      ["Remote access", status.allow_remote ? "Allowed" : "Loopback only"],
+      ["Web UI", status.web_enabled ? "Enabled" : "Disabled"],
+      ["Metrics", status.metrics_enabled ? "Enabled" : "Disabled"],
+      ["Anonymous localhost", status.allow_anonymous_localhost ? "Allowed" : "Disabled"],
+      ["Request limit", `${formatNumber(status.request_body_limit_bytes)} bytes`],
+      ["Log retention", `${formatNumber(status.logging_retention_days)} days`],
+      ["Admin token", status.admin_token_configured ? "Configured (hash only)" : "Not configured"],
+    ];
+    $("#configuration-info").innerHTML = items.map(([label, value]) => `<div><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`).join("");
   }
 
   async function probeRuntime() {
@@ -391,14 +418,29 @@
     }
   }
 
-  async function providerAction(action, name, credentialId) {
+  async function providerAction(action, name, credentialId, providerEnabled) {
     try {
       if (action === "add-credential") {
         openCredentialModal(name);
         return;
       }
+      if (action === "edit-credential") {
+        const provider = state.providers.find((item) => item.name === name);
+        const credential = provider?.credentials?.find((item) => item.id === credentialId);
+        if (credential) openCredentialEditModal(name, credential);
+        return;
+      }
       if (action === "delete-credential") {
         await deleteCredential(name, credentialId);
+        return;
+      }
+      if (action === "toggle") {
+        await api(`/api/v1/providers/${encodeURIComponent(name)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ enabled: providerEnabled !== "true" }),
+        });
+        toast(`${name}: ${providerEnabled === "true" ? "disabled" : "enabled"}`);
+        await loadProviders();
         return;
       }
       const response = await api(`/api/v1/providers/${encodeURIComponent(name)}/${action}`, { method: "POST" });
@@ -442,6 +484,31 @@
         await loadProviders();
       },
       "Add credential",
+    );
+  }
+
+  function openCredentialEditModal(providerName, credential) {
+    openModal(
+      `Edit credential ${credential.label}`,
+      `<div class="modal-grid">
+        <label><span>Priority</span><input name="priority" type="number" value="${escapeHtml(credential.priority)}" /></label>
+        <label><span>Status</span><select name="enabled"><option value="true" ${credential.enabled ? "selected" : ""}>Enabled</option><option value="false" ${!credential.enabled ? "selected" : ""}>Disabled</option></select></label>
+        <label><span>Expires at</span><input name="expires_at" type="datetime-local" value="${escapeHtml(toDateTimeInput(credential.expires_at))}" /></label>
+      </div>`,
+      async (form) => {
+        const body = {
+          priority: optionalNumber(form.elements.priority.value, true) ?? 0,
+          enabled: form.elements.enabled.value === "true",
+          expires_at: form.elements.expires_at.value ? new Date(form.elements.expires_at.value).toISOString() : null,
+        };
+        await api(`/api/v1/providers/${encodeURIComponent(providerName)}/credentials/${encodeURIComponent(credential.id)}`, {
+          method: "PATCH",
+          body: JSON.stringify(body),
+        });
+        closeModal();
+        toast("Credential updated");
+        await loadProviders();
+      },
     );
   }
 
@@ -626,6 +693,63 @@
     }
   }
 
+  async function exportControlPlane() {
+    setMessage("export-message", "Preparing export...");
+    try {
+      const bundle = await api("/api/v1/export");
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `openresponsor-control-plane-${new Date().toISOString().replaceAll(":", "-")}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      setMessage("export-message", "Export downloaded. Secrets and plaintext client keys are excluded.", "success");
+    } catch (error) {
+      setMessage("export-message", error.message, "error");
+    }
+  }
+
+  async function importControlPlane() {
+    const file = $("#import-file").files[0];
+    if (!file) {
+      setMessage("import-message", "Choose a JSON bundle first.", "error");
+      return;
+    }
+    if (!window.confirm(`Import ${file.name}? Existing entries will be skipped.`)) return;
+    setMessage("import-message", "Importing...");
+    try {
+      const bundle = JSON.parse(await file.text());
+      const summary = await api("/api/v1/import", { method: "POST", body: JSON.stringify(bundle) });
+      $("#import-file").value = "";
+      setMessage("import-message", `Imported ${formatNumber(summary.providers_created || 0)} provider(s), ${formatNumber(summary.models_created || 0)} model(s), ${formatNumber(summary.virtual_models_created || 0)} virtual model(s), and ${formatNumber(summary.api_keys_created || 0)} key(s).`, "success");
+      toast("Control plane imported");
+      await loadDashboard();
+    } catch (error) {
+      setMessage("import-message", error.message, "error");
+    }
+  }
+
+  async function pruneObservability(event) {
+    event.preventDefault();
+    setMessage("prune-message", "Pruning...");
+    const form = new FormData(event.currentTarget);
+    try {
+      const days = optionalNumber(form.get("days"), true);
+      if (days === null) throw new Error("Retention days is required.");
+      const result = await api("/api/v1/maintenance/prune", {
+        method: "POST",
+        body: JSON.stringify({ days }),
+      });
+      setMessage("prune-message", `Deleted ${formatNumber(result.request_logs_deleted)} request log(s) and ${formatNumber(result.usage_records_deleted)} usage record(s).`, "success");
+      toast("Observability data pruned");
+    } catch (error) {
+      setMessage("prune-message", error.message, "error");
+    }
+  }
+
   function openModal(title, body, submit, submitLabel = "Save") {
     $("#modal-title").textContent = title;
     $("#modal-body").innerHTML = body;
@@ -686,6 +810,10 @@
     $("#virtual-model-form").addEventListener("submit", createVirtualModel);
     $("#key-form").addEventListener("submit", createKey);
     $("#probe-runtime-button").addEventListener("click", probeRuntime);
+    $("#reload-config-button").addEventListener("click", loadSettings);
+    $("#export-button").addEventListener("click", exportControlPlane);
+    $("#import-button").addEventListener("click", importControlPlane);
+    $("#prune-form").addEventListener("submit", pruneObservability);
     $("#modal-form").addEventListener("submit", submitModal);
     $("#close-modal-button").addEventListener("click", closeModal);
     $("#cancel-modal-button").addEventListener("click", closeModal);
@@ -708,7 +836,7 @@
     $("#providers-table").addEventListener("click", async (event) => {
       const button = event.target.closest("button[data-provider-action]");
       if (!button) return;
-      await providerAction(button.dataset.providerAction, button.dataset.providerName, button.dataset.credentialId);
+      await providerAction(button.dataset.providerAction, button.dataset.providerName, button.dataset.credentialId, button.dataset.providerEnabled);
     });
     $("#models-table").addEventListener("click", (event) => {
       const button = event.target.closest("button[data-model-action]");

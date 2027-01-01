@@ -89,14 +89,17 @@ impl GatewayState {
                 "/api/v1/providers",
                 get(admin::list_providers).post(admin::create_provider),
             )
-            .route("/api/v1/providers/{name}", delete(admin::delete_provider))
+            .route(
+                "/api/v1/providers/{name}",
+                patch(admin::update_provider).delete(admin::delete_provider),
+            )
             .route(
                 "/api/v1/providers/{name}/credentials",
                 post(admin::add_credential),
             )
             .route(
                 "/api/v1/providers/{name}/credentials/{id}",
-                delete(admin::delete_credential),
+                patch(admin::update_credential).delete(admin::delete_credential),
             )
             .route("/api/v1/providers/{name}/test", post(admin::test_provider))
             .route("/api/v1/providers/{name}/sync", post(admin::sync_provider))
@@ -137,6 +140,7 @@ impl GatewayState {
             .route("/api/v1/logs", get(admin::list_logs))
             .route("/api/v1/usage", get(admin::usage))
             .route("/api/v1/audit", get(admin::list_audit))
+            .route("/api/v1/status", get(admin::status))
             .route("/api/v1/maintenance/prune", post(admin::prune))
             .route("/api/v1/export", get(admin::export))
             .route("/api/v1/import", post(admin::import))

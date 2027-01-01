@@ -226,6 +226,13 @@
                 <tbody id="logs-table"></tbody>
               </table>
             </div>
+            <div class="card table-card">
+              <div class="card-heading"><h3>Admin audit log</h3><button class="button secondary" type="button" data-refresh="usage">Reload</button></div>
+              <table>
+                <thead><tr><th>Time</th><th>Action</th><th>Resource</th><th>Actor</th><th>IP</th></tr></thead>
+                <tbody id="audit-table"></tbody>
+              </table>
+            </div>
           </section>
 
           <section class="view-panel" data-panel="settings">
@@ -243,6 +250,33 @@
                 <div><span>Admin API</span><strong id="runtime-admin">Not checked</strong></div>
               </div>
               <p class="form-message" id="runtime-message"></p>
+            </div>
+            <div class="card config-card">
+              <div class="card-heading"><div><p class="eyebrow">Configuration</p><h2>Effective control-plane settings</h2></div><button class="button secondary" type="button" id="reload-config-button">Reload</button></div>
+              <div class="config-grid" id="configuration-info"><span class="muted">Connect to load configuration.</span></div>
+            </div>
+            <div class="two-column">
+              <article class="card form-card">
+                <h3>Export control plane</h3>
+                <p class="muted">Download providers, models, routes and API key metadata. Provider secrets and client plaintext keys are excluded.</p>
+                <button class="button primary" type="button" id="export-button">Download JSON export</button>
+                <p class="form-message" id="export-message"></p>
+              </article>
+              <article class="card form-card">
+                <h3>Import control plane</h3>
+                <p class="muted">Import a JSON bundle. Existing entries are skipped by the Admin API.</p>
+                <label><span>Bundle</span><input id="import-file" type="file" accept="application/json,.json" /></label>
+                <div class="form-actions"><button class="button primary" type="button" id="import-button">Import bundle</button><span class="form-message" id="import-message"></span></div>
+              </article>
+            </div>
+            <div class="card form-card">
+              <h3>Prune observability data</h3>
+              <p class="muted">Delete request logs and usage records older than the selected retention window.</p>
+              <form class="form-actions" id="prune-form">
+                <label><span>Keep recent days</span><input name="days" type="number" min="0" value="30" required /></label>
+                <button class="button primary" type="submit">Prune old data</button>
+                <span class="form-message" id="prune-message"></span>
+              </form>
             </div>
             <div class="card settings-list">
               <div><strong>Admin token</strong><span id="settings-token">Not connected</span></div>

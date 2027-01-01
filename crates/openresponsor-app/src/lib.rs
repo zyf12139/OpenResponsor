@@ -380,6 +380,59 @@ impl App {
         Ok(credential)
     }
 
+    pub async fn update_credential(
+        &self,
+        provider_name: &str,
+        credential_id: &str,
+        priority: Option<i32>,
+        enabled: Option<bool>,
+        expires_at: Option<Option<DateTime<Utc>>>,
+    ) -> Result<Credential, AppError> {
+        let provider = self.get_provider(provider_name).await?;
+        let credentials = self
+            .store
+            .list_credentials_by_provider(&provider.id)
+            .await?;
+        let credential = credentials
+            .into_iter()
+            .find(|credential| credential.id == credential_id)
+            .ok_or_else(|| {
+                AppError::NotFound(format!(
+                    "credential '{credential_id}' on provider '{}'",
+                    provider.name
+                ))
+            })?;
+        let next_priority = priority.unwrap_or(credential.priority);
+        let next_enabled = enabled.unwrap_or(credential.enabled);
+        let next_expires_at = expires_at.unwrap_or(credential.expires_at);
+        if !self
+            .store
+            .update_credential_controls(
+                &credential.id,
+                next_priority,
+                next_enabled,
+                next_expires_at,
+            )
+            .await?
+        {
+            return Err(AppError::NotFound(format!(
+                "credential '{credential_id}' on provider '{}'",
+                provider.name
+            )));
+        }
+        self.store
+            .list_credentials_by_provider(&provider.id)
+            .await?
+            .into_iter()
+            .find(|item| item.id == credential_id)
+            .ok_or_else(|| {
+                AppError::NotFound(format!(
+                    "credential '{credential_id}' on provider '{}'",
+                    provider.name
+                ))
+            })
+    }
+
     pub async fn list_providers(&self) -> Result<Vec<Provider>, AppError> {
         Ok(self.store.list_providers().await?)
     }
@@ -389,6 +442,22 @@ impl App {
             .get_provider_by_name(name)
             .await?
             .ok_or_else(|| AppError::NotFound(format!("provider '{name}'")))
+    }
+
+    pub async fn set_provider_enabled(
+        &self,
+        name: &str,
+        enabled: bool,
+    ) -> Result<Provider, AppError> {
+        let provider = self.get_provider(name).await?;
+        if !self
+            .store
+            .set_provider_enabled(&provider.id, enabled)
+            .await?
+        {
+            return Err(AppError::NotFound(format!("provider '{name}'")));
+        }
+        self.get_provider(name).await
     }
 
     pub async fn remove_provider(&self, name: &str) -> Result<(), AppError> {

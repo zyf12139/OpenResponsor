@@ -500,6 +500,52 @@ pub(crate) async fn delete_provider(
     json_response(200, &json!({ "deleted": name }))
 }
 
+pub(crate) async fn update_provider(
+    State(state): State<GatewayState>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    if let Err(failure) = require_admin(&state, &parts.headers).await {
+        return failure.into_response();
+    }
+    let client_ip = peer_ip(&parts.extensions);
+    let payload = match read_json(&state, body).await {
+        Ok(value) => value,
+        Err(failure) => return failure.into_response(),
+    };
+    let enabled = match opt_bool(&payload, "enabled") {
+        Ok(Some(value)) => value,
+        Ok(None) => return bad_request("'enabled' is required.").into_response(),
+        Err(failure) => return failure.into_response(),
+    };
+    let app = app(&state);
+    let provider = match app.set_provider_enabled(&name, enabled).await {
+        Ok(provider) => provider,
+        Err(err) => return app_failure(err).into_response(),
+    };
+    let credentials = match state
+        .inner
+        .store
+        .list_credentials_by_provider(&provider.id)
+        .await
+    {
+        Ok(value) => value,
+        Err(err) => return app_failure(AppError::Store(err)).into_response(),
+    };
+    let view = provider_view(&provider, &credentials);
+    write_audit(
+        &state,
+        client_ip.as_deref(),
+        "provider.update",
+        "provider",
+        Some(name),
+        Some(view.clone()),
+    )
+    .await;
+    json_response(200, &view)
+}
+
 pub(crate) async fn add_credential(
     State(state): State<GatewayState>,
     Path(name): Path<String>,
@@ -552,6 +598,64 @@ pub(crate) async fn add_credential(
     }
 }
 
+pub(crate) async fn update_credential(
+    State(state): State<GatewayState>,
+    Path((name, credential_id)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    if let Err(failure) = require_admin(&state, &parts.headers).await {
+        return failure.into_response();
+    }
+    let client_ip = peer_ip(&parts.extensions);
+    let payload = match read_json(&state, body).await {
+        Ok(value) => value,
+        Err(failure) => return failure.into_response(),
+    };
+    let priority = match payload.get("priority") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_i64().and_then(|value| i32::try_from(value).ok()) {
+            Some(value) => Some(value),
+            None => return bad_request("'priority' must be an integer.").into_response(),
+        },
+    };
+    let enabled = match opt_bool(&payload, "enabled") {
+        Ok(value) => value,
+        Err(failure) => return failure.into_response(),
+    };
+    let expires_at = if payload.get("expires_at").is_some() {
+        match parse_expires_at(payload.get("expires_at")) {
+            Ok(value) => Some(value),
+            Err(failure) => return failure.into_response(),
+        }
+    } else {
+        None
+    };
+    if priority.is_none() && enabled.is_none() && expires_at.is_none() {
+        return bad_request("provide at least one credential control field.").into_response();
+    }
+    let app = app(&state);
+    match app
+        .update_credential(&name, &credential_id, priority, enabled, expires_at)
+        .await
+    {
+        Ok(credential) => {
+            let view = credential_view(&credential);
+            write_audit(
+                &state,
+                client_ip.as_deref(),
+                "credential.update",
+                "credential",
+                Some(format!("{name}/{credential_id}")),
+                Some(view.clone()),
+            )
+            .await;
+            json_response(200, &view)
+        }
+        Err(err) => app_failure(err).into_response(),
+    }
+}
+
 pub(crate) async fn delete_credential(
     State(state): State<GatewayState>,
     Path((name, credential_id)): Path<(String, String)>,
@@ -578,6 +682,30 @@ pub(crate) async fn delete_credential(
         }
         Err(err) => app_failure(err).into_response(),
     }
+}
+
+pub(crate) async fn status(State(state): State<GatewayState>, request: Request) -> Response {
+    let (parts, _) = request.into_parts();
+    if let Err(failure) = require_admin(&state, &parts.headers).await {
+        return failure.into_response();
+    }
+    if let Err(err) = state.inner.store.ping().await {
+        return app_failure(AppError::Store(err)).into_response();
+    }
+    json_response(
+        200,
+        &json!({
+            "status": "ok",
+            "listen": state.inner.config.server.listen,
+            "allow_remote": state.inner.config.server.allow_remote,
+            "web_enabled": state.inner.config.web.enabled,
+            "metrics_enabled": state.inner.config.metrics.enabled,
+            "allow_anonymous_localhost": state.inner.config.security.allow_anonymous_localhost,
+            "request_body_limit_bytes": state.inner.config.server.request_body_limit_bytes,
+            "logging_retention_days": state.inner.config.logging.retention_days,
+            "admin_token_configured": true,
+        }),
+    )
 }
 
 pub(crate) async fn test_provider(
