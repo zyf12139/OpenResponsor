@@ -3145,6 +3145,8 @@ async fn embedded_web_ui_is_served_and_can_be_disabled() {
     assert!(header_value(&response, "content-type").contains("text/html"));
     let index = response.text().await.expect("web index body");
     assert!(index.contains("OpenResponsor Control Plane"));
+    assert!(index.contains("data-view=\"playground\""));
+    assert!(index.contains("id=\"playground-form\""));
     assert!(!index.contains("admin-secret"));
 
     let response = client
@@ -3154,11 +3156,10 @@ async fn embedded_web_ui_is_served_and_can_be_disabled() {
         .expect("web app javascript");
     assert_eq!(response.status(), 200);
     assert!(header_value(&response, "content-type").contains("text/javascript"));
-    assert!(response
-        .text()
-        .await
-        .expect("web app javascript body")
-        .contains("/api/v1/overview"));
+    let app = response.text().await.expect("web app javascript body");
+    assert!(app.contains("/api/v1/overview"));
+    assert!(app.contains("openresponsor.playgroundApiKey"));
+    assert!(app.contains("/v1/responses"));
 
     harness.shutdown().await;
 

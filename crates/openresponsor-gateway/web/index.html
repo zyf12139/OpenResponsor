@@ -19,6 +19,7 @@
         </div>
         <nav class="nav" aria-label="Primary">
           <button class="nav-item active" data-view="dashboard">Dashboard</button>
+          <button class="nav-item" data-view="playground">Playground</button>
           <button class="nav-item" data-view="providers">Providers</button>
           <button class="nav-item" data-view="models">Models</button>
           <button class="nav-item" data-view="virtual-models">Virtual models</button>
@@ -97,6 +98,47 @@
                 <button class="wizard-step" type="button" data-wizard-view="models"><strong>2. Add or sync models</strong><span>Build the canonical model catalog.</span></button>
                 <button class="wizard-step" type="button" data-wizard-view="keys"><strong>3. Create a client key</strong><span>Give your applications a scoped gateway key.</span></button>
               </div>
+            </div>
+          </section>
+
+          <section class="view-panel" data-panel="playground">
+            <div class="section-heading">
+              <div>
+                <p class="eyebrow">Client request lab</p>
+                <h2>Playground</h2>
+                <p class="muted">Send a request through the gateway with a client API key. The key stays in this browser tab and is never used for Admin API calls.</p>
+              </div>
+              <button class="button secondary" type="button" id="playground-reload-models">Reload models</button>
+            </div>
+            <div class="card form-card">
+              <h3>Client API key</h3>
+              <form class="form-actions playground-key-form" id="playground-key-form">
+                <label class="playground-key-field"><span>API key</span><input id="playground-api-key" name="playground-api-key" type="password" autocomplete="off" placeholder="or_live_..." /></label>
+                <button class="button primary" type="submit">Save for this tab</button>
+                <button class="button secondary" type="button" id="playground-clear-key">Clear</button>
+              </form>
+              <p class="form-message" id="playground-key-message" role="status"></p>
+            </div>
+            <div class="card form-card">
+              <h3>Request</h3>
+              <form class="form-grid" id="playground-form">
+                <label><span>Protocol</span><select id="playground-protocol" name="protocol"><option value="chat">OpenAI Chat Completions</option><option value="responses">OpenAI Responses</option></select></label>
+                <label><span>Model</span><select id="playground-model" name="model"><option value="">Enter a client API key to load models</option></select></label>
+                <label class="wide"><span id="playground-system-label">System message</span><textarea id="playground-system" name="system" rows="3" placeholder="Optional system message or Responses instructions"></textarea></label>
+                <label class="wide"><span>User prompt</span><textarea id="playground-prompt" name="prompt" rows="6" required placeholder="Write a prompt to send through the gateway"></textarea></label>
+                <label><span>Temperature</span><input id="playground-temperature" name="temperature" type="number" min="0" max="2" step="0.1" placeholder="Optional" /></label>
+                <label><span>Max output tokens</span><input id="playground-max-tokens" name="max_tokens" type="number" min="1" step="1" placeholder="Optional" /></label>
+                <label class="playground-stream-toggle"><input id="playground-stream" name="stream" type="checkbox" /> <span>Stream response</span></label>
+                <div class="wide form-actions"><button class="button primary" type="submit" id="playground-send-button">Send request</button><span class="form-message" id="playground-message" role="status"></span></div>
+              </form>
+            </div>
+            <div class="card playground-result-card">
+              <div class="card-heading">
+                <div><p class="eyebrow">Result</p><h3 id="playground-result-heading">No request yet</h3></div>
+                <div class="playground-meta"><span id="playground-status">—</span><span id="playground-duration">—</span></div>
+              </div>
+              <pre class="playground-output" id="playground-output" aria-live="polite">Enter a client API key and send a request to see the gateway response.</pre>
+              <div class="playground-usage" id="playground-usage"></div>
             </div>
           </section>
 

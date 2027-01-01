@@ -2,8 +2,10 @@
   "use strict";
 
   const TOKEN_STORAGE_KEY = "openresponsor.adminToken";
+  const PLAYGROUND_KEY_STORAGE_KEY = "openresponsor.playgroundApiKey";
   const views = {
     dashboard: ["Dashboard", "A live view of your gateway control plane."],
+    playground: ["Playground", "Send a client request through the gateway from this browser tab."],
     providers: ["Providers", "Configure upstream connections and encrypted credentials."],
     models: ["Models", "Review and edit the canonical model catalog."],
     "virtual-models": ["Virtual models", "Create aliases and edit their route targets."],
@@ -14,11 +16,14 @@
 
   const state = {
     token: sessionStorage.getItem(TOKEN_STORAGE_KEY) || "",
+    playgroundKey: sessionStorage.getItem(PLAYGROUND_KEY_STORAGE_KEY) || "",
     view: "dashboard",
     providers: [],
     models: [],
     virtualModels: [],
     keys: [],
+    playgroundModels: [],
+    playgroundRequestController: null,
     modalSubmit: null,
   };
 
@@ -147,6 +152,12 @@
   async function loadView(view = state.view) {
     state.view = view;
     renderShell(view);
+    if (view === "playground") {
+      setConnection(state.token ? "connected" : "", state.token ? "Admin connected" : "Playground only");
+      setMessage("token-message", "");
+      await loadPlayground();
+      return;
+    }
     if (!requireToken()) return;
     setMessage("token-message", "");
     try {
@@ -383,6 +394,360 @@
 
   function emptyRow(columns, message) {
     return `<tr><td colspan="${columns}" class="muted">${escapeHtml(message)}</td></tr>`;
+  }
+
+  function playgroundErrorMessage(status, body) {
+    const detail = body?.error?.message || body?.message || body?.error || "";
+    const suffix = typeof detail === "string" ? detail : "";
+    if (status === 401) return `401 Unauthorized${suffix ? `: ${suffix}` : ""}`;
+    if (status === 429) return `429 Rate limited${suffix ? `: ${suffix}` : ""}`;
+    if (status === 400 && /unsupported/i.test(suffix)) return `Unsupported request: ${suffix}`;
+    return suffix || `Request failed (${status})`;
+  }
+
+  function playgroundHeaders(body = false) {
+    const headers = new Headers({ Accept: "application/json" });
+    if (body) headers.set("Content-Type", "application/json");
+    if (state.playgroundKey) headers.set("Authorization", `Bearer ${state.playgroundKey}`);
+    return headers;
+  }
+
+  async function readResponseBody(response) {
+    const text = await response.text();
+    if (!text) return null;
+    try {
+      return JSON.parse(text);
+    } catch (_) {
+      return { message: text.slice(0, 400) };
+    }
+  }
+
+  async function playgroundJson(path, options = {}) {
+    const response = await fetch(path, {
+      ...options,
+      headers: new Headers(options.headers || playgroundHeaders(Boolean(options.body))),
+    });
+    const body = await readResponseBody(response);
+    if (!response.ok) {
+      const error = new Error(playgroundErrorMessage(response.status, body));
+      error.status = response.status;
+      throw error;
+    }
+    return body;
+  }
+
+  function textFromContent(content) {
+    if (typeof content === "string") return content;
+    if (!Array.isArray(content)) return "";
+    return content.map((part) => {
+      if (typeof part === "string") return part;
+      if (typeof part?.text === "string") return part.text;
+      if (typeof part?.content === "string") return part.content;
+      return "";
+    }).join("");
+  }
+
+  function playgroundOutputText(body, protocol) {
+    if (!body) return "";
+    if (protocol === "chat") {
+      return textFromContent(body.choices?.[0]?.message?.content);
+    }
+    if (typeof body.output_text === "string" && body.output_text) return body.output_text;
+    const output = Array.isArray(body.output) ? body.output : [];
+    return output.map((item) => {
+      if (item?.type === "message") return textFromContent(item.content);
+      if (item?.type === "function_call") {
+        const name = item.name || "function";
+        const argumentsText = item.arguments || "{}";
+        return `[tool call: ${name}] ${argumentsText}`;
+      }
+      return "";
+    }).filter(Boolean).join("\n");
+  }
+
+  function playgroundUsageText(usage) {
+    if (!usage || typeof usage !== "object") return "";
+    const input = usage.input_tokens ?? usage.prompt_tokens;
+    const output = usage.output_tokens ?? usage.completion_tokens;
+    const total = usage.total_tokens ?? (Number.isFinite(Number(input)) && Number.isFinite(Number(output))
+      ? Number(input) + Number(output)
+      : null);
+    const parts = [];
+    if (input != null) parts.push(`input ${formatNumber(input)}`);
+    if (output != null) parts.push(`output ${formatNumber(output)}`);
+    if (total != null) parts.push(`total ${formatNumber(total)}`);
+    return parts.length ? `Usage: ${parts.join(" · ")}` : "";
+  }
+
+  function setPlaygroundOutput(text) {
+    $("#playground-output").textContent = text || "No text output.";
+  }
+
+  function renderPlaygroundModels() {
+    const select = $("#playground-model");
+    const previous = select.value;
+    select.replaceChildren();
+    if (!state.playgroundModels.length) {
+      const option = document.createElement("option");
+      option.value = "";
+      option.textContent = state.playgroundKey ? "No enabled models available" : "Enter a client API key to load models";
+      select.append(option);
+      return;
+    }
+    state.playgroundModels.forEach((model) => {
+      const option = document.createElement("option");
+      option.value = model.id;
+      option.textContent = model.display_name ? `${model.display_name} (${model.id})` : model.id;
+      select.append(option);
+    });
+    if (state.playgroundModels.some((model) => model.id === previous)) select.value = previous;
+  }
+
+  async function loadPlaygroundModels() {
+    if (!state.playgroundKey) {
+      state.playgroundModels = [];
+      renderPlaygroundModels();
+      setMessage("playground-key-message", "Enter a client API key to load enabled models.");
+      return;
+    }
+    setMessage("playground-key-message", "Loading enabled models...");
+    try {
+      const response = await playgroundJson("/v1/models");
+      state.playgroundModels = Array.isArray(response?.data) ? response.data.filter((model) => model?.id) : [];
+      renderPlaygroundModels();
+      setMessage("playground-key-message", `Loaded ${formatNumber(state.playgroundModels.length)} enabled model(s).`, "success");
+    } catch (error) {
+      state.playgroundModels = [];
+      renderPlaygroundModels();
+      setMessage("playground-key-message", error.message, "error");
+    }
+  }
+
+  async function loadPlayground() {
+    const input = $("#playground-api-key");
+    input.value = state.playgroundKey;
+    renderPlaygroundModels();
+    if (state.playgroundKey) await loadPlaygroundModels();
+    else setMessage("playground-key-message", "The client API key is kept only in this browser tab.");
+  }
+
+  async function savePlaygroundKey(event) {
+    event.preventDefault();
+    const key = $("#playground-api-key").value.trim();
+    if (!key) {
+      clearPlaygroundKey();
+      return;
+    }
+    state.playgroundKey = key;
+    sessionStorage.setItem(PLAYGROUND_KEY_STORAGE_KEY, key);
+    setMessage("playground-key-message", "Client API key saved for this tab. Loading models...");
+    await loadPlaygroundModels();
+  }
+
+  function clearPlaygroundKey() {
+    if (state.playgroundRequestController) state.playgroundRequestController.abort();
+    state.playgroundRequestController = null;
+    state.playgroundKey = "";
+    sessionStorage.removeItem(PLAYGROUND_KEY_STORAGE_KEY);
+    $("#playground-api-key").value = "";
+    $("#playground-system").value = "";
+    $("#playground-prompt").value = "";
+    state.playgroundModels = [];
+    renderPlaygroundModels();
+    setPlaygroundOutput("Enter a client API key and send a request to see the gateway response.");
+    $("#playground-result-heading").textContent = "No request yet";
+    $("#playground-status").textContent = "—";
+    $("#playground-duration").textContent = "—";
+    $("#playground-usage").textContent = "";
+    setMessage("playground-key-message", "Client API key cleared from this browser tab.", "success");
+  }
+
+  function updatePlaygroundProtocol() {
+    const responses = $("#playground-protocol").value === "responses";
+    $("#playground-system-label").textContent = responses ? "Instructions" : "System message";
+  }
+
+  async function consumePlaygroundStream(response, protocol, onEvent) {
+    if (!response.body) throw new Error("Streaming response body is unavailable.");
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let eventName = "";
+    let dataLines = [];
+    const dispatch = () => {
+      if (!dataLines.length) {
+        eventName = "";
+        return;
+      }
+      const event = { name: eventName, data: dataLines.join("\n") };
+      eventName = "";
+      dataLines = [];
+      onEvent(event, protocol);
+    };
+    try {
+      while (true) {
+        const result = await reader.read();
+        buffer += decoder.decode(result.value || new Uint8Array(), { stream: !result.done });
+        while (true) {
+          const newline = buffer.indexOf("\n");
+          if (newline < 0) break;
+          let line = buffer.slice(0, newline);
+          buffer = buffer.slice(newline + 1);
+          if (line.endsWith("\r")) line = line.slice(0, -1);
+          if (!line) {
+            dispatch();
+          } else if (line.startsWith(":")) {
+            continue;
+          } else if (line.startsWith("event:")) {
+            eventName = line.slice(6).trim();
+          } else if (line.startsWith("data:")) {
+            dataLines.push(line.slice(5).trimStart());
+          }
+        }
+        if (result.done) break;
+      }
+      if (buffer) {
+        const line = buffer.endsWith("\r") ? buffer.slice(0, -1) : buffer;
+        if (line.startsWith("event:")) eventName = line.slice(6).trim();
+        else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+      }
+      dispatch();
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  async function runPlayground(event) {
+    event.preventDefault();
+    if (!state.playgroundKey) {
+      setMessage("playground-message", "Enter a client API key first.", "error");
+      setMessage("playground-key-message", "A client API key is required for /v1 requests.", "error");
+      return;
+    }
+    const form = new FormData(event.currentTarget);
+    const protocol = String(form.get("protocol") || "chat");
+    const model = String(form.get("model") || "").trim();
+    const prompt = String(form.get("prompt") || "");
+    const system = String(form.get("system") || "").trim();
+    const stream = $("#playground-stream").checked;
+    if (!model) {
+      setMessage("playground-message", "Choose a model first.", "error");
+      return;
+    }
+    if (!prompt.trim()) {
+      setMessage("playground-message", "A user prompt is required.", "error");
+      return;
+    }
+    let temperature;
+    let maxTokens;
+    try {
+      temperature = optionalNumber(form.get("temperature"));
+      maxTokens = optionalNumber(form.get("max_tokens"), true);
+      if (temperature !== null && temperature > 2) throw new Error("Temperature must be between 0 and 2.");
+    } catch (error) {
+      setMessage("playground-message", error.message, "error");
+      return;
+    }
+    const body = { model, stream };
+    if (temperature !== null) body.temperature = temperature;
+    if (protocol === "chat") {
+      body.messages = [];
+      if (system) body.messages.push({ role: "system", content: system });
+      body.messages.push({ role: "user", content: prompt });
+      if (maxTokens !== null) body.max_tokens = maxTokens;
+    } else {
+      body.input = prompt;
+      if (system) body.instructions = system;
+      if (maxTokens !== null) body.max_output_tokens = maxTokens;
+    }
+    const endpoint = protocol === "chat" ? "/v1/chat/completions" : "/v1/responses";
+    if (state.playgroundRequestController) state.playgroundRequestController.abort();
+    const controller = new AbortController();
+    state.playgroundRequestController = controller;
+    const started = performance.now();
+    setMessage("playground-message", "Sending...");
+    $("#playground-result-heading").textContent = `${protocol === "chat" ? "Chat Completions" : "Responses"} request`;
+    $("#playground-status").textContent = "In progress";
+    $("#playground-duration").textContent = "—";
+    $("#playground-usage").textContent = "";
+    setPlaygroundOutput("");
+    try {
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: playgroundHeaders(true),
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        const errorBody = await readResponseBody(response);
+        const error = new Error(playgroundErrorMessage(response.status, errorBody));
+        error.status = response.status;
+        throw error;
+      }
+      let output = "";
+      let usage = null;
+      if (stream) {
+        await consumePlaygroundStream(response, protocol, (sseEvent) => {
+          const data = sseEvent.data.trim();
+          if (!data || data === "[DONE]") return;
+          let payload;
+          try {
+            payload = JSON.parse(data);
+          } catch (_) {
+            throw new Error("Invalid SSE JSON received from gateway.");
+          }
+          if (payload.error) throw new Error(payload.error.message || "Gateway stream error.");
+          const type = sseEvent.name || payload.type || "";
+          if (payload.usage) usage = payload.usage;
+          if (protocol === "chat") {
+            const delta = textFromContent(payload.choices?.[0]?.delta?.content);
+            if (delta) output += delta;
+            const toolCalls = payload.choices?.[0]?.delta?.tool_calls;
+            if (Array.isArray(toolCalls)) {
+              toolCalls.forEach((call) => {
+                const name = call?.function?.name;
+                if (name) output += `\n[tool call: ${name}]`;
+              });
+            }
+          } else if (type === "response.output_text.delta") {
+            output += typeof payload.delta === "string" ? payload.delta : "";
+          } else if (type === "response.output_text.done" && !output) {
+            output = typeof payload.text === "string" ? payload.text : output;
+          } else if (type === "response.function_call_arguments.delta") {
+            output += typeof payload.delta === "string" ? payload.delta : "";
+          } else if (type === "response.completed") {
+            usage = payload.response?.usage || payload.usage || usage;
+          } else if (type === "response.failed" || type === "error") {
+            throw new Error(payload.response?.error?.message || payload.error?.message || "Gateway stream error.");
+          }
+          setPlaygroundOutput(output);
+        });
+      } else {
+        const responseBody = await readResponseBody(response);
+        if (responseBody?.error) throw new Error(responseBody.error.message || "Gateway request error.");
+        output = playgroundOutputText(responseBody, protocol);
+        usage = responseBody?.usage || null;
+        setPlaygroundOutput(output);
+      }
+      const duration = Math.max(0, Math.round(performance.now() - started));
+      $("#playground-status").textContent = "Completed";
+      $("#playground-duration").textContent = `${formatNumber(duration)} ms`;
+      $("#playground-usage").textContent = playgroundUsageText(usage);
+      setMessage("playground-message", "Request completed.", "success");
+    } catch (error) {
+      const duration = Math.max(0, Math.round(performance.now() - started));
+      $("#playground-duration").textContent = `${formatNumber(duration)} ms`;
+      if (error.name === "AbortError") {
+        $("#playground-status").textContent = "Cancelled";
+        setMessage("playground-message", "Request cancelled.", "error");
+      } else {
+        $("#playground-status").textContent = error.status ? `Error ${error.status}` : "Error";
+        setMessage("playground-message", error.message, "error");
+        setPlaygroundOutput(error.message);
+      }
+    } finally {
+      if (state.playgroundRequestController === controller) state.playgroundRequestController = null;
+    }
   }
 
   async function createProvider(event) {
@@ -853,6 +1218,11 @@
     $("#provider-form").addEventListener("submit", createProvider);
     $("#virtual-model-form").addEventListener("submit", createVirtualModel);
     $("#key-form").addEventListener("submit", createKey);
+    $("#playground-key-form").addEventListener("submit", savePlaygroundKey);
+    $("#playground-clear-key").addEventListener("click", clearPlaygroundKey);
+    $("#playground-reload-models").addEventListener("click", loadPlaygroundModels);
+    $("#playground-form").addEventListener("submit", runPlayground);
+    $("#playground-protocol").addEventListener("change", updatePlaygroundProtocol);
     $("#probe-runtime-button").addEventListener("click", probeRuntime);
     $("#reload-config-button").addEventListener("click", loadSettings);
     $("#export-button").addEventListener("click", exportControlPlane);
@@ -919,5 +1289,7 @@
 
   bind();
   if (state.token) $("#admin-token").value = state.token;
+  if (state.playgroundKey) $("#playground-api-key").value = state.playgroundKey;
+  updatePlaygroundProtocol();
   loadView();
 })();
