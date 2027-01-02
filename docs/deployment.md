@@ -127,6 +127,14 @@ endpoints. It supports pause and 5/10/30/60 second refresh intervals. Settings
 supports Chinese and English (Chinese by default), 80/90/100/110/125/150%
 interface scaling, an explicit API base URL, local listen host/port, remote
 binding warnings, and visible `/healthz`, `/readyz`, and status URLs.
+The scale controls apply immediately to text, controls, and layout and are
+persisted with the other non-sensitive desktop preferences. On Windows, the
+desktop probes common installed Chinese fonts in this order: Microsoft YaHei,
+DengXian, SimSun, and Noto Sans CJK. The selected font is registered as the
+egui proportional and monospace fallback. If no usable font is installed, the
+desktop keeps its built-in fonts and reports the missing Chinese font in the
+status bar instead of panicking; install one of those fonts to render Chinese
+text reliably.
 
 ```text
 cargo build --locked --release --bin openresponsor --bin openresponsor-desktop

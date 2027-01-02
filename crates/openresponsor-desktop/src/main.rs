@@ -1,8 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::{
+    mpsc::{self, Receiver},
+    Arc,
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -51,12 +55,29 @@ enum Language {
     English,
 }
 
+const UI_SCALE_PRESETS: [u16; 6] = [80, 90, 100, 110, 125, 150];
+const CJK_FONT_NAME: &str = "openresponsor-system-cjk";
+
 impl Language {
     fn label(self) -> &'static str {
         match self {
             Self::Chinese => "中文",
             Self::English => "English",
         }
+    }
+}
+
+fn normalize_scale_percent(scale_percent: u16) -> u16 {
+    UI_SCALE_PRESETS
+        .into_iter()
+        .min_by_key(|candidate| (*candidate as i32 - scale_percent as i32).unsigned_abs())
+        .unwrap_or(100)
+}
+
+fn apply_ui_scale(context: &egui::Context, scale_percent: u16) {
+    let zoom = f32::from(normalize_scale_percent(scale_percent)) / 100.0;
+    if (context.zoom_factor() - zoom).abs() > f32::EPSILON {
+        context.set_zoom_factor(zoom);
     }
 }
 
@@ -2682,22 +2703,32 @@ impl DesktopApp {
                             Language::English.label(),
                         );
                     });
-                ui.label(self.tr("UI scale"));
-                egui::ComboBox::from_id_salt("desktop-scale")
-                    .selected_text(format!("{}%", self.settings.scale_percent))
-                    .show_ui(ui, |ui| {
-                        for scale in [80_u16, 90, 100, 110, 125, 150] {
-                            ui.selectable_value(
-                                &mut self.settings.scale_percent,
-                                scale,
-                                format!("{scale}%"),
-                            );
-                        }
-                    });
                 if ui.button(self.tr("Save preferences")).clicked() {
                     self.save_settings();
                 }
             });
+            ui.separator();
+            ui.label(self.tr("Text and interface scale"));
+            ui.small(self.tr("Changes apply immediately to text, controls, and layout."));
+            ui.horizontal_wrapped(|ui| {
+                for scale in UI_SCALE_PRESETS {
+                    let response = ui.selectable_value(
+                        &mut self.settings.scale_percent,
+                        scale,
+                        format!("{scale}%"),
+                    );
+                    if response.changed() {
+                        apply_ui_scale(ui.ctx(), scale);
+                        ui.ctx().request_repaint();
+                        self.persist_settings_if_changed();
+                    }
+                }
+            });
+            ui.label(format!(
+                "{}: {}%",
+                self.tr("Current scale"),
+                self.settings.scale_percent
+            ));
         });
         ui.add_space(10.0);
         ui.heading(self.tr("Local API connection"));
@@ -2905,10 +2936,7 @@ impl DesktopApp {
 
 impl eframe::App for DesktopApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
-        let zoom = f32::from(self.settings.scale_percent.clamp(80, 150)) / 100.0;
-        if (context.zoom_factor() - zoom).abs() > f32::EPSILON {
-            context.set_zoom_factor(zoom);
-        }
+        apply_ui_scale(context, self.settings.scale_percent);
         self.poll_status();
         self.poll_api();
         self.persist_settings_if_changed();
@@ -3275,6 +3303,9 @@ fn translate(language: Language, english: &'static str) -> &'static str {
         "Credential metadata (redacted)" => "凭据元数据（已隐藏）",
         "Preferences" => "偏好设置",
         "Language" => "语言",
+        "Text and interface scale" => "文字和界面缩放",
+        "Changes apply immediately to text, controls, and layout." => "更改会立即应用到文字、控件和布局。",
+        "Current scale" => "当前缩放",
         "UI scale" => "界面缩放",
         "Save preferences" => "保存偏好",
         "Local API connection" => "本地 API 连接",
@@ -3302,7 +3333,7 @@ fn load_desktop_settings() -> (PathBuf, DesktopSettings, Option<String>) {
     match fs::read(&path) {
         Ok(bytes) => match serde_json::from_slice::<DesktopSettings>(&bytes) {
             Ok(mut settings) => {
-                settings.scale_percent = settings.scale_percent.clamp(80, 150);
+                settings.scale_percent = normalize_scale_percent(settings.scale_percent);
                 (path, settings, None)
             }
             Err(error) => (
@@ -3532,6 +3563,110 @@ fn open_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
+fn system_cjk_font_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(windows_dir) = std::env::var_os("WINDIR") {
+            let font_dir = PathBuf::from(windows_dir).join("Fonts");
+            for file_name in ["msyh.ttc", "Deng.ttf", "simsun.ttc", "NotoSansSC-VF.ttf"] {
+                candidates.push(font_dir.join(file_name));
+            }
+        }
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            let font_dir = PathBuf::from(local_app_data)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Fonts");
+            for file_name in ["msyh.ttc", "Deng.ttf", "simsun.ttc", "NotoSansSC-VF.ttf"] {
+                candidates.push(font_dir.join(file_name));
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        candidates.extend([
+            PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
+            PathBuf::from("/System/Library/Fonts/Hiragino Sans GB.ttc"),
+            PathBuf::from("/Library/Fonts/Arial Unicode.ttf"),
+        ]);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        candidates.extend([
+            PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+            PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
+            PathBuf::from("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"),
+            PathBuf::from("/usr/share/fonts/truetype/arphic/uming.ttc"),
+        ]);
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            candidates.extend([
+                home.join(".local/share/fonts/NotoSansCJK-Regular.ttc"),
+                home.join(".fonts/NotoSansCJK-Regular.ttc"),
+            ]);
+        }
+    }
+
+    candidates
+}
+
+fn has_supported_font_signature(bytes: &[u8]) -> bool {
+    [b"\0\x01\0\0".as_slice(), b"OTTO", b"true", b"typ1", b"ttcf"]
+        .iter()
+        .any(|signature| bytes.starts_with(signature))
+}
+
+fn font_definitions_with_cjk_fallback(bytes: Vec<u8>) -> Option<egui::FontDefinitions> {
+    if !has_supported_font_signature(&bytes) {
+        return None;
+    }
+
+    let mut definitions = egui::FontDefinitions::default();
+    definitions.font_data.insert(
+        CJK_FONT_NAME.to_owned(),
+        Arc::new(egui::FontData::from_owned(bytes)),
+    );
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        definitions
+            .families
+            .entry(family)
+            .or_default()
+            .push(CJK_FONT_NAME.to_owned());
+    }
+
+    let valid = catch_unwind(AssertUnwindSafe(|| {
+        let _fonts = egui::text::Fonts::new(1.0, 2048, definitions.clone());
+    }))
+    .is_ok();
+    valid.then_some(definitions)
+}
+
+fn install_cjk_font_fallback(context: &egui::Context) -> Option<String> {
+    for path in system_cjk_font_candidates() {
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Some(definitions) = font_definitions_with_cjk_fallback(bytes) else {
+            continue;
+        };
+        context.set_fonts(definitions);
+        return None;
+    }
+
+    eprintln!(
+        "OpenResponsor Desktop: no usable Chinese font was found; keeping built-in fonts. \
+         Install Microsoft YaHei, DengXian, SimSun, or Noto Sans CJK for Chinese text."
+    );
+    Some(
+        "Chinese font fallback unavailable; install Microsoft YaHei, DengXian, SimSun, or Noto Sans CJK."
+            .to_string(),
+    )
+}
+
 fn main() -> eframe::Result<()> {
     let cli = Cli::parse();
     let options = eframe::NativeOptions {
@@ -3543,15 +3678,24 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "OpenResponsor Desktop",
         options,
-        Box::new(move |_context| Ok(Box::new(DesktopApp::new(cli)))),
+        Box::new(move |creation_context| {
+            let font_warning = install_cjk_font_fallback(&creation_context.egui_ctx);
+            let mut app = DesktopApp::new(cli);
+            if let Some(font_warning) = font_warning {
+                app.message = font_warning;
+            }
+            Ok(Box::new(app))
+        }),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        default_server_binary, encode_path, translate, validate_api_base_url, validate_host,
-        validate_route_graph, DesktopSettings, Language,
+        default_server_binary, egui, encode_path, font_definitions_with_cjk_fallback,
+        has_supported_font_signature, normalize_scale_percent, system_cjk_font_candidates,
+        translate, validate_api_base_url, validate_host, validate_route_graph, DesktopSettings,
+        Language, UI_SCALE_PRESETS,
     };
     use serde_json::json;
     use std::collections::HashMap;
@@ -3602,11 +3746,45 @@ mod tests {
     fn settings_defaults_are_non_sensitive_and_have_scale() {
         let settings = DesktopSettings::default();
         assert_eq!(settings.scale_percent, 100);
+        assert_eq!(UI_SCALE_PRESETS, [80, 90, 100, 110, 125, 150]);
         assert!(!settings.allow_remote);
         let encoded = serde_json::to_string(&settings).expect("settings json");
         assert!(!encoded.contains("token"));
         assert!(!encoded.contains("secret"));
         assert!(!encoded.contains("api_key"));
+    }
+
+    #[test]
+    fn scale_values_normalize_to_the_nearest_supported_preset() {
+        assert_eq!(normalize_scale_percent(100), 100);
+        assert_eq!(normalize_scale_percent(123), 125);
+        assert_eq!(normalize_scale_percent(70), 80);
+        assert_eq!(normalize_scale_percent(200), 150);
+    }
+
+    #[test]
+    fn font_fallback_accepts_supported_font_data_without_panicking() {
+        assert!(has_supported_font_signature(b"\0\x01\0\0rest"));
+        assert!(has_supported_font_signature(b"ttcfrest"));
+        assert!(!has_supported_font_signature(b"not a font"));
+        assert!(font_definitions_with_cjk_fallback(b"not a font".to_vec()).is_none());
+        assert!(!system_cjk_font_candidates().is_empty());
+    }
+
+    #[test]
+    fn installed_cjk_font_fallback_covers_chinese_text_when_available() {
+        for path in system_cjk_font_candidates() {
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            let Some(definitions) = font_definitions_with_cjk_fallback(bytes) else {
+                continue;
+            };
+            let fonts = egui::text::Fonts::new(1.0, 2048, definitions);
+            assert!(fonts.has_glyphs(&egui::FontId::proportional(14.0), "中文字体"));
+            assert!(fonts.has_glyphs(&egui::FontId::monospace(14.0), "中文字体"));
+            return;
+        }
     }
 
     #[test]

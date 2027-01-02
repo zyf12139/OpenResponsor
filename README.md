@@ -495,7 +495,10 @@ Copy-Item target\release\openresponsor.exe, target\release\openresponsor-desktop
 `openresponsor-desktop.exe --data-dir .\data --server-bin .\openresponsor.exe`。
 桌面窗口的 Management 与 Playground 页签共享同一个连接配置；admin token 和客户端
 API Key 只在进程内存中使用，不写入源码、日志或发布目录。Settings 可切换中文/English
-（默认中文）和常用缩放档位；仅语言、缩放、监听/API 地址、端口、数据目录、服务程序路径
+（默认中文）和 80/90/100/110/125/150% 常用缩放档位；缩放会立即作用于文字、控件和布局，
+并在重启后恢复。Windows 桌面端会优先加载系统中的 Microsoft YaHei、DengXian、SimSun
+或 Noto Sans CJK 作为中文字体回退；若系统没有可用字体，会保留内置字体并在状态栏明确提示
+需要安装中文字体。仅语言、缩放、监听/API 地址、端口、数据目录、服务程序路径
 等非敏感偏好会保存到操作系统用户配置目录。Overview 会自动刷新 `/healthz`、`/readyz`、
 Admin status、Provider/route 状态、用量和最近请求，可暂停或选择 5/10/30/60 秒刷新间隔。
 
