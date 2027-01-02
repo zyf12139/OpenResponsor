@@ -9,8 +9,8 @@ use axum::response::Response;
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 use openresponsor_core::{
     json_exceeds_nesting_depth, new_id, now, AuthType, Credential, ErrorClass, Model,
-    ParameterPolicy, Provider, RequestLog, RouteTarget, RoutingConstraints, TokenUsage,
-    UsageRecord, MAX_JSON_NESTING_DEPTH,
+    ParameterPolicy, Provider, RequestLog, RouteTarget, RoutingConstraints, TokenUsage, ToolRun,
+    ToolRunStatus, UsageRecord, MAX_JSON_NESTING_DEPTH,
 };
 use openresponsor_protocol::{
     anthropic, audio, convert, embeddings, images, openai, speech, AnthropicPassthroughTracker,
@@ -22,7 +22,7 @@ use openresponsor_provider::{
     SpeechOutcome,
 };
 use openresponsor_router::RouteCandidate;
-use openresponsor_store::ResponseState;
+use openresponsor_store::{ResponseState, Store};
 use openresponsor_usage::compute_cost;
 use serde_json::{json, Value};
 use tokio::sync::OwnedSemaphorePermit;
@@ -111,6 +111,212 @@ pub(crate) fn build_response_state(
     })
 }
 
+const TOOL_RUN_TTL_MINUTES: i64 = 15;
+
+fn tool_run_view(run: &ToolRun) -> Value {
+    json!({
+        "id": run.id,
+        "call_id": run.call_id,
+        "tool_name": run.tool_name,
+        "status": run.status,
+        "expires_at": run.expires_at,
+    })
+}
+
+/// Create approval records for registered tools without ever executing them.
+pub(crate) async fn register_tool_runs(
+    store: &Store,
+    context: &ResponseStateContext,
+    response: &mut Value,
+) -> Result<Vec<ToolRun>, String> {
+    let Some(output) = response.get("output").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let response_id = response
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "Responses response is missing an id".to_string())?;
+    let mut runs = Vec::new();
+    for item in output {
+        if item.get("type").and_then(Value::as_str) != Some("function_call") {
+            continue;
+        }
+        let Some(call_id) = item.get("call_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(tool_name) = item.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(tool) = store
+            .get_registered_tool_by_name(tool_name)
+            .await
+            .map_err(|err| err.to_string())?
+        else {
+            continue;
+        };
+        if !tool.enabled {
+            continue;
+        }
+        let arguments = item
+            .get("arguments")
+            .and_then(Value::as_str)
+            .map(|value| {
+                serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_string()))
+            })
+            .unwrap_or_else(|| json!({}));
+        let run = ToolRun {
+            id: new_id(),
+            response_id: response_id.to_string(),
+            api_key_id: context.api_key_id.clone(),
+            tool_id: tool.id,
+            call_id: call_id.to_string(),
+            tool_name: tool_name.to_string(),
+            arguments,
+            status: ToolRunStatus::PendingApproval,
+            output: None,
+            rejection_reason: None,
+            expires_at: now() + chrono::Duration::minutes(TOOL_RUN_TTL_MINUTES),
+            created_at: now(),
+            updated_at: now(),
+        };
+        if store
+            .insert_tool_run(&run)
+            .await
+            .map_err(|err| err.to_string())?
+        {
+            runs.push(run);
+        } else if let Some(existing) = store
+            .get_tool_run_for_call(response_id, &context.api_key_id, call_id)
+            .await
+            .map_err(|err| err.to_string())?
+        {
+            runs.push(existing);
+        }
+    }
+    if !runs.is_empty() {
+        if let Some(action) = response
+            .get_mut("required_action")
+            .and_then(Value::as_object_mut)
+        {
+            action.insert("approval_required".to_string(), json!(true));
+            action.insert(
+                "tool_runs".to_string(),
+                Value::Array(runs.iter().map(tool_run_view).collect()),
+            );
+        }
+    }
+    Ok(runs)
+}
+
+fn response_tool_output_value(content: &Value) -> Value {
+    content
+        .as_str()
+        .and_then(|value| serde_json::from_str(value).ok())
+        .unwrap_or_else(|| content.clone())
+}
+
+async fn consume_tool_output_messages(
+    store: &Store,
+    response_id: &str,
+    api_key_id: &str,
+    messages: &[Value],
+) -> Result<(), String> {
+    for message in messages {
+        if message.get("role").and_then(Value::as_str) != Some("tool") {
+            continue;
+        }
+        let Some(call_id) = message.get("tool_call_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(run) = store
+            .get_tool_run_for_call(response_id, api_key_id, call_id)
+            .await
+            .map_err(|err| err.to_string())?
+        else {
+            continue;
+        };
+        let output = response_tool_output_value(
+            message
+                .get("content")
+                .unwrap_or(&Value::String(String::new())),
+        );
+        match run.status {
+            ToolRunStatus::Approved => {
+                if !store
+                    .submit_tool_run_output(&run.id, &output)
+                    .await
+                    .map_err(|err| err.to_string())?
+                {
+                    return Err(format!(
+                        "tool run '{}' is expired or no longer approved",
+                        run.id
+                    ));
+                }
+            }
+            ToolRunStatus::OutputSubmitted => {
+                if run.output.as_ref() != Some(&output) {
+                    return Err(format!(
+                        "tool run '{}' already has a different output",
+                        run.id
+                    ));
+                }
+            }
+            ToolRunStatus::PendingApproval => {
+                return Err(format!(
+                    "tool call '{call_id}' requires approval before output can be submitted"
+                ));
+            }
+            ToolRunStatus::Rejected => {
+                return Err(format!("tool call '{call_id}' was rejected"));
+            }
+            ToolRunStatus::Expired => {
+                return Err(format!("tool call '{call_id}' has expired"));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn append_submitted_tool_outputs(
+    store: &Store,
+    response_id: &str,
+    api_key_id: &str,
+    messages: &mut Vec<Value>,
+) -> Result<(), String> {
+    let runs = store
+        .list_tool_runs_for_key(response_id, api_key_id, ToolRunStatus::OutputSubmitted)
+        .await
+        .map_err(|err| err.to_string())?;
+    let existing: std::collections::HashSet<String> = messages
+        .iter()
+        .filter_map(|message| {
+            (message.get("role").and_then(Value::as_str) == Some("tool"))
+                .then(|| message.get("tool_call_id").and_then(Value::as_str))
+                .flatten()
+                .map(ToString::to_string)
+        })
+        .collect();
+    for run in runs {
+        if existing.contains(&run.call_id) {
+            continue;
+        }
+        let Some(output) = run.output else {
+            continue;
+        };
+        let content = if let Some(text) = output.as_str() {
+            text.to_string()
+        } else {
+            serde_json::to_string(&output).map_err(|err| err.to_string())?
+        };
+        messages.push(json!({
+            "role": "tool",
+            "tool_call_id": run.call_id,
+            "content": content,
+        }));
+    }
+    Ok(())
+}
 pub(crate) fn make_usage_record(
     ctx: &LogContext,
     usage: &TokenUsage,
@@ -2455,7 +2661,8 @@ async fn handle_proxy(
     };
 
     if let Some(previous) = &previous_state {
-        let Some(current_messages) = body_json.get("messages").and_then(Value::as_array).cloned()
+        let Some(mut current_messages) =
+            body_json.get("messages").and_then(Value::as_array).cloned()
         else {
             let failure =
                 ApiFailure::internal(protocol, "Failed to normalize Responses message state.");
@@ -2470,6 +2677,90 @@ async fn handle_proxy(
             .await;
             return failure.into_response();
         };
+        if protocol == IngressProtocol::OpenAiResponses {
+            if let Some(api_key_id) = auth.api_key_id.as_deref() {
+                if current_messages.is_empty() {
+                    if let Err(message) = append_submitted_tool_outputs(
+                        &state.inner.store,
+                        &previous.id,
+                        api_key_id,
+                        &mut current_messages,
+                    )
+                    .await
+                    {
+                        let failure = ApiFailure::custom(
+                            protocol,
+                            400,
+                            "invalid_request_error",
+                            "tool_output_invalid",
+                            message,
+                        );
+                        record_failure(
+                            &state,
+                            &ctx,
+                            failure.status,
+                            failure.class,
+                            &failure.error_code,
+                            None,
+                        )
+                        .await;
+                        return failure.into_response();
+                    }
+                    if current_messages.is_empty()
+                        && previous.output.get("status").and_then(Value::as_str)
+                            == Some("incomplete")
+                        && previous
+                            .output
+                            .pointer("/incomplete_details/reason")
+                            .and_then(Value::as_str)
+                            == Some("tool_calls")
+                    {
+                        let failure = ApiFailure::custom(
+                            protocol,
+                            400,
+                            "invalid_request_error",
+                            "tool_output_required",
+                            "No approved tool output is available for this response.",
+                        );
+                        record_failure(
+                            &state,
+                            &ctx,
+                            failure.status,
+                            failure.class,
+                            &failure.error_code,
+                            None,
+                        )
+                        .await;
+                        return failure.into_response();
+                    }
+                } else if let Err(message) = consume_tool_output_messages(
+                    &state.inner.store,
+                    &previous.id,
+                    api_key_id,
+                    &current_messages,
+                )
+                .await
+                {
+                    let failure = ApiFailure::custom(
+                        protocol,
+                        400,
+                        "invalid_request_error",
+                        "tool_output_invalid",
+                        message,
+                    );
+                    record_failure(
+                        &state,
+                        &ctx,
+                        failure.status,
+                        failure.class,
+                        &failure.error_code,
+                        None,
+                    )
+                    .await;
+                    return failure.into_response();
+                }
+            }
+        }
         let previous_messages =
             openresponsor_protocol::responses::sanitize_messages_for_response_state(
                 &previous.messages,
@@ -2897,7 +3188,7 @@ async fn handle_proxy(
                                 UpstreamProtocol::AnthropicMessages
                             )
                     );
-                    let output_body = if same_protocol {
+                    let mut output_body = if same_protocol {
                         body.to_vec()
                     } else {
                         let Some(upstream_json) = &parsed_upstream else {
@@ -2959,13 +3250,59 @@ async fn handle_proxy(
                     };
 
                     if let Some(response_state_context) = &response_state_context {
-                        let response_value = match serde_json::from_slice::<Value>(&output_body) {
+                        let mut response_value = match serde_json::from_slice::<Value>(&output_body)
+                        {
                             Ok(value) => value,
                             Err(err) => {
                                 error!("failed to normalize Responses state output: {err}");
                                 let failure = ApiFailure::internal(
                                     protocol,
                                     "Failed to normalize the Responses response state.",
+                                );
+                                record_failure(
+                                    &state,
+                                    &ctx,
+                                    failure.status,
+                                    failure.class,
+                                    &failure.error_code,
+                                    Some(status as i32),
+                                )
+                                .await;
+                                return failure.into_response();
+                            }
+                        };
+                        if let Err(message) = register_tool_runs(
+                            &state.inner.store,
+                            response_state_context,
+                            &mut response_value,
+                        )
+                        .await
+                        {
+                            error!("failed to register Responses tool approval state: {message}");
+                            let failure = ApiFailure::internal(
+                                protocol,
+                                "Failed to register the Responses tool approval state.",
+                            );
+                            record_failure(
+                                &state,
+                                &ctx,
+                                failure.status,
+                                failure.class,
+                                &failure.error_code,
+                                Some(status as i32),
+                            )
+                            .await;
+                            return failure.into_response();
+                        }
+                        output_body = match serde_json::to_vec(&response_value) {
+                            Ok(body) => body,
+                            Err(err) => {
+                                error!(
+                                    "failed to serialize Responses response state output: {err}"
+                                );
+                                let failure = ApiFailure::internal(
+                                    protocol,
+                                    "Failed to serialize the Responses response.",
                                 );
                                 record_failure(
                                     &state,

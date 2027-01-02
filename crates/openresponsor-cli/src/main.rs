@@ -5,12 +5,12 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 use openresponsor_app::{
     default_auth_type, AddModelInput, AddProviderInput, AddRouteTargetInput, AddVirtualModelInput,
-    App, CreateKeyInput, SecretInput, UpdateModelInput, UpdateVirtualModelInput,
+    App, CreateKeyInput, RegisterToolInput, SecretInput, UpdateModelInput, UpdateVirtualModelInput,
 };
 use openresponsor_config::{LoadedConfig, LogFormat};
 use openresponsor_core::{
     ApiKey, AuditLog, AuthType, Budget, Model, ParameterPolicy, ProviderKind, RequestLog,
-    RouteTarget, RoutingConstraints, RoutingStrategy,
+    RouteTarget, RoutingConstraints, RoutingStrategy, ToolRunStatus,
 };
 use openresponsor_store::{RequestLogFilter, UsageBreakdownRow};
 use serde::Serialize;
@@ -79,6 +79,16 @@ enum Command {
     Deployment {
         #[command(subcommand)]
         command: DeploymentCommand,
+    },
+    /// Manage locally registered tools (metadata only; never executes code)
+    Tool {
+        #[command(subcommand)]
+        command: ToolCommand,
+    },
+    /// Review and submit controlled outputs for tool approval runs
+    ToolRun {
+        #[command(subcommand)]
+        command: ToolRunCommand,
     },
     /// Manage virtual models (aliases / failover groups) and their route targets
     VirtualModel {
@@ -317,6 +327,55 @@ enum DeploymentCommand {
         #[arg(long)]
         deployment: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum ToolCommand {
+    /// List registered tools
+    List,
+    /// Register a tool schema and optional callback token
+    Add {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        description: Option<String>,
+        /// JSON Schema object for the tool parameters
+        #[arg(long, default_value = r#"{"type":"object","properties":{}}"#)]
+        parameters: String,
+        /// Callback token, preferably supplied with --callback-token-env
+        #[arg(long)]
+        callback_token: Option<String>,
+        /// Read the callback token from an environment variable
+        #[arg(long)]
+        callback_token_env: Option<String>,
+    },
+    /// Remove a registered tool and its pending runs
+    Remove { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum ToolRunCommand {
+    /// List approval runs
+    List {
+        #[arg(long)]
+        response_id: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+        #[arg(long, default_value_t = 0)]
+        offset: i64,
+    },
+    /// Approve a pending run
+    Approve { id: String },
+    /// Reject a pending run
+    Reject {
+        id: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Submit a JSON output for an approved run
+    Output { id: String, output: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -595,6 +654,8 @@ async fn run(cli: Cli) -> Result<i32> {
         Command::Provider { command } => cmd_provider(loaded, command, json).await,
         Command::Model { command } => cmd_model(loaded, command, json).await,
         Command::Deployment { command } => cmd_deployment(loaded, command, json).await,
+        Command::Tool { command } => cmd_tool(loaded, command, json).await,
+        Command::ToolRun { command } => cmd_tool_run(loaded, command, json).await,
         Command::VirtualModel { command } => cmd_virtual_model(loaded, command, json).await,
         Command::Key { command } => cmd_key(loaded, command, json).await,
         Command::Usage { command } => cmd_usage(loaded, command, json).await,
@@ -1334,6 +1395,172 @@ async fn cmd_deployment(
                 print_json(&json!({"provider": provider, "removed": deployment}))?;
             } else {
                 println!("Azure deployment '{deployment}' removed.");
+            }
+        }
+    }
+    Ok(0)
+}
+
+async fn cmd_tool(loaded: LoadedConfig, command: ToolCommand, json: bool) -> Result<i32> {
+    let app = App::open(loaded).await?;
+    match command {
+        ToolCommand::List => {
+            let tools = app.list_tools().await?;
+            if json {
+                let data: Vec<_> = tools
+                    .iter()
+                    .map(|tool| {
+                        json!({
+                            "id": tool.id,
+                            "name": tool.name,
+                            "description": tool.description,
+                            "parameters": tool.parameters,
+                            "enabled": tool.enabled,
+                            "callback_configured": tool.callback_token_hash.is_some(),
+                            "created_at": tool.created_at,
+                            "updated_at": tool.updated_at,
+                        })
+                    })
+                    .collect();
+                print_json(&json!({ "data": data }))?;
+            } else if tools.is_empty() {
+                println!("No registered tools.");
+            } else {
+                println!("{:<28} {:<10} CALLBACK", "NAME", "ENABLED");
+                for tool in tools {
+                    println!(
+                        "{:<28} {:<10} {}",
+                        tool.name,
+                        tool.enabled,
+                        tool.callback_token_hash.is_some()
+                    );
+                }
+            }
+        }
+        ToolCommand::Add {
+            name,
+            description,
+            parameters,
+            callback_token,
+            callback_token_env,
+        } => {
+            let parameters: serde_json::Value = serde_json::from_str(&parameters)
+                .context("--parameters must contain a valid JSON Schema object")?;
+            let callback_token = resolve_secret(callback_token, callback_token_env)?;
+            let tool = app
+                .register_tool(RegisterToolInput {
+                    name,
+                    description,
+                    parameters,
+                    callback_token,
+                })
+                .await?;
+            if json {
+                print_json(&json!({
+                    "id": tool.id,
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                    "enabled": tool.enabled,
+                    "callback_configured": tool.callback_token_hash.is_some(),
+                }))?;
+            } else {
+                println!("Registered tool '{}'.", tool.name);
+            }
+        }
+        ToolCommand::Remove { name } => {
+            app.remove_tool(&name).await?;
+            if json {
+                print_json(&json!({"removed": name}))?;
+            } else {
+                println!("Removed registered tool '{name}'.");
+            }
+        }
+    }
+    Ok(0)
+}
+
+async fn cmd_tool_run(loaded: LoadedConfig, command: ToolRunCommand, json: bool) -> Result<i32> {
+    let app = App::open(loaded).await?;
+    match command {
+        ToolRunCommand::List {
+            response_id,
+            status,
+            limit,
+            offset,
+        } => {
+            let status = status
+                .as_deref()
+                .map(str::parse::<ToolRunStatus>)
+                .transpose()
+                .map_err(|err| anyhow!(err))?;
+            let runs = app
+                .list_tool_runs(
+                    response_id.as_deref(),
+                    status,
+                    limit.clamp(1, 200),
+                    offset.max(0),
+                )
+                .await?;
+            if json {
+                print_json(&json!({ "data": runs }))?;
+            } else if runs.is_empty() {
+                println!("No tool approval runs.");
+            } else {
+                println!("{:<36} {:<18} {:<20} STATUS", "ID", "TOOL", "CALL");
+                for run in runs {
+                    println!(
+                        "{:<36} {:<18} {:<20} {}",
+                        run.id, run.tool_name, run.call_id, run.status
+                    );
+                }
+            }
+        }
+        ToolRunCommand::Approve { id } => {
+            if !app.store.approve_tool_run(&id).await? {
+                bail!("tool run '{id}' is not pending, expired, or missing");
+            }
+            let run = app
+                .store
+                .get_tool_run(&id)
+                .await?
+                .ok_or_else(|| anyhow!("tool run '{id}' not found"))?;
+            if json {
+                print_json(&run)?;
+            } else {
+                println!("Approved tool run '{}'.", run.id);
+            }
+        }
+        ToolRunCommand::Reject { id, reason } => {
+            if !app.store.reject_tool_run(&id, reason.as_deref()).await? {
+                bail!("tool run '{id}' is not pending/approved, expired, or missing");
+            }
+            let run = app
+                .store
+                .get_tool_run(&id)
+                .await?
+                .ok_or_else(|| anyhow!("tool run '{id}' not found"))?;
+            if json {
+                print_json(&run)?;
+            } else {
+                println!("Rejected tool run '{}'.", run.id);
+            }
+        }
+        ToolRunCommand::Output { id, output } => {
+            let output: serde_json::Value =
+                serde_json::from_str(&output).context("tool output must be valid JSON")?;
+            if !app.store.submit_tool_run_output(&id, &output).await? {
+                bail!("tool run '{id}' is not approved, expired, or missing");
+            }
+            let run = app
+                .store
+                .get_tool_run(&id)
+                .await?
+                .ok_or_else(|| anyhow!("tool run '{id}' not found"))?;
+            if json {
+                print_json(&run)?;
+            } else {
+                println!("Submitted output for tool run '{}'.", run.id);
             }
         }
     }

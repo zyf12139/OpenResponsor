@@ -5,7 +5,7 @@ use openresponsor_config::BootstrapConfig;
 use openresponsor_core::{
     new_id, now, ApiKey, AuditLog, AuthType, Budget, Capabilities, Credential, Model, ModelSource,
     ParameterPolicy, Pricing, Provider, ProviderKind, ProviderSettings, RequestLog, RouteTarget,
-    RoutingConstraints, RoutingStrategy, UsageRecord, VirtualModel,
+    RoutingConstraints, RoutingStrategy, ToolRun, ToolRunStatus, UsageRecord, VirtualModel,
 };
 use openresponsor_gateway::{serve, GatewayState};
 use openresponsor_secrets::{generate_api_key, hash_secret, Vault};
@@ -4133,6 +4133,249 @@ async fn responses_api_maps_reasoning_and_function_call_metadata() {
         continuation_request.body["messages"][2]["tool_call_id"],
         "call_lookup"
     );
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn registered_tools_require_approval_and_accept_scoped_callback_output() {
+    let harness = Harness::start().await;
+    harness
+        .seed_openai_provider(&["sk-registered-tools"], None)
+        .await;
+    harness.set_admin_token("tool-admin").await;
+    let (key, _) = harness.create_key(None).await;
+    let client = harness.client();
+
+    let response = client
+        .post(format!("{}/api/v1/tools", harness.base_url))
+        .header("x-admin-token", "tool-admin")
+        .json(&json!({
+            "name": "lookup",
+            "description": "Look up a value",
+            "parameters": {
+                "type": "object",
+                "properties": {"key": {"type": "string"}},
+                "required": ["key"]
+            },
+            "callback_token": "callback-secret"
+        }))
+        .send()
+        .await
+        .expect("register tool");
+    assert_eq!(response.status(), 201);
+    let registered: Value = response.json().await.expect("registered tool response");
+    assert_eq!(registered["name"], "lookup");
+    assert_eq!(registered["callback_configured"], true);
+    assert!(registered.get("callback_token_hash").is_none());
+
+    harness
+        .mock
+        .set_chat_tool_call("call_approved", "lookup", "{\"key\":\"x\"}");
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "input": "Look up x",
+            "tools": [{
+                "type": "function",
+                "name": "lookup",
+                "parameters": {"type": "object"}
+            }],
+            "store": true
+        }))
+        .send()
+        .await
+        .expect("registered tool response");
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.expect("registered tool json");
+    assert_eq!(body["required_action"]["approval_required"], true);
+    let response_id = body["id"].as_str().expect("response id").to_string();
+    let run_id = body["required_action"]["tool_runs"][0]["id"]
+        .as_str()
+        .expect("tool run id")
+        .to_string();
+    assert_eq!(
+        body["required_action"]["tool_runs"][0]["status"],
+        "pending_approval"
+    );
+
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "previous_response_id": response_id,
+            "input": [{
+                "type": "function_call_output",
+                "call_id": "call_approved",
+                "output": {"value": "blocked"}
+            }]
+        }))
+        .send()
+        .await
+        .expect("unapproved tool continuation");
+    assert_eq!(response.status(), 400);
+    let error: Value = response.json().await.expect("unapproved tool error");
+    assert_eq!(error["error"]["code"], "tool_output_invalid");
+
+    let response = client
+        .post(format!(
+            "{}/api/v1/tool-runs/{run_id}/approve",
+            harness.base_url
+        ))
+        .header("x-admin-token", "tool-admin")
+        .send()
+        .await
+        .expect("approve tool run");
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<Value>().await.expect("approved run")["status"],
+        "approved"
+    );
+
+    let response = client
+        .post(format!(
+            "{}/api/v1/tool-runs/{run_id}/output",
+            harness.base_url
+        ))
+        .header("x-tool-callback-token", "callback-secret")
+        .json(&json!({"output": {"value": "found"}}))
+        .send()
+        .await
+        .expect("submit callback output");
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<Value>().await.expect("callback output")["status"],
+        "output_submitted"
+    );
+
+    harness.mock.clear_chat_semantics();
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "previous_response_id": response_id,
+            "input": []
+        }))
+        .send()
+        .await
+        .expect("callback continuation");
+    assert_eq!(response.status(), 200);
+    let continuation: Value = response.json().await.expect("callback continuation json");
+    assert_eq!(continuation["status"], "completed");
+    let continuation_request = harness
+        .mock
+        .requests()
+        .into_iter()
+        .rfind(|request| request.path == "/v1/chat/completions")
+        .expect("callback continuation upstream request");
+    assert_eq!(continuation_request.body["messages"][2]["role"], "tool");
+    assert_eq!(
+        continuation_request.body["messages"][2]["tool_call_id"],
+        "call_approved"
+    );
+
+    let (other_key, _) = harness.create_key(None).await;
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {other_key}"))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "previous_response_id": response_id,
+            "input": []
+        }))
+        .send()
+        .await
+        .expect("cross-key continuation");
+    assert_eq!(response.status(), 404);
+
+    let tool = harness
+        .store
+        .get_registered_tool_by_name("lookup")
+        .await
+        .expect("load registered tool")
+        .expect("registered tool");
+    let rejected_run_id = new_id();
+    harness
+        .store
+        .insert_tool_run(&ToolRun {
+            id: rejected_run_id.clone(),
+            response_id: response_id.clone(),
+            api_key_id: harness
+                .store
+                .find_api_key_by_hash(&hash_secret(&key))
+                .await
+                .expect("load api key")
+                .expect("api key")
+                .id,
+            tool_id: tool.id,
+            call_id: "call_rejected".to_string(),
+            tool_name: "lookup".to_string(),
+            arguments: json!({"key": "no"}),
+            status: ToolRunStatus::PendingApproval,
+            output: None,
+            rejection_reason: None,
+            expires_at: now() + chrono::Duration::minutes(15),
+            created_at: now(),
+            updated_at: now(),
+        })
+        .await
+        .expect("insert rejected tool run");
+    let response = client
+        .post(format!(
+            "{}/api/v1/tool-runs/{rejected_run_id}/reject",
+            harness.base_url
+        ))
+        .header("x-admin-token", "tool-admin")
+        .json(&json!({"reason": "manual review denied"}))
+        .send()
+        .await
+        .expect("reject tool run");
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<Value>().await.expect("rejected run")["status"],
+        "rejected"
+    );
+
+    let response = client
+        .get(format!("{}/api/v1/export", harness.base_url))
+        .header("x-admin-token", "tool-admin")
+        .send()
+        .await
+        .expect("export registered tools");
+    assert_eq!(response.status(), 200);
+    let bundle: Value = response.json().await.expect("registered tools export");
+    assert_eq!(bundle["tools"][0]["name"], "lookup");
+    assert!(bundle["tools"][0].get("callback_token_hash").is_none());
+
+    let response = client
+        .delete(format!("{}/api/v1/tools/lookup", harness.base_url))
+        .header("x-admin-token", "tool-admin")
+        .send()
+        .await
+        .expect("delete registered tool");
+    assert_eq!(response.status(), 200);
+    let response = client
+        .post(format!("{}/api/v1/import", harness.base_url))
+        .header("x-admin-token", "tool-admin")
+        .json(&bundle)
+        .send()
+        .await
+        .expect("import registered tools");
+    assert_eq!(response.status(), 200);
+    let response = client
+        .get(format!("{}/api/v1/tools", harness.base_url))
+        .header("x-admin-token", "tool-admin")
+        .send()
+        .await
+        .expect("list restored tools");
+    assert_eq!(response.status(), 200);
+    let restored: Value = response.json().await.expect("restored tools");
+    assert_eq!(restored["data"][0]["name"], "lookup");
+    assert_eq!(restored["data"][0]["callback_configured"], false);
 
     harness.shutdown().await;
 }

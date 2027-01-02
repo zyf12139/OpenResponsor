@@ -175,6 +175,8 @@ Azure 复用现有 OpenAI-compatible chat、embeddings、images 和 audio 端点
 Responses 请求会复用现有 API Key、模型路由、配额、用量和凭据轮换。当前支持字符串或消息数组形式的 `input`、`instructions`、函数 `tools`、`tool_choice`、`parallel_tool_calls`、`max_output_tokens`、`temperature`、`top_p`、`metadata`、`user`、`reasoning`/`reasoning_summary`、`function_call`/`function_call_output`、`input_image`/`image_url` 图像内容和基本流式输出。图像 URL 支持 `https://` 或 `image/png`、`image/jpeg`、`image/webp`、`image/gif` 的 base64 data URL，`detail` 可为 `low`、`high` 或 `auto`；单个 data URL 限制为 8 MiB。响应会提供稳定的 `id`、`created_at`、`status`、`incomplete_details`、`output_text`、reasoning output item、`required_action` 以及 function call 的非流式和 SSE 事件 envelope。上游返回工具调用时，函数调用项会在参数完成后结束，Responses 顶层状态为 `incomplete` 且 `incomplete_details.reason` 为 `tool_calls`，并提供 `required_action.type = "submit_tool_outputs"` 及调用参数；OpenResponsor 不执行任意服务端工具，客户端应提交 `function_call_output` 并通过 `previous_response_id` 继续对话。发送 `execute_tools` 会得到明确的 400 拒绝：
 
 ```bash
+
+可选的本地注册工具只保存名称、描述和 JSON Schema，不包含执行器。已注册工具产生 function call 时，`store: true` 的 Responses 会创建按 API Key 隔离的 `pending_approval` 运行；管理员可以通过 Admin API 或 CLI 批准/拒绝，管理员或该工具配置的 callback token 可以提交受控 JSON output。提交后的 output 可由同一 API Key 使用 `previous_response_id` 和空 `input` 续接消费；系统不会自动运行 shell、脚本或任意代码。相关接口是 `GET/POST/PATCH/DELETE /api/v1/tools`、`GET /api/v1/tool-runs`、`POST /api/v1/tool-runs/{id}/approve|reject|output`。bash
 curl http://127.0.0.1:8787/v1/responses \
   -H "Authorization: Bearer or_live_xxx" \
   -H "Content-Type: application/json" \
@@ -367,6 +369,8 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 | `provider add --name --kind --base-url [--auth-type] [--auth-header] [--api-version] [--header K=V] [--api-key-env V]` | 添加提供商（`--kind openai / openai-compatible / azure_openai / anthropic / ollama`），可选同时写入首个凭据 |
 | `provider credential-add --provider --label [--api-key-env V] [--priority]` | 为已有提供商添加凭据（优先级数字越小越先尝试） |
 | `provider list` / `provider test <name>` / `provider remove <name>` | 查看 / 测试远端模型列表 / 删除提供商（级联凭据、模型与路由目标） |
+| `tool list` / `tool add --name --parameters [--callback-token-env]` / `tool remove <name>` | 管理本地工具名称与 JSON Schema；不执行工具代码 |
+| `tool-run list` / `tool-run approve <id>` / `tool-run reject <id>` / `tool-run output <id> <json>` | 查看并处理受控工具审批运行；output 只接受已批准运行 |
 | `model sync [--provider]` | 从提供商发现模型并 upsert（不覆盖 `manual` 模型） |
 | `model catalog probe [--provider]` | 只调用 Provider 的模型列表接口，报告本地目录匹配，不发送用户 prompt |
 | `model catalog apply [--provider]` | 应用版本化本地目录到已发现模型；跳过 `manual`，未知模型不写入价格 |
@@ -633,6 +637,7 @@ enabled = true
 - API Key 作用域、模型白名单、RPM/TPM/并发/日月预算与过期时间
 - Admin API CRUD、admin token 鉴权、管理审计、请求日志/用量查询、保留期清理
 - 控制面 JSON 导出/导入与 Prometheus 指标端点
+- 本地注册工具元数据、按 API Key 隔离的 Responses 工具审批运行、管理员/受信任 callback output 提交与过期/拒绝状态；不自动执行任意代码
 - 内嵌管理 Web UI 静态壳、仪表盘、首次向导、Provider 测试/同步/启停、凭据添加/删除与控制项编辑、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 创建/编辑/吊销、用量/日志/审计、控制面导出/导入、观测数据清理、运行配置摘要与 admin token 连接状态提示
 - CLI、Mock 上游（OpenAI + Anthropic + Gemini 协议）、单元测试与端到端集成测试
 - M6 输入边界与凭据错误脱敏：请求 JSON 大小/嵌套深度限制、Admin 数值溢出拒绝、Provider 自定义敏感 header 脱敏、SSE 分块回归测试和客户端取消资源回收覆盖
@@ -640,7 +645,7 @@ enabled = true
 尚未实现（M5 后续切片及 M6+）：
 
 - 桌面端
-- 服务端注册工具执行、审批和异步回调（当前 `required_action` 只负责把执行委托给客户端）
+- 自动执行器、审批策略编排和异步自动续接（当前只提供注册元数据、审批状态和受控 output 提交；客户端或受信任回调仍需显式续接）
 - 更完整的 Azure 专属能力发现与资源级 deployment 管理
 - 更复杂的路由条件（按请求参数/上下文窗口选择目标）与参数级策略
 

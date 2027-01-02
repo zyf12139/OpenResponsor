@@ -8,14 +8,16 @@ use axum::response::Response;
 use chrono::{DateTime, Utc};
 use openresponsor_app::{
     AddModelInput, AddProviderInput, AddRouteTargetInput, AddVirtualModelInput, App, AppError,
-    CreateKeyInput, SecretInput, UpdateModelInput, UpdateProviderInput, UpdateVirtualModelInput,
+    CreateKeyInput, RegisterToolInput, SecretInput, UpdateModelInput, UpdateProviderInput,
+    UpdateToolInput, UpdateVirtualModelInput,
 };
 use openresponsor_core::{
     json_exceeds_nesting_depth, new_id, now, sanitize_credential_error, ApiKey, AuditLog, AuthType,
-    Budget, Credential, ErrorClass, ParameterPolicy, Provider, ProviderKind, RoutingConstraints,
-    RoutingStrategy, MAX_JSON_NESTING_DEPTH,
+    Budget, Credential, ErrorClass, ParameterPolicy, Provider, ProviderKind, RegisteredTool,
+    RoutingConstraints, RoutingStrategy, ToolRun, ToolRunStatus, MAX_JSON_NESTING_DEPTH,
 };
 use openresponsor_provider::ProviderError;
+use openresponsor_secrets::{constant_time_eq, hash_secret};
 use openresponsor_store::RequestLogFilter;
 use serde_json::{json, Value};
 use tracing::warn;
@@ -1460,6 +1462,491 @@ pub(crate) async fn probe_model_catalog(
         ),
         Err(err) => app_failure(err).into_response(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Registered tools and approval runs
+// ---------------------------------------------------------------------------
+
+fn registered_tool_view(tool: &RegisteredTool) -> Value {
+    json!({
+        "id": tool.id,
+        "name": tool.name,
+        "description": tool.description,
+        "parameters": tool.parameters,
+        "enabled": tool.enabled,
+        "callback_configured": tool.callback_token_hash.is_some(),
+        "created_at": tool.created_at,
+        "updated_at": tool.updated_at,
+    })
+}
+
+fn tool_run_view(run: &ToolRun) -> Value {
+    json!({
+        "id": run.id,
+        "response_id": run.response_id,
+        "api_key_id": run.api_key_id,
+        "tool_id": run.tool_id,
+        "call_id": run.call_id,
+        "tool_name": run.tool_name,
+        "arguments": run.arguments,
+        "status": run.status,
+        "output": run.output,
+        "rejection_reason": run.rejection_reason,
+        "expires_at": run.expires_at,
+        "created_at": run.created_at,
+        "updated_at": run.updated_at,
+    })
+}
+
+fn tool_run_audit_view(run: &ToolRun) -> Value {
+    json!({
+        "id": run.id,
+        "response_id": run.response_id,
+        "tool_id": run.tool_id,
+        "call_id": run.call_id,
+        "tool_name": run.tool_name,
+        "status": run.status,
+        "expires_at": run.expires_at,
+    })
+}
+
+async fn get_tool_run_or_failure(state: &GatewayState, id: &str) -> Result<ToolRun, ApiFailure> {
+    state.inner.store.expire_tool_runs().await.map_err(|err| {
+        warn!("failed to expire tool runs: {err}");
+        ApiFailure::internal(PROTOCOL, "Failed to update tool approval state.")
+    })?;
+    state
+        .inner
+        .store
+        .get_tool_run(id)
+        .await
+        .map_err(|err| {
+            warn!("failed to load tool run {id}: {err}");
+            ApiFailure::internal(PROTOCOL, "Failed to load tool approval state.")
+        })?
+        .ok_or_else(|| {
+            ApiFailure::from_class(PROTOCOL, ErrorClass::NotFound, format!("tool run '{id}'"))
+        })
+}
+
+async fn authorize_tool_output(
+    state: &GatewayState,
+    headers: &axum::http::HeaderMap,
+    run: &ToolRun,
+) -> Result<(), ApiFailure> {
+    let admin_failure = match require_admin(state, headers).await {
+        Ok(()) => return Ok(()),
+        Err(failure) => failure,
+    };
+    let Some(token) = headers
+        .get("x-tool-callback-token")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Err(admin_failure);
+    };
+    let tool = state
+        .inner
+        .store
+        .get_registered_tool(&run.tool_id)
+        .await
+        .map_err(|err| {
+            warn!("failed to load registered tool {}: {err}", run.tool_id);
+            ApiFailure::internal(PROTOCOL, "Failed to verify tool callback.")
+        })?
+        .ok_or_else(|| {
+            ApiFailure::from_class(PROTOCOL, ErrorClass::NotFound, "Registered tool not found.")
+        })?;
+    let Some(expected_hash) = tool.callback_token_hash else {
+        return Err(ApiFailure::from_class(
+            PROTOCOL,
+            ErrorClass::Auth,
+            "This tool does not have a callback token configured.",
+        ));
+    };
+    if !constant_time_eq(&hash_secret(token), &expected_hash) {
+        return Err(ApiFailure::from_class(
+            PROTOCOL,
+            ErrorClass::Auth,
+            "Invalid tool callback token.",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn list_tools(State(state): State<GatewayState>, request: Request) -> Response {
+    let (parts, _) = request.into_parts();
+    if let Err(failure) = require_admin(&state, &parts.headers).await {
+        return failure.into_response();
+    }
+    match app(&state).list_tools().await {
+        Ok(tools) => json_response(
+            200,
+            &json!({ "data": tools.iter().map(registered_tool_view).collect::<Vec<_>>() }),
+        ),
+        Err(err) => app_failure(err).into_response(),
+    }
+}
+
+pub(crate) async fn create_tool(State(state): State<GatewayState>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    if let Err(failure) = require_admin(&state, &parts.headers).await {
+        return failure.into_response();
+    }
+    let client_ip = peer_ip(&parts.extensions);
+    let payload = match read_json(&state, body).await {
+        Ok(value) => value,
+        Err(failure) => return failure.into_response(),
+    };
+    let name = match require_string(&payload, "name") {
+        Ok(value) => value,
+        Err(failure) => return failure.into_response(),
+    };
+    let parameters = payload
+        .get("parameters")
+        .cloned()
+        .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+    match app(&state)
+        .register_tool(RegisterToolInput {
+            name,
+            description: opt_string(&payload, "description"),
+            parameters,
+            callback_token: opt_string(&payload, "callback_token"),
+        })
+        .await
+    {
+        Ok(tool) => {
+            let view = registered_tool_view(&tool);
+            write_audit(
+                &state,
+                client_ip.as_deref(),
+                "tool.create",
+                "registered_tool",
+                Some(tool.id.clone()),
+                Some(json!({
+                    "name": tool.name,
+                    "enabled": tool.enabled,
+                    "callback_configured": tool.callback_token_hash.is_some(),
+                })),
+            )
+            .await;
+            json_response(201, &view)
+        }
+        Err(err) => app_failure(err).into_response(),
+    }
+}
+
+pub(crate) async fn update_tool(
+    State(state): State<GatewayState>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    if let Err(failure) = require_admin(&state, &parts.headers).await {
+        return failure.into_response();
+    }
+    let client_ip = peer_ip(&parts.extensions);
+    let payload = match read_json(&state, body).await {
+        Ok(value) => value,
+        Err(failure) => return failure.into_response(),
+    };
+    let callback_token = if payload.get("callback_token").is_some() {
+        Some(
+            payload
+                .get("callback_token")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+        )
+    } else {
+        None
+    };
+    let enabled = match opt_bool(&payload, "enabled") {
+        Ok(value) => value,
+        Err(failure) => return failure.into_response(),
+    };
+    match app(&state)
+        .update_tool(
+            &name,
+            UpdateToolInput {
+                description: opt_string(&payload, "description"),
+                parameters: payload.get("parameters").cloned(),
+                callback_token,
+                enabled,
+            },
+        )
+        .await
+    {
+        Ok(tool) => {
+            let view = registered_tool_view(&tool);
+            write_audit(
+                &state,
+                client_ip.as_deref(),
+                "tool.update",
+                "registered_tool",
+                Some(tool.id.clone()),
+                Some(json!({
+                    "name": tool.name,
+                    "enabled": tool.enabled,
+                    "callback_configured": tool.callback_token_hash.is_some(),
+                })),
+            )
+            .await;
+            json_response(200, &view)
+        }
+        Err(err) => app_failure(err).into_response(),
+    }
+}
+
+pub(crate) async fn delete_tool(
+    State(state): State<GatewayState>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    let (parts, _) = request.into_parts();
+    if let Err(failure) = require_admin(&state, &parts.headers).await {
+        return failure.into_response();
+    }
+    let client_ip = peer_ip(&parts.extensions);
+    let tool = match app(&state).get_tool(&name).await {
+        Ok(tool) => tool,
+        Err(err) => return app_failure(err).into_response(),
+    };
+    match app(&state).remove_tool(&name).await {
+        Ok(()) => {
+            write_audit(
+                &state,
+                client_ip.as_deref(),
+                "tool.delete",
+                "registered_tool",
+                Some(tool.id),
+                Some(json!({ "name": name })),
+            )
+            .await;
+            json_response(200, &json!({ "deleted": name }))
+        }
+        Err(err) => app_failure(err).into_response(),
+    }
+}
+
+pub(crate) async fn list_tool_runs(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    request: Request,
+) -> Response {
+    let (parts, _) = request.into_parts();
+    if let Err(failure) = require_admin(&state, &parts.headers).await {
+        return failure.into_response();
+    }
+    let response_id = query.get("response_id").map(String::as_str);
+    let status = match query.get("status") {
+        Some(value) => match value.parse::<ToolRunStatus>() {
+            Ok(status) => Some(status),
+            Err(err) => return bad_request(err).into_response(),
+        },
+        None => None,
+    };
+    let limit = query
+        .get("limit")
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(50)
+        .clamp(1, 200);
+    let offset = query
+        .get("offset")
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0)
+        .max(0);
+    match app(&state)
+        .list_tool_runs(response_id, status, limit, offset)
+        .await
+    {
+        Ok(runs) => json_response(
+            200,
+            &json!({ "data": runs.iter().map(tool_run_view).collect::<Vec<_>>() }),
+        ),
+        Err(err) => app_failure(err).into_response(),
+    }
+}
+
+pub(crate) async fn get_tool_run(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    let (parts, _) = request.into_parts();
+    if let Err(failure) = require_admin(&state, &parts.headers).await {
+        return failure.into_response();
+    }
+    match get_tool_run_or_failure(&state, &id).await {
+        Ok(run) => json_response(200, &tool_run_view(&run)),
+        Err(failure) => failure.into_response(),
+    }
+}
+
+pub(crate) async fn approve_tool_run(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    let (parts, _) = request.into_parts();
+    if let Err(failure) = require_admin(&state, &parts.headers).await {
+        return failure.into_response();
+    }
+    let client_ip = peer_ip(&parts.extensions);
+    let run = match get_tool_run_or_failure(&state, &id).await {
+        Ok(run) => run,
+        Err(failure) => return failure.into_response(),
+    };
+    let approved = match state.inner.store.approve_tool_run(&id).await {
+        Ok(value) => value,
+        Err(err) => {
+            warn!("failed to approve tool run {id}: {err}");
+            return ApiFailure::internal(PROTOCOL, "Failed to approve tool run.").into_response();
+        }
+    };
+    if !approved {
+        return bad_request(format!(
+            "tool run '{}' cannot be approved from status '{}'",
+            id, run.status
+        ))
+        .into_response();
+    }
+    let run = match get_tool_run_or_failure(&state, &id).await {
+        Ok(run) => run,
+        Err(failure) => return failure.into_response(),
+    };
+    write_audit(
+        &state,
+        client_ip.as_deref(),
+        "tool_run.approve",
+        "tool_run",
+        Some(id),
+        Some(tool_run_audit_view(&run)),
+    )
+    .await;
+    json_response(200, &tool_run_view(&run))
+}
+
+pub(crate) async fn reject_tool_run(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    if let Err(failure) = require_admin(&state, &parts.headers).await {
+        return failure.into_response();
+    }
+    let client_ip = peer_ip(&parts.extensions);
+    let payload = match read_json(&state, body).await {
+        Ok(value) => value,
+        Err(failure) => return failure.into_response(),
+    };
+    let run = match get_tool_run_or_failure(&state, &id).await {
+        Ok(run) => run,
+        Err(failure) => return failure.into_response(),
+    };
+    let reason = opt_string(&payload, "reason");
+    let rejected = match state
+        .inner
+        .store
+        .reject_tool_run(&id, reason.as_deref())
+        .await
+    {
+        Ok(value) => value,
+        Err(err) => {
+            warn!("failed to reject tool run {id}: {err}");
+            return ApiFailure::internal(PROTOCOL, "Failed to reject tool run.").into_response();
+        }
+    };
+    if !rejected {
+        return bad_request(format!(
+            "tool run '{}' cannot be rejected from status '{}'",
+            id, run.status
+        ))
+        .into_response();
+    }
+    let run = match get_tool_run_or_failure(&state, &id).await {
+        Ok(run) => run,
+        Err(failure) => return failure.into_response(),
+    };
+    write_audit(
+        &state,
+        client_ip.as_deref(),
+        "tool_run.reject",
+        "tool_run",
+        Some(id),
+        Some(tool_run_audit_view(&run)),
+    )
+    .await;
+    json_response(200, &tool_run_view(&run))
+}
+
+pub(crate) async fn submit_tool_run_output(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    if parts.headers.get("x-tool-callback-token").is_none() {
+        if let Err(failure) = require_admin(&state, &parts.headers).await {
+            return failure.into_response();
+        }
+    }
+    let run = match get_tool_run_or_failure(&state, &id).await {
+        Ok(run) => run,
+        Err(failure) => return failure.into_response(),
+    };
+    if let Err(failure) = authorize_tool_output(&state, &parts.headers, &run).await {
+        return failure.into_response();
+    }
+    let client_ip = peer_ip(&parts.extensions);
+    let payload = match read_json(&state, body).await {
+        Ok(value) => value,
+        Err(failure) => return failure.into_response(),
+    };
+    let Some(output) = payload.get("output").cloned() else {
+        return bad_request("Missing required field 'output'.").into_response();
+    };
+    if run.status == ToolRunStatus::OutputSubmitted {
+        if run.output.as_ref() == Some(&output) {
+            return json_response(200, &tool_run_view(&run));
+        }
+        return bad_request(format!("tool run '{}' already has a different output", id))
+            .into_response();
+    }
+    if run.status != ToolRunStatus::Approved {
+        return bad_request(format!(
+            "tool run '{}' must be approved before output submission",
+            id
+        ))
+        .into_response();
+    }
+    let submitted = match state.inner.store.submit_tool_run_output(&id, &output).await {
+        Ok(value) => value,
+        Err(err) => {
+            warn!("failed to submit output for tool run {id}: {err}");
+            return ApiFailure::internal(PROTOCOL, "Failed to submit tool output.").into_response();
+        }
+    };
+    if !submitted {
+        return bad_request(format!("tool run '{id}' is expired or no longer approved"))
+            .into_response();
+    }
+    let run = match get_tool_run_or_failure(&state, &id).await {
+        Ok(run) => run,
+        Err(failure) => return failure.into_response(),
+    };
+    write_audit(
+        &state,
+        client_ip.as_deref(),
+        "tool_run.output",
+        "tool_run",
+        Some(id),
+        Some(tool_run_audit_view(&run)),
+    )
+    .await;
+    json_response(200, &tool_run_view(&run))
 }
 
 // ---------------------------------------------------------------------------

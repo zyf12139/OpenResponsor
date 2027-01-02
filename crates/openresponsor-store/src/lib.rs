@@ -5,6 +5,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use openresponsor_core::*;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{FromRow, SqlitePool};
 use thiserror::Error;
@@ -1000,6 +1001,317 @@ impl Store {
         Ok(result.rows_affected())
     }
 
+    // ----- Registered tools and approval runs -----
+
+    pub async fn insert_registered_tool(&self, tool: &RegisteredTool) -> Result<(), StoreError> {
+        let parameters_json = serde_json::to_string(&tool.parameters)?;
+        sqlx::query(
+            "INSERT INTO registered_tools
+             (id, name, description, parameters_json, callback_token_hash, enabled, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&tool.id)
+        .bind(&tool.name)
+        .bind(&tool.description)
+        .bind(parameters_json)
+        .bind(&tool.callback_token_hash)
+        .bind(tool.enabled)
+        .bind(tool.created_at)
+        .bind(tool.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn update_registered_tool(&self, tool: &RegisteredTool) -> Result<bool, StoreError> {
+        let parameters_json = serde_json::to_string(&tool.parameters)?;
+        let result = sqlx::query(
+            "UPDATE registered_tools
+             SET name = ?, description = ?, parameters_json = ?, callback_token_hash = ?,
+                 enabled = ?, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(&tool.name)
+        .bind(&tool.description)
+        .bind(parameters_json)
+        .bind(&tool.callback_token_hash)
+        .bind(tool.enabled)
+        .bind(tool.updated_at)
+        .bind(&tool.id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn list_registered_tools(&self) -> Result<Vec<RegisteredTool>, StoreError> {
+        let rows = sqlx::query_as::<_, RegisteredToolRow>(
+            "SELECT id, name, description, parameters_json, callback_token_hash, enabled,
+                    created_at, updated_at
+             FROM registered_tools
+             ORDER BY name",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(RegisteredTool::try_from).collect()
+    }
+
+    pub async fn get_registered_tool_by_name(
+        &self,
+        name: &str,
+    ) -> Result<Option<RegisteredTool>, StoreError> {
+        let row = sqlx::query_as::<_, RegisteredToolRow>(
+            "SELECT id, name, description, parameters_json, callback_token_hash, enabled,
+                    created_at, updated_at
+             FROM registered_tools
+             WHERE name = ?",
+        )
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(RegisteredTool::try_from).transpose()
+    }
+
+    pub async fn get_registered_tool(
+        &self,
+        id: &str,
+    ) -> Result<Option<RegisteredTool>, StoreError> {
+        let row = sqlx::query_as::<_, RegisteredToolRow>(
+            "SELECT id, name, description, parameters_json, callback_token_hash, enabled,
+                    created_at, updated_at
+             FROM registered_tools
+             WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(RegisteredTool::try_from).transpose()
+    }
+
+    pub async fn delete_registered_tool(&self, id: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query("DELETE FROM registered_tools WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn insert_tool_run(&self, run: &ToolRun) -> Result<bool, StoreError> {
+        let arguments_json = serde_json::to_string(&run.arguments)?;
+        let output_json = run.output.as_ref().map(serde_json::to_string).transpose()?;
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO tool_runs
+             (id, response_id, api_key_id, tool_id, call_id, tool_name, arguments_json, status,
+              output_json, rejection_reason, expires_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&run.id)
+        .bind(&run.response_id)
+        .bind(&run.api_key_id)
+        .bind(&run.tool_id)
+        .bind(&run.call_id)
+        .bind(&run.tool_name)
+        .bind(arguments_json)
+        .bind(run.status.as_str())
+        .bind(output_json)
+        .bind(&run.rejection_reason)
+        .bind(run.expires_at)
+        .bind(run.created_at)
+        .bind(run.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn get_tool_run(&self, id: &str) -> Result<Option<ToolRun>, StoreError> {
+        let row = sqlx::query_as::<_, ToolRunRow>(
+            "SELECT id, response_id, api_key_id, tool_id, call_id, tool_name, arguments_json,
+                    status, output_json, rejection_reason, expires_at, created_at, updated_at
+             FROM tool_runs
+             WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(ToolRun::try_from).transpose()
+    }
+
+    pub async fn get_tool_run_for_call(
+        &self,
+        response_id: &str,
+        api_key_id: &str,
+        call_id: &str,
+    ) -> Result<Option<ToolRun>, StoreError> {
+        let row = sqlx::query_as::<_, ToolRunRow>(
+            "SELECT id, response_id, api_key_id, tool_id, call_id, tool_name, arguments_json,
+                    status, output_json, rejection_reason, expires_at, created_at, updated_at
+             FROM tool_runs
+             WHERE response_id = ? AND api_key_id = ? AND call_id = ?",
+        )
+        .bind(response_id)
+        .bind(api_key_id)
+        .bind(call_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(ToolRun::try_from).transpose()
+    }
+
+    pub async fn list_tool_runs(
+        &self,
+        response_id: Option<&str>,
+        status: Option<ToolRunStatus>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<ToolRun>, StoreError> {
+        let rows = match (response_id, status) {
+            (Some(response_id), Some(status)) => {
+                sqlx::query_as::<_, ToolRunRow>(
+                    "SELECT id, response_id, api_key_id, tool_id, call_id, tool_name, arguments_json,
+                            status, output_json, rejection_reason, expires_at, created_at, updated_at
+                     FROM tool_runs
+                     WHERE response_id = ? AND status = ?
+                     ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                )
+                .bind(response_id)
+                .bind(status.as_str())
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            (Some(response_id), None) => {
+                sqlx::query_as::<_, ToolRunRow>(
+                    "SELECT id, response_id, api_key_id, tool_id, call_id, tool_name, arguments_json,
+                            status, output_json, rejection_reason, expires_at, created_at, updated_at
+                     FROM tool_runs
+                     WHERE response_id = ?
+                     ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                )
+                .bind(response_id)
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            (None, Some(status)) => {
+                sqlx::query_as::<_, ToolRunRow>(
+                    "SELECT id, response_id, api_key_id, tool_id, call_id, tool_name, arguments_json,
+                            status, output_json, rejection_reason, expires_at, created_at, updated_at
+                     FROM tool_runs
+                     WHERE status = ?
+                     ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                )
+                .bind(status.as_str())
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            (None, None) => {
+                sqlx::query_as::<_, ToolRunRow>(
+                    "SELECT id, response_id, api_key_id, tool_id, call_id, tool_name, arguments_json,
+                            status, output_json, rejection_reason, expires_at, created_at, updated_at
+                     FROM tool_runs
+                     ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                )
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        rows.into_iter().map(ToolRun::try_from).collect()
+    }
+
+    pub async fn list_tool_runs_for_key(
+        &self,
+        response_id: &str,
+        api_key_id: &str,
+        status: ToolRunStatus,
+    ) -> Result<Vec<ToolRun>, StoreError> {
+        let rows = sqlx::query_as::<_, ToolRunRow>(
+            "SELECT id, response_id, api_key_id, tool_id, call_id, tool_name, arguments_json,
+                    status, output_json, rejection_reason, expires_at, created_at, updated_at
+             FROM tool_runs
+             WHERE response_id = ? AND api_key_id = ? AND status = ?
+             ORDER BY created_at",
+        )
+        .bind(response_id)
+        .bind(api_key_id)
+        .bind(status.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(ToolRun::try_from).collect()
+    }
+
+    pub async fn expire_tool_runs(&self) -> Result<u64, StoreError> {
+        let result = sqlx::query(
+            "UPDATE tool_runs
+             SET status = 'expired', updated_at = ?
+             WHERE expires_at <= ? AND status IN ('pending_approval', 'approved')",
+        )
+        .bind(now())
+        .bind(now())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    pub async fn approve_tool_run(&self, id: &str) -> Result<bool, StoreError> {
+        let current = now();
+        let result = sqlx::query(
+            "UPDATE tool_runs
+             SET status = 'approved', updated_at = ?
+             WHERE id = ? AND status = 'pending_approval' AND expires_at > ?",
+        )
+        .bind(current)
+        .bind(id)
+        .bind(current)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn reject_tool_run(
+        &self,
+        id: &str,
+        reason: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let current = now();
+        let result = sqlx::query(
+            "UPDATE tool_runs
+             SET status = 'rejected', rejection_reason = ?, updated_at = ?
+             WHERE id = ? AND status IN ('pending_approval', 'approved') AND expires_at > ?",
+        )
+        .bind(reason)
+        .bind(current)
+        .bind(id)
+        .bind(current)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn submit_tool_run_output(
+        &self,
+        id: &str,
+        output: &Value,
+    ) -> Result<bool, StoreError> {
+        let current = now();
+        let output_json = serde_json::to_string(output)?;
+        let result = sqlx::query(
+            "UPDATE tool_runs
+             SET status = 'output_submitted', output_json = ?, updated_at = ?
+             WHERE id = ? AND status = 'approved' AND expires_at > ?",
+        )
+        .bind(output_json)
+        .bind(current)
+        .bind(id)
+        .bind(current)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     // ----- observability -----
 
     pub async fn insert_request_log(&self, log: &RequestLog) -> Result<(), StoreError> {
@@ -1365,6 +1677,83 @@ impl TryFrom<ResponseStateRow> for ResponseState {
             output,
             messages,
             expires_at: row.expires_at,
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct RegisteredToolRow {
+    id: String,
+    name: String,
+    description: Option<String>,
+    parameters_json: String,
+    callback_token_hash: Option<String>,
+    enabled: bool,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl TryFrom<RegisteredToolRow> for RegisteredTool {
+    type Error = StoreError;
+
+    fn try_from(row: RegisteredToolRow) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: row.id,
+            name: row.name,
+            description: row.description,
+            parameters: serde_json::from_str(&row.parameters_json)?,
+            callback_token_hash: row.callback_token_hash,
+            enabled: row.enabled,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct ToolRunRow {
+    id: String,
+    response_id: String,
+    api_key_id: String,
+    tool_id: String,
+    call_id: String,
+    tool_name: String,
+    arguments_json: String,
+    status: String,
+    output_json: Option<String>,
+    rejection_reason: Option<String>,
+    expires_at: DateTime<Utc>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl TryFrom<ToolRunRow> for ToolRun {
+    type Error = StoreError;
+
+    fn try_from(row: ToolRunRow) -> Result<Self, Self::Error> {
+        let status = row
+            .status
+            .parse::<ToolRunStatus>()
+            .map_err(StoreError::InvalidData)?;
+        let output = row
+            .output_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?;
+        Ok(Self {
+            id: row.id,
+            response_id: row.response_id,
+            api_key_id: row.api_key_id,
+            tool_id: row.tool_id,
+            call_id: row.call_id,
+            tool_name: row.tool_name,
+            arguments: serde_json::from_str(&row.arguments_json)?,
+            status,
+            output,
+            rejection_reason: row.rejection_reason,
+            expires_at: row.expires_at,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
         })
     }
 }

@@ -239,6 +239,28 @@ impl GatewayState {
                 patch(admin::update_model).delete(admin::delete_model),
             )
             .route(
+                "/api/v1/tools",
+                get(admin::list_tools).post(admin::create_tool),
+            )
+            .route(
+                "/api/v1/tools/{name}",
+                patch(admin::update_tool).delete(admin::delete_tool),
+            )
+            .route("/api/v1/tool-runs", get(admin::list_tool_runs))
+            .route("/api/v1/tool-runs/{id}", get(admin::get_tool_run))
+            .route(
+                "/api/v1/tool-runs/{id}/approve",
+                post(admin::approve_tool_run),
+            )
+            .route(
+                "/api/v1/tool-runs/{id}/reject",
+                post(admin::reject_tool_run),
+            )
+            .route(
+                "/api/v1/tool-runs/{id}/output",
+                post(admin::submit_tool_run_output),
+            )
+            .route(
                 "/api/v1/model-catalog/apply",
                 post(admin::apply_model_catalog),
             )

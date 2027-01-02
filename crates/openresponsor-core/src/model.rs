@@ -480,6 +480,80 @@ pub struct ApiKey {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisteredTool {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub parameters: Value,
+    /// Hash of the optional callback token. The plaintext token is never persisted.
+    #[serde(skip)]
+    pub callback_token_hash: Option<String>,
+    pub enabled: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolRunStatus {
+    PendingApproval,
+    Approved,
+    Rejected,
+    OutputSubmitted,
+    Expired,
+}
+
+impl ToolRunStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PendingApproval => "pending_approval",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+            Self::OutputSubmitted => "output_submitted",
+            Self::Expired => "expired",
+        }
+    }
+}
+
+impl fmt::Display for ToolRunStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ToolRunStatus {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "pending_approval" => Ok(Self::PendingApproval),
+            "approved" => Ok(Self::Approved),
+            "rejected" => Ok(Self::Rejected),
+            "output_submitted" => Ok(Self::OutputSubmitted),
+            "expired" => Ok(Self::Expired),
+            other => Err(format!("unknown tool run status: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolRun {
+    pub id: String,
+    pub response_id: String,
+    pub api_key_id: String,
+    pub tool_id: String,
+    pub call_id: String,
+    pub tool_name: String,
+    pub arguments: Value,
+    pub status: ToolRunStatus,
+    pub output: Option<Value>,
+    pub rejection_reason: Option<String>,
+    pub expires_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: i64,

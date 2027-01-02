@@ -639,7 +639,7 @@ pub fn responses_to_chat_request(responses: &Value) -> Result<Value, ConversionE
             ));
         }
     }
-    if messages.is_empty() {
+    if messages.is_empty() && _state.previous_response_id.is_none() {
         return Err(conversion_error("'input' must not be empty"));
     }
 

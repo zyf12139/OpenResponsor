@@ -4,15 +4,16 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use openresponsor_config::{BootstrapConfig, ConfigError, LoadedConfig};
 use openresponsor_core::{
-    find_model_preset, new_id, now, ApiKey, AuditLog, AuthType, Budget, Capabilities, Credential,
-    MasterKeySource, Model, ModelPreset, ModelSource, ParameterPolicy, Pricing, Provider,
-    ProviderKind, ProviderSettings, RequestLog, RouteTarget, RoutingConstraints, RoutingStrategy,
-    UsageSummary, VirtualModel, AZURE_DEFAULT_API_VERSION, MODEL_CATALOG_VERSION,
+    find_model_preset, json_exceeds_nesting_depth, new_id, now, ApiKey, AuditLog, AuthType, Budget,
+    Capabilities, Credential, MasterKeySource, Model, ModelPreset, ModelSource, ParameterPolicy,
+    Pricing, Provider, ProviderKind, ProviderSettings, RegisteredTool, RequestLog, RouteTarget,
+    RoutingConstraints, RoutingStrategy, ToolRun, ToolRunStatus, UsageSummary, VirtualModel,
+    AZURE_DEFAULT_API_VERSION, MAX_JSON_NESTING_DEPTH, MODEL_CATALOG_VERSION,
 };
 use openresponsor_provider::{ProviderClient, ProviderError, UpstreamTimeouts};
 use openresponsor_secrets::{
-    generate_admin_token, generate_api_key, load_existing_master_key, load_or_create_master_key,
-    load_vault, KeyLocation, SecretError, Vault,
+    generate_admin_token, generate_api_key, hash_secret, load_existing_master_key,
+    load_or_create_master_key, load_vault, KeyLocation, SecretError, Vault,
 };
 use openresponsor_store::{PruneStats, RequestLogFilter, Store, StoreError, UsageBreakdownRow};
 use serde::de::DeserializeOwned;
@@ -1097,6 +1098,109 @@ impl App {
         Ok(())
     }
 
+    // ----- registered tools and approval runs -----
+
+    pub async fn register_tool(
+        &self,
+        input: RegisterToolInput,
+    ) -> Result<RegisteredTool, AppError> {
+        let name = input.name.trim().to_string();
+        validate_tool_name(&name)?;
+        validate_tool_parameters(&input.parameters)?;
+        if self
+            .store
+            .get_registered_tool_by_name(&name)
+            .await?
+            .is_some()
+        {
+            return Err(AppError::AlreadyExists(format!(
+                "tool '{name}' already exists"
+            )));
+        }
+        let callback_token_hash = input
+            .callback_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(hash_secret);
+        let timestamp = now();
+        let tool = RegisteredTool {
+            id: new_id(),
+            name,
+            description: input.description,
+            parameters: input.parameters,
+            callback_token_hash,
+            enabled: true,
+            created_at: timestamp,
+            updated_at: timestamp,
+        };
+        self.store.insert_registered_tool(&tool).await?;
+        Ok(tool)
+    }
+
+    pub async fn list_tools(&self) -> Result<Vec<RegisteredTool>, AppError> {
+        Ok(self.store.list_registered_tools().await?)
+    }
+
+    pub async fn get_tool(&self, name: &str) -> Result<RegisteredTool, AppError> {
+        self.store
+            .get_registered_tool_by_name(name)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("tool '{name}'")))
+    }
+
+    pub async fn update_tool(
+        &self,
+        name: &str,
+        input: UpdateToolInput,
+    ) -> Result<RegisteredTool, AppError> {
+        let mut tool = self.get_tool(name).await?;
+        if let Some(description) = input.description {
+            tool.description = Some(description);
+        }
+        if let Some(parameters) = input.parameters {
+            validate_tool_parameters(&parameters)?;
+            tool.parameters = parameters;
+        }
+        if let Some(enabled) = input.enabled {
+            tool.enabled = enabled;
+        }
+        if let Some(callback_token) = input.callback_token {
+            tool.callback_token_hash = callback_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(hash_secret);
+        }
+        tool.updated_at = now();
+        if !self.store.update_registered_tool(&tool).await? {
+            return Err(AppError::NotFound(format!("tool '{name}'")));
+        }
+        self.get_tool(name).await
+    }
+
+    pub async fn remove_tool(&self, name: &str) -> Result<(), AppError> {
+        let tool = self.get_tool(name).await?;
+        if !self.store.delete_registered_tool(&tool.id).await? {
+            return Err(AppError::NotFound(format!("tool '{name}'")));
+        }
+        Ok(())
+    }
+
+    pub async fn list_tool_runs(
+        &self,
+        response_id: Option<&str>,
+        status: Option<ToolRunStatus>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<ToolRun>, AppError> {
+        self.store.expire_tool_runs().await?;
+        Ok(self
+            .store
+            .list_tool_runs(response_id, status, limit, offset)
+            .await?)
+    }
+
     // ----- export / import -----
 
     /// Export control-plane configuration (providers, credentials metadata, models, virtual models,
@@ -1146,6 +1250,19 @@ impl App {
                 "credentials": exported_credentials,
             }));
         }
+
+        let tools = self.store.list_registered_tools().await?;
+        let exported_tools: Vec<Value> = tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                    "enabled": tool.enabled,
+                })
+            })
+            .collect();
 
         let models = self.store.list_models(None).await?;
         let exported_models: Vec<Value> = models
@@ -1229,6 +1346,7 @@ impl App {
             "version": 1,
             "exported_at": now(),
             "providers": exported_providers,
+            "tools": exported_tools,
             "models": exported_models,
             "virtual_models": exported_virtual,
             "route_targets": exported_targets,
@@ -1365,6 +1483,65 @@ impl App {
                             .errors
                             .push(format!("credential '{label}' on '{name}': {err}")),
                     }
+                }
+            }
+        }
+
+        // Registered tools. Callback tokens are intentionally not exportable.
+        let tools = bundle
+            .get("tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for entry in tools {
+            let Some(name) = entry.get("name").and_then(Value::as_str) else {
+                summary.skipped += 1;
+                continue;
+            };
+            if self
+                .store
+                .get_registered_tool_by_name(name)
+                .await?
+                .is_some()
+            {
+                summary.skipped += 1;
+                continue;
+            }
+            let parameters = entry
+                .get("parameters")
+                .cloned()
+                .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+            match self
+                .register_tool(RegisterToolInput {
+                    name: name.to_string(),
+                    description: entry
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    parameters,
+                    callback_token: None,
+                })
+                .await
+            {
+                Ok(tool) => {
+                    if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
+                        let _ = self
+                            .update_tool(
+                                &tool.name,
+                                UpdateToolInput {
+                                    description: None,
+                                    parameters: None,
+                                    callback_token: None,
+                                    enabled: Some(false),
+                                },
+                            )
+                            .await;
+                    }
+                    summary.tools_created += 1;
+                }
+                Err(err) => {
+                    summary.errors.push(format!("tool '{name}': {err}"));
+                    summary.skipped += 1;
                 }
             }
         }
@@ -2008,6 +2185,20 @@ pub struct UpdateProviderInput {
     pub enabled: Option<bool>,
 }
 
+pub struct RegisterToolInput {
+    pub name: String,
+    pub description: Option<String>,
+    pub parameters: Value,
+    pub callback_token: Option<String>,
+}
+
+pub struct UpdateToolInput {
+    pub description: Option<String>,
+    pub parameters: Option<Value>,
+    pub callback_token: Option<Option<String>>,
+    pub enabled: Option<bool>,
+}
+
 pub struct SecretInput {
     pub label: String,
     pub secret: String,
@@ -2079,6 +2270,7 @@ pub struct CreatedKey {
 pub struct ImportSummary {
     pub providers_created: usize,
     pub credentials_created: usize,
+    pub tools_created: usize,
     pub models_created: usize,
     pub virtual_models_created: usize,
     pub route_targets_created: usize,
@@ -2361,6 +2553,46 @@ fn validate_azure_deployment_name(name: &str) -> Result<(), AppError> {
             "Azure deployment name must be 1-128 characters using letters, digits, '-', '_' or '.' and start alphanumeric"
                 .to_string(),
         ));
+    }
+    Ok(())
+}
+
+fn validate_tool_name(name: &str) -> Result<(), AppError> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+        || !name
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_alphanumeric() || character == '_')
+    {
+        return Err(AppError::InvalidInput(
+            "tool name must be 1-64 characters using letters, digits, '_' or '-' and start with a letter, digit, or '_'"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_tool_parameters(parameters: &Value) -> Result<(), AppError> {
+    if !parameters.is_object() {
+        return Err(AppError::InvalidInput(
+            "tool parameters must be a JSON Schema object".to_string(),
+        ));
+    }
+    if json_exceeds_nesting_depth(parameters, MAX_JSON_NESTING_DEPTH) {
+        return Err(AppError::InvalidInput(
+            "tool parameters exceed the maximum JSON nesting depth".to_string(),
+        ));
+    }
+    if let Some(schema_type) = parameters.get("type") {
+        if schema_type.as_str() != Some("object") {
+            return Err(AppError::InvalidInput(
+                "tool parameters schema 'type' must be 'object'".to_string(),
+            ));
+        }
     }
     Ok(())
 }

@@ -18,7 +18,8 @@ use tracing::{debug, warn};
 
 use crate::metrics::Metrics;
 use crate::proxy::{
-    build_response_state, make_request_log, make_usage_record, LogContext, ResponseStateContext,
+    build_response_state, make_request_log, make_usage_record, register_tool_runs, LogContext,
+    ResponseStateContext,
 };
 use crate::GatewayState;
 
@@ -309,6 +310,13 @@ pub(crate) fn stream_response(
         if let (Some(context), Some(response)) =
             (guard.response_state_context.as_ref(), completed_response)
         {
+            let mut response = response;
+            if let Err(err) = register_tool_runs(&guard.store, context, &mut response).await {
+                warn!(
+                    request_id = %guard.ctx.request_id,
+                    "failed to register Responses tool approval state: {err}"
+                );
+            }
             match build_response_state(context, &response) {
                 Ok(response_state) => {
                     if let Err(err) = guard.store.insert_response_state(&response_state).await {
