@@ -117,15 +117,16 @@ to bounded data URLs, and sends them with the prompt through Chat Completions or
 Responses. Vision support depends on the selected model. The browser helper is
 optional and does not form the main desktop path.
 
-The desktop management workspace uses a project management layout: a collapsible
-left navigation, a top workspace bar with connection and local serve status, a
-central work area, and a right Inspector. Providers are shown as cards with
-health, model and credential counts, filtering, grouping, enable/disable,
-testing and sync actions. Models are grouped by provider with search and
-capability labels. Routing provides an egui drag and drop canvas: drag a model
-from the palette onto a selected virtual model, move route nodes, inspect
-priority/weight/conditions/constraints, validate duplicate or empty routes, and
-save route order through the Admin API. The desktop edits no SQLite directly.
+The desktop management workspace uses a project management layout: a two-level
+collapsible left navigation, a top workspace bar with connection and local serve
+status, a central work area, and centered closable editor modals. Providers are
+shown as cards with health, model and credential counts, filtering, grouping,
+enable/disable, testing and sync actions. Models are grouped by provider with
+search and capability labels. Routing provides an egui drag and drop canvas:
+drag a model from the palette onto a selected virtual model, move route nodes,
+inspect priority/weight/conditions/constraints in the centered editor, validate
+duplicate or empty routes, and save route order through the Admin API. The
+desktop edits no SQLite directly.
 The Overview page refreshes health/readiness, Admin status, provider health,
 route targets, usage totals, and recent request logs through existing Admin API
 endpoints. It supports pause and 5/10/30/60 second refresh intervals. Settings
@@ -152,17 +153,23 @@ server binary path. `Initialize data dir` runs the local `openresponsor init`
 command and holds a newly generated admin token in memory. `Start local serve`
 and `Stop local serve` manage only the process started by this window; the
 window can also refresh health/status for an already running gateway.
-The Settings page can save the API base URL and local listen configuration.
+The bottom-right gear opens a centered Settings modal that can save the API base
+URL and local listen configuration.
 The desktop persists only language, scale, connection metadata and layout
 preferences in the operating system user configuration directory. Admin tokens,
 client keys, and provider secrets are never included in that file.
 
-Provider cards use locally drawn colored initials, with brand colors selected
-from provider kind, name, or API URL. Common mappings include OpenAI, Anthropic,
-Gemini, Azure OpenAI, AWS Bedrock, Mistral, Groq, DeepSeek, Qwen, Zhipu, Ollama,
-and OpenRouter; unknown providers get a generic mark. The desktop does not
-download logo images, bundle third-party logo assets, or use a WebView. Cards
-show connection health, endpoint, credential/model counts, recent test or sync
+Provider cards use locally drawn colored vendor wordmarks, with brand colors
+selected from provider kind, name, or API URL. Common mappings include OpenAI,
+Anthropic, Google/Gemini, Azure, AWS/Bedrock, Mistral, Groq, DeepSeek, Qwen,
+Zhipu, Ollama, and OpenRouter; unknown providers get a generic `Provider`
+wordmark. The repository currently has no third-party logo assets with an
+auditable redistribution license, so graphic mode uses official vendor names
+and locally painted egui vector icons. The desktop does not download logo
+images, bundle unlicensed logo assets, use a WebView, or invent numeric marks.
+All vendor wordmarks use the same typeface, size, weight, capsule, and accent
+line; only the brand name and brand color vary. Cards show connection health,
+endpoint, credential/model counts, recent test or sync
 activity, and edit, test, sync, enable, and add-model actions. Adding a model
 starts from a provider connection and submits the entered upstream model ID
 through the existing Admin API.
@@ -175,12 +182,18 @@ Routing palette cards keep the canonical model ID and existing drag payload
 while displaying provider, protocol, and capability context.
 
 Settings includes **Prefer graphic mode**, saved with the other desktop
-preferences. Enabled mode uses color-coded, ASCII-safe initials and protocol/
-capability badges with tooltips and icon-led actions. Action labels stay
-visible, especially for ambiguous or impactful operations. Disabled mode keeps
-the more text-forward layout. The language control retains Chinese and English
-choices and shows a local language mark; the existing 80/90/100/110/125/150%
-scale presets and Chinese font fallback are unchanged.
+preferences. Enabled mode uses color-coded vendor wordmarks, locally painted
+gear/display/network/refresh/add/edit/delete/test/sync/expand icons, and
+protocol/capability badges with tooltips. Action labels stay visible,
+especially for ambiguous or impactful operations. The left navigation has two
+collapsible groups: **Workspace** (Overview, Model Testing, Routing) and
+**Resource management** (Providers, Models, API Keys). Settings is opened by a
+fixed gear button at the bottom right. Provider, model, virtual model, and
+route target forms open in a centered modal with an X/close button, Cancel, and
+Escape handling, so no right inspector panel can cover the main workspace.
+Disabled mode keeps the more text-forward layout. The language control retains
+Chinese and English choices; the existing 80/90/100/110/125/150% scale presets
+and Chinese font fallback are unchanged.
 
 The Model Testing view exposes a `Connection test · minimal tokens` mode and a
 `Text and image chat` mode. The first uses `max_tokens: 1` for Chat Completions

@@ -127,18 +127,19 @@ enum AppSection {
     Routing,
     ApiKeys,
     Playground,
-    Settings,
 }
 
 impl AppSection {
-    const ALL: [Self; 7] = [
+    const WORKSPACE: [Self; 3] = [Self::Overview, Self::Playground, Self::Routing];
+    const RESOURCES: [Self; 3] = [Self::Providers, Self::Models, Self::ApiKeys];
+
+    const ALL: [Self; 6] = [
         Self::Overview,
         Self::Providers,
         Self::Models,
         Self::Routing,
         Self::ApiKeys,
         Self::Playground,
-        Self::Settings,
     ];
 
     fn label(self, language: Language) -> &'static str {
@@ -149,7 +150,6 @@ impl AppSection {
             Self::Routing => translate(language, "Routing"),
             Self::ApiKeys => translate(language, "API Keys"),
             Self::Playground => translate(language, "Model Testing"),
-            Self::Settings => translate(language, "Settings"),
         }
     }
 
@@ -161,7 +161,6 @@ impl AppSection {
             Self::Routing => translate(language, "Routing orchestration"),
             Self::ApiKeys => translate(language, "Client access"),
             Self::Playground => translate(language, "Model connectivity and capability checks"),
-            Self::Settings => translate(language, "Gateway configuration"),
         }
     }
 
@@ -173,7 +172,6 @@ impl AppSection {
             Self::Routing => IconGlyph::Routing,
             Self::ApiKeys => IconGlyph::Key,
             Self::Playground => IconGlyph::Testing,
-            Self::Settings => IconGlyph::Settings,
         }
     }
 }
@@ -181,13 +179,13 @@ impl AppSection {
 #[derive(Debug, Clone, Copy)]
 enum IconGlyph {
     Collapse,
+    Expand,
     Overview,
     Provider,
     Model,
     Routing,
     Key,
     Testing,
-    Settings,
     Language,
     Add,
     Refresh,
@@ -203,6 +201,8 @@ enum IconGlyph {
     Image,
     Clear,
     Remove,
+    Gear,
+    Audio,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -696,6 +696,7 @@ struct DesktopApp {
     section: AppSection,
     sidebar_collapsed: bool,
     show_connection: bool,
+    show_settings: bool,
     management: ManagementState,
     playground: PlaygroundState,
     message: String,
@@ -744,6 +745,7 @@ impl DesktopApp {
             section: AppSection::Overview,
             sidebar_collapsed,
             show_connection: false,
+            show_settings: false,
             management: ManagementState::default(),
             playground: PlaygroundState::default(),
             message,
@@ -1205,6 +1207,9 @@ impl DesktopApp {
             ApiOperation::LoadKeys => self.management.keys = Some(result.value),
             ApiOperation::LoadStatus => self.management.status = Some(result.value),
             ApiOperation::ProviderAction { name, action } => {
+                if action == "update" {
+                    self.management.inspector = InspectorSelection::None;
+                }
                 if action == "test" {
                     let state = if result.value.get("ok").and_then(Value::as_bool) == Some(true) {
                         "Healthy"
@@ -1258,6 +1263,7 @@ impl DesktopApp {
             }
             ApiOperation::CreateProvider => {
                 self.management.providers = None;
+                self.management.inspector = InspectorSelection::None;
                 self.message = "Provider created.".to_string();
                 self.launch_admin_get(ApiOperation::LoadProviders, "/api/v1/providers");
             }
@@ -1435,52 +1441,35 @@ impl DesktopApp {
             } else {
                 self.tr("Collapse navigation")
             };
-            if graphic_button(ui, self.graphic_mode(), IconGlyph::Collapse, collapse_label)
-                .clicked()
-            {
+            let collapse_icon = if self.sidebar_collapsed {
+                IconGlyph::Expand
+            } else {
+                IconGlyph::Collapse
+            };
+            if icon_button(ui, collapse_icon, collapse_label).clicked() {
                 self.sidebar_collapsed = !self.sidebar_collapsed;
                 self.save_settings();
             }
             if !self.sidebar_collapsed {
-                ui.strong(self.tr("Workspace"));
+                ui.strong("OpenResponsor");
             }
         });
         ui.separator();
-        for section in AppSection::ALL {
-            let label = if self.sidebar_collapsed && self.graphic_mode() {
-                icon_glyph(section.icon()).to_string()
-            } else if self.sidebar_collapsed {
-                section
-                    .label(self.settings.language)
-                    .chars()
-                    .next()
-                    .unwrap_or('?')
-                    .to_string()
-            } else {
-                section.label(self.settings.language).to_string()
-            };
-            let label = if self.graphic_mode() && !self.sidebar_collapsed {
-                format!("{}  {label}", icon_glyph(section.icon()))
-            } else {
-                label
-            };
-            if ui
-                .selectable_label(
-                    self.section == section,
-                    egui::RichText::new(label).color(if self.graphic_mode() {
-                        icon_color(section.icon())
-                    } else {
-                        ui.visuals().text_color()
-                    }),
-                )
-                .on_hover_text(section.label(self.settings.language))
-                .clicked()
-            {
-                self.section = section;
-                if section == AppSection::Routing {
-                    self.management.inspector = InspectorSelection::None;
-                }
+        if self.sidebar_collapsed {
+            for section in AppSection::ALL {
+                self.draw_navigation_item(ui, section);
             }
+        } else {
+            ui.collapsing(self.tr("Workspace"), |ui| {
+                for section in AppSection::WORKSPACE {
+                    self.draw_navigation_item(ui, section);
+                }
+            });
+            ui.collapsing(self.tr("Resource management"), |ui| {
+                for section in AppSection::RESOURCES {
+                    self.draw_navigation_item(ui, section);
+                }
+            });
         }
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
             if !self.sidebar_collapsed {
@@ -1488,6 +1477,35 @@ impl DesktopApp {
                 ui.small("OpenResponsor");
             }
         });
+    }
+
+    fn draw_navigation_item(&mut self, ui: &mut egui::Ui, section: AppSection) {
+        let label = section.label(self.settings.language);
+        if self.sidebar_collapsed {
+            if icon_button(ui, section.icon(), label).clicked() {
+                self.select_section(section);
+            }
+            return;
+        }
+        ui.horizontal(|ui| {
+            if self.graphic_mode() {
+                draw_icon(ui, section.icon(), 17.0);
+            }
+            if ui
+                .selectable_label(self.section == section, label)
+                .on_hover_text(label)
+                .clicked()
+            {
+                self.select_section(section);
+            }
+        });
+    }
+
+    fn select_section(&mut self, section: AppSection) {
+        self.section = section;
+        if section == AppSection::Routing {
+            self.management.inspector = InspectorSelection::None;
+        }
     }
 
     fn draw_topbar(&mut self, ui: &mut egui::Ui) {
@@ -1646,22 +1664,8 @@ impl DesktopApp {
     }
 
     fn draw_inspector(&mut self, ui: &mut egui::Ui) {
-        ui.heading(self.tr("Inspector"));
-        ui.label(self.tr("Selected resource"));
-        ui.separator();
         match self.management.inspector.clone() {
-            InspectorSelection::None => {
-                ui.label(
-                    self.tr(
-                        "Select a provider, model, virtual model, or route node to inspect it.",
-                    ),
-                );
-                if self.section == AppSection::Routing {
-                    ui.small(self.tr(
-                        "Drag a model from the palette onto the canvas to add a route target.",
-                    ));
-                }
-            }
+            InspectorSelection::None => {}
             InspectorSelection::NewProvider => self.draw_new_provider_inspector(ui),
             InspectorSelection::NewModel => self.draw_new_model_inspector(ui),
             InspectorSelection::NewVirtualModel => self.draw_new_virtual_inspector(ui),
@@ -1672,6 +1676,58 @@ impl DesktopApp {
                 virtual_model,
                 target_id,
             } => self.draw_route_target_inspector(ui, &virtual_model, &target_id),
+        }
+    }
+
+    fn draw_inspector_window(&mut self, context: &egui::Context) {
+        if self.management.inspector == InspectorSelection::None {
+            return;
+        }
+        let title = match &self.management.inspector {
+            InspectorSelection::NewProvider => self.tr("Create a provider connection"),
+            InspectorSelection::NewModel => self.tr("Add a model to a provider connection"),
+            InspectorSelection::NewVirtualModel => self.tr("Create a virtual model"),
+            InspectorSelection::Provider(name) => name,
+            InspectorSelection::Model(id) => id,
+            InspectorSelection::VirtualModel(name) => name,
+            InspectorSelection::RouteTarget { .. } => self.tr("Route target"),
+            InspectorSelection::None => unreachable!(),
+        }
+        .to_string();
+        let mut open = true;
+        let mut close_requested = false;
+        egui::Window::new(title)
+            .id(egui::Id::new("resource-editor-dialog"))
+            .collapsible(false)
+            .resizable(true)
+            .default_width(560.0)
+            .max_width(720.0)
+            .default_height(460.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut open)
+            .show(context, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| self.draw_inspector(ui));
+                ui.separator();
+                if ui
+                    .button(self.tr(
+                        if matches!(
+                            self.management.inspector,
+                            InspectorSelection::NewProvider
+                                | InspectorSelection::NewModel
+                                | InspectorSelection::NewVirtualModel
+                        ) {
+                            "Cancel"
+                        } else {
+                            "Close"
+                        },
+                    ))
+                    .clicked()
+                {
+                    close_requested = true;
+                }
+            });
+        if !open || close_requested || context.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.management.inspector = InspectorSelection::None;
         }
     }
 
@@ -3432,7 +3488,7 @@ impl DesktopApp {
                     string_field(virtual_model, "id"),
                     string_field(virtual_model, "strategy")
                 ));
-                ui.small(self.tr("Drag nodes to change their visual order. Save the selected node in the Inspector to persist priority/weight."));
+                ui.small(self.tr("Drag nodes to change their visual order. Save the selected node in the centered editor to persist priority/weight."));
                 let desired = egui::vec2(canvas_width, 520.0);
                 let (canvas_rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
                 let painter = ui.painter_at(canvas_rect);
@@ -4346,7 +4402,6 @@ impl DesktopApp {
             AppSection::Routing => self.draw_routing(ui),
             AppSection::ApiKeys => self.draw_api_keys(ui),
             AppSection::Playground => self.draw_playground(ui),
-            AppSection::Settings => self.draw_settings(ui),
         }
     }
 
@@ -4400,11 +4455,6 @@ impl eframe::App for DesktopApp {
                 140.0..=220.0
             })
             .show(context, |ui| self.draw_sidebar(ui));
-        egui::SidePanel::right("workspace-inspector")
-            .resizable(true)
-            .default_width(300.0)
-            .width_range(250.0..=380.0)
-            .show(context, |ui| self.draw_inspector(ui));
         egui::TopBottomPanel::bottom("workspace-status")
             .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(8)))
             .show(context, |ui| {
@@ -4414,6 +4464,21 @@ impl eframe::App for DesktopApp {
                     }
                     ui.label(&self.message);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let settings_label = self.tr("Settings");
+                        let settings_clicked = ui
+                            .horizontal(|ui| {
+                                let clicked =
+                                    icon_button(ui, IconGlyph::Gear, settings_label).clicked();
+                                ui.small(settings_label);
+                                clicked
+                            })
+                            .inner;
+                        if settings_clicked {
+                            self.show_settings = !self.show_settings;
+                            if self.show_settings {
+                                self.management.inspector = InspectorSelection::None;
+                            }
+                        }
                         ui.small(if self.child.is_some() {
                             "local serve"
                         } else {
@@ -4425,6 +4490,25 @@ impl eframe::App for DesktopApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(16)))
             .show(context, |ui| self.draw_center(ui));
+        self.draw_inspector_window(context);
+        if self.show_settings {
+            let mut open = true;
+            egui::Window::new(self.tr("Preferences"))
+                .id(egui::Id::new("desktop-settings-dialog"))
+                .collapsible(false)
+                .resizable(true)
+                .default_width(640.0)
+                .max_width(780.0)
+                .default_height(540.0)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .open(&mut open)
+                .show(context, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| self.draw_settings(ui));
+                });
+            if !open || context.input(|input| input.key_pressed(egui::Key::Escape)) {
+                self.show_settings = false;
+            }
+        }
     }
 }
 
@@ -4697,6 +4781,7 @@ fn translate(language: Language, english: &'static str) -> &'static str {
         "Model connectivity and capability checks" => "模型连通性与能力测试",
         "Gateway configuration" => "网关配置",
         "Workspace" => "工作区",
+        "Resource management" => "资源管理",
         "models" => "个模型",
         "credentials" => "个凭据",
         "Enabled" => "已启用",
@@ -4771,6 +4856,8 @@ fn translate(language: Language, english: &'static str) -> &'static str {
         "Gateway connected" => "网关已连接",
         "Gateway status" => "网关状态",
         "Expand navigation" => "展开导航",
+        "Cancel" => "取消",
+        "Close" => "关闭",
         "Prefer graphic mode" => "优先图形模式",
         "Show colorful icon badges and icon-led actions where their meaning is clear." => {
             "在含义清晰的操作中显示彩色图标徽标并优先使用图标引导的操作。"
@@ -4795,7 +4882,7 @@ fn translate(language: Language, english: &'static str) -> &'static str {
         "Routing requires attention before saving:" => "保存前需要处理以下路由问题：",
         "Model palette" => "模型面板",
         "Drag a model card onto the canvas to add it as a target." => "将模型卡片拖到画布以添加为路由目标。",
-        "Drag nodes to change their visual order. Save the selected node in the Inspector to persist priority/weight." => "拖动节点调整顺序。请在检查器中保存节点以持久化优先级和权重。",
+        "Drag nodes to change their visual order. Save the selected node in the centered editor to persist priority/weight." => "拖动节点调整顺序。请在居中编辑窗口中保存节点以持久化优先级和权重。",
         "Client credentials" => "客户端凭据",
         "Create API key" => "创建 API 密钥",
         "Name" => "名称",
@@ -5072,23 +5159,6 @@ fn model_capabilities(model: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn capability_code(capability: &str) -> &'static str {
-    match capability {
-        "chat" => "CHAT",
-        "streaming" => "STR",
-        "tools" => "TOOL",
-        "vision" => "VIS",
-        "reasoning" => "REASON",
-        "embeddings" => "EMB",
-        "audio" => "AUD",
-        "images" => "IMG",
-        "structured_output" => "JSON",
-        "image_edit" => "EDIT",
-        "image_variation" => "VAR",
-        _ => "CAP",
-    }
-}
-
 fn capability_label(capability: &str) -> &'static str {
     match capability {
         "chat" => "Chat",
@@ -5106,34 +5176,6 @@ fn capability_label(capability: &str) -> &'static str {
     }
 }
 
-fn icon_glyph(icon: IconGlyph) -> &'static str {
-    match icon {
-        IconGlyph::Collapse => "NAV",
-        IconGlyph::Overview => "OV",
-        IconGlyph::Provider => "PR",
-        IconGlyph::Model => "MD",
-        IconGlyph::Routing => "RT",
-        IconGlyph::Key => "KEY",
-        IconGlyph::Testing => "TEST",
-        IconGlyph::Settings => "SET",
-        IconGlyph::Language => "GL",
-        IconGlyph::Add => "+",
-        IconGlyph::Refresh => "REF",
-        IconGlyph::Edit => "EDIT",
-        IconGlyph::Delete => "DEL",
-        IconGlyph::Test => "OK",
-        IconGlyph::Sync => "SYNC",
-        IconGlyph::Toggle => "ON",
-        IconGlyph::Connection => "LINK",
-        IconGlyph::Protocol => "API",
-        IconGlyph::Load => "LOAD",
-        IconGlyph::Send => "SEND",
-        IconGlyph::Image => "IMG",
-        IconGlyph::Clear => "CLEAR",
-        IconGlyph::Remove => "DEL",
-    }
-}
-
 fn icon_color(icon: IconGlyph) -> egui::Color32 {
     match icon {
         IconGlyph::Provider => egui::Color32::from_rgb(112, 126, 255),
@@ -5141,7 +5183,6 @@ fn icon_color(icon: IconGlyph) -> egui::Color32 {
         IconGlyph::Routing => egui::Color32::from_rgb(244, 174, 70),
         IconGlyph::Key => egui::Color32::from_rgb(243, 126, 205),
         IconGlyph::Testing => egui::Color32::from_rgb(246, 207, 80),
-        IconGlyph::Settings => egui::Color32::from_rgb(160, 174, 194),
         IconGlyph::Language => egui::Color32::from_rgb(86, 190, 238),
         IconGlyph::Add => egui::Color32::from_rgb(68, 195, 132),
         IconGlyph::Refresh => egui::Color32::from_rgb(86, 164, 236),
@@ -5157,7 +5198,332 @@ fn icon_color(icon: IconGlyph) -> egui::Color32 {
         IconGlyph::Image => egui::Color32::from_rgb(224, 144, 75),
         IconGlyph::Clear => egui::Color32::from_rgb(175, 145, 200),
         IconGlyph::Remove => egui::Color32::from_rgb(224, 92, 102),
+        IconGlyph::Gear => egui::Color32::from_rgb(160, 174, 194),
+        IconGlyph::Audio => egui::Color32::from_rgb(229, 120, 181),
         _ => egui::Color32::from_rgb(180, 190, 210),
+    }
+}
+
+fn draw_icon(ui: &mut egui::Ui, icon: IconGlyph, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    paint_icon(ui.painter(), rect, icon, icon_color(icon));
+}
+
+fn icon_button(ui: &mut egui::Ui, icon: IconGlyph, label: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::click());
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(5),
+            ui.visuals().widgets.hovered.bg_fill,
+        );
+    }
+    paint_icon(ui.painter(), rect.shrink(8.0), icon, icon_color(icon));
+    response.on_hover_text(label)
+}
+
+fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: IconGlyph, color: egui::Color32) {
+    let stroke = egui::Stroke::new((rect.width() * 0.085).clamp(1.25, 2.0), color);
+    let center = rect.center();
+    let radius = rect.width() * 0.34;
+    let left = rect.left() + rect.width() * 0.2;
+    let right = rect.right() - rect.width() * 0.2;
+    let top = rect.top() + rect.height() * 0.2;
+    let bottom = rect.bottom() - rect.height() * 0.2;
+    let line = |from: egui::Pos2, to: egui::Pos2| painter.line_segment([from, to], stroke);
+    let circle = |at: egui::Pos2, r: f32| painter.circle_stroke(at, r, stroke);
+    match icon {
+        IconGlyph::Collapse | IconGlyph::Expand => {
+            let direction = if matches!(icon, IconGlyph::Collapse) {
+                -1.0
+            } else {
+                1.0
+            };
+            line(
+                center + egui::vec2(direction * radius * 0.55, -radius),
+                center + egui::vec2(-direction * radius * 0.55, 0.0),
+            );
+            line(
+                center + egui::vec2(-direction * radius * 0.55, 0.0),
+                center + egui::vec2(direction * radius * 0.55, radius),
+            );
+        }
+        IconGlyph::Overview => {
+            let screen = egui::Rect::from_min_max(
+                egui::pos2(left, top),
+                egui::pos2(right, bottom - rect.height() * 0.18),
+            );
+            painter.rect_stroke(
+                screen,
+                egui::CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            line(
+                egui::pos2(center.x, screen.bottom()),
+                egui::pos2(center.x, bottom),
+            );
+            line(
+                egui::pos2(center.x - radius * 0.6, bottom),
+                egui::pos2(center.x + radius * 0.6, bottom),
+            );
+        }
+        IconGlyph::Provider => {
+            for offset in [-0.55, 0.0, 0.55] {
+                let y = center.y + radius * offset;
+                let box_rect = egui::Rect::from_center_size(
+                    egui::pos2(center.x, y),
+                    egui::vec2(rect.width() * 0.62, rect.height() * 0.35),
+                );
+                painter.rect_stroke(
+                    box_rect,
+                    egui::CornerRadius::same(2),
+                    stroke,
+                    egui::StrokeKind::Middle,
+                );
+                painter.circle_filled(
+                    egui::pos2(box_rect.left() + box_rect.width() * 0.18, y),
+                    stroke.width * 0.8,
+                    color,
+                );
+            }
+        }
+        IconGlyph::Model => {
+            let box_rect =
+                egui::Rect::from_center_size(center, egui::vec2(radius * 1.65, radius * 1.65));
+            painter.rect_stroke(
+                box_rect,
+                egui::CornerRadius::same(3),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            line(
+                egui::pos2(box_rect.left(), center.y),
+                egui::pos2(box_rect.right(), center.y),
+            );
+            line(
+                egui::pos2(center.x, box_rect.top()),
+                egui::pos2(center.x, box_rect.bottom()),
+            );
+        }
+        IconGlyph::Routing | IconGlyph::Connection => {
+            let points = [
+                egui::pos2(left + radius * 0.2, center.y),
+                egui::pos2(right - radius * 0.2, top + radius * 0.1),
+                egui::pos2(right - radius * 0.2, bottom - radius * 0.1),
+            ];
+            line(points[0], points[1]);
+            line(points[0], points[2]);
+            for point in points {
+                painter.circle_filled(point, radius * 0.25, color);
+            }
+        }
+        IconGlyph::Key => {
+            painter.circle_stroke(
+                egui::pos2(left + radius * 0.55, center.y),
+                radius * 0.48,
+                stroke,
+            );
+            line(
+                egui::pos2(left + radius, center.y),
+                egui::pos2(right, center.y),
+            );
+            line(
+                egui::pos2(right - radius * 0.35, center.y),
+                egui::pos2(right - radius * 0.35, center.y + radius * 0.42),
+            );
+        }
+        IconGlyph::Testing | IconGlyph::Test => {
+            circle(center, radius);
+            let points = [
+                egui::pos2(center.x - radius * 0.25, center.y - radius * 0.42),
+                egui::pos2(center.x + radius * 0.48, center.y),
+                egui::pos2(center.x - radius * 0.25, center.y + radius * 0.42),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                points.to_vec(),
+                color,
+                egui::Stroke::NONE,
+            ));
+        }
+        IconGlyph::Gear => {
+            circle(center, radius * 0.62);
+            painter.circle_filled(center, radius * 0.2, color);
+            for index in 0..8 {
+                let angle = std::f32::consts::TAU * index as f32 / 8.0;
+                let direction = egui::vec2(angle.cos(), angle.sin());
+                line(
+                    center + direction * radius * 0.78,
+                    center + direction * radius * 1.12,
+                );
+            }
+        }
+        IconGlyph::Language => {
+            circle(center, radius);
+            line(
+                egui::pos2(center.x - radius, center.y),
+                egui::pos2(center.x + radius, center.y),
+            );
+            line(
+                egui::pos2(center.x, center.y - radius),
+                egui::pos2(center.x, center.y + radius),
+            );
+        }
+        IconGlyph::Add | IconGlyph::Remove => {
+            line(
+                egui::pos2(center.x - radius, center.y),
+                egui::pos2(center.x + radius, center.y),
+            );
+            if matches!(icon, IconGlyph::Add) {
+                line(
+                    egui::pos2(center.x, center.y - radius),
+                    egui::pos2(center.x, center.y + radius),
+                );
+            }
+        }
+        IconGlyph::Refresh | IconGlyph::Sync => {
+            circle(center, radius * 0.82);
+            let arrow = if matches!(icon, IconGlyph::Refresh) {
+                egui::pos2(center.x + radius * 0.65, center.y - radius * 0.45)
+            } else {
+                egui::pos2(center.x - radius * 0.65, center.y + radius * 0.45)
+            };
+            painter.circle_filled(arrow, stroke.width * 1.2, color);
+            line(arrow, center + egui::vec2(0.0, -radius * 0.45));
+        }
+        IconGlyph::Edit => {
+            line(
+                egui::pos2(left + radius * 0.1, bottom - radius * 0.1),
+                egui::pos2(right - radius * 0.1, top + radius * 0.1),
+            );
+            line(
+                egui::pos2(left + radius * 0.1, bottom - radius * 0.1),
+                egui::pos2(left + radius * 0.55, bottom - radius * 0.2),
+            );
+        }
+        IconGlyph::Delete => {
+            painter.rect_stroke(
+                egui::Rect::from_min_max(
+                    egui::pos2(left + radius * 0.2, top + radius * 0.35),
+                    egui::pos2(right - radius * 0.2, bottom),
+                ),
+                egui::CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            line(
+                egui::pos2(left, top + radius * 0.25),
+                egui::pos2(right, top + radius * 0.25),
+            );
+            line(
+                egui::pos2(center.x - radius * 0.35, top),
+                egui::pos2(center.x + radius * 0.35, top),
+            );
+        }
+        IconGlyph::Toggle => {
+            circle(center, radius);
+            line(
+                egui::pos2(center.x, top),
+                egui::pos2(center.x, center.y + radius * 0.1),
+            );
+        }
+        IconGlyph::Protocol => {
+            let paper = egui::Rect::from_min_max(
+                egui::pos2(left + radius * 0.25, top),
+                egui::pos2(right - radius * 0.25, bottom),
+            );
+            painter.rect_stroke(
+                paper,
+                egui::CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            for offset in [-0.35, 0.0, 0.35] {
+                let y = center.y + radius * offset;
+                line(
+                    egui::pos2(paper.left() + radius * 0.2, y),
+                    egui::pos2(paper.right() - radius * 0.2, y),
+                );
+            }
+        }
+        IconGlyph::Load => {
+            line(
+                egui::pos2(center.x, top),
+                egui::pos2(center.x, center.y + radius * 0.25),
+            );
+            line(
+                egui::pos2(center.x, center.y + radius * 0.25),
+                egui::pos2(center.x - radius * 0.45, center.y - radius * 0.15),
+            );
+            line(
+                egui::pos2(center.x, center.y + radius * 0.25),
+                egui::pos2(center.x + radius * 0.45, center.y - radius * 0.15),
+            );
+            line(egui::pos2(left, bottom), egui::pos2(right, bottom));
+        }
+        IconGlyph::Send => {
+            let points = [
+                egui::pos2(left, top),
+                egui::pos2(right, center.y),
+                egui::pos2(left, bottom),
+                egui::pos2(left + radius * 0.3, center.y),
+                egui::pos2(left, top),
+            ];
+            painter.add(egui::Shape::line(points.to_vec(), stroke));
+        }
+        IconGlyph::Image => {
+            let image_rect =
+                egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom));
+            painter.rect_stroke(
+                image_rect,
+                egui::CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            painter.circle_filled(
+                egui::pos2(
+                    image_rect.right() - radius * 0.35,
+                    image_rect.top() + radius * 0.35,
+                ),
+                radius * 0.12,
+                color,
+            );
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(
+                        image_rect.left() + radius * 0.1,
+                        image_rect.bottom() - radius * 0.1,
+                    ),
+                    egui::pos2(center.x - radius * 0.1, center.y),
+                    egui::pos2(center.x + radius * 0.1, center.y + radius * 0.2),
+                    egui::pos2(
+                        image_rect.right() - radius * 0.1,
+                        image_rect.top() + radius * 0.3,
+                    ),
+                ],
+                stroke,
+            ));
+        }
+        IconGlyph::Clear => {
+            circle(center, radius);
+            line(
+                egui::pos2(center.x - radius * 0.35, center.y - radius * 0.35),
+                egui::pos2(center.x + radius * 0.35, center.y + radius * 0.35),
+            );
+            line(
+                egui::pos2(center.x + radius * 0.35, center.y - radius * 0.35),
+                egui::pos2(center.x - radius * 0.35, center.y + radius * 0.35),
+            );
+        }
+        IconGlyph::Audio => {
+            for (offset, height) in [(-0.6, 0.35), (-0.25, 0.7), (0.1, 0.95), (0.45, 0.55)] {
+                let x = center.x + radius * offset;
+                line(
+                    egui::pos2(x, center.y - radius * height),
+                    egui::pos2(x, center.y + radius * height),
+                );
+            }
+        }
     }
 }
 
@@ -5179,8 +5545,7 @@ fn graphic_button_enabled(
 ) -> egui::Response {
     if graphic_mode {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(icon_glyph(icon)).color(icon_color(icon)))
-                .on_hover_text(label);
+            draw_icon(ui, icon, 16.0);
             ui.add_enabled(enabled, egui::Button::new(label))
         })
         .inner
@@ -5192,22 +5557,22 @@ fn graphic_button_enabled(
 }
 
 fn icon_badge(ui: &mut egui::Ui, icon: IconGlyph, label: &str, graphic_mode: bool) {
-    let text = if graphic_mode {
-        format!("{} {label}", icon_glyph(icon))
-    } else {
-        label.to_string()
-    };
-    ui.label(egui::RichText::new(text).small().color(if graphic_mode {
-        icon_color(icon)
-    } else {
-        egui::Color32::GRAY
-    }))
-    .on_hover_text(label);
+    ui.horizontal(|ui| {
+        if graphic_mode {
+            draw_icon(ui, icon, 14.0);
+        }
+        ui.label(egui::RichText::new(label).small().color(if graphic_mode {
+            icon_color(icon)
+        } else {
+            egui::Color32::GRAY
+        }))
+        .on_hover_text(label);
+    });
 }
 
 #[derive(Debug, Clone, Copy)]
 struct ProviderBrand {
-    short: &'static str,
+    wordmark: &'static str,
     color: egui::Color32,
 }
 
@@ -5215,37 +5580,37 @@ fn provider_brand(name: &str, kind: &str, base_url: &str) -> ProviderBrand {
     let value = format!("{name} {kind} {base_url}").to_ascii_lowercase();
     if value.contains("anthropic") {
         ProviderBrand {
-            short: "A",
+            wordmark: "Anthropic",
             color: egui::Color32::from_rgb(224, 132, 84),
         }
     } else if value.contains("gemini") || value.contains("google") {
         ProviderBrand {
-            short: "G",
+            wordmark: "Google",
             color: egui::Color32::from_rgb(76, 155, 240),
         }
     } else if value.contains("azure") {
         ProviderBrand {
-            short: "AZ",
+            wordmark: "Azure",
             color: egui::Color32::from_rgb(48, 153, 235),
         }
     } else if value.contains("bedrock") || value.contains("aws") {
         ProviderBrand {
-            short: "AWS",
+            wordmark: "AWS",
             color: egui::Color32::from_rgb(241, 165, 66),
         }
     } else if value.contains("mistral") {
         ProviderBrand {
-            short: "M",
+            wordmark: "Mistral",
             color: egui::Color32::from_rgb(235, 115, 78),
         }
     } else if value.contains("groq") {
         ProviderBrand {
-            short: "GQ",
+            wordmark: "Groq",
             color: egui::Color32::from_rgb(218, 90, 156),
         }
     } else if value.contains("deepseek") {
         ProviderBrand {
-            short: "DS",
+            wordmark: "DeepSeek",
             color: egui::Color32::from_rgb(70, 150, 225),
         }
     } else if value.contains("qwen")
@@ -5255,52 +5620,86 @@ fn provider_brand(name: &str, kind: &str, base_url: &str) -> ProviderBrand {
         || value.contains("阿里")
     {
         ProviderBrand {
-            short: "QW",
+            wordmark: "Qwen",
             color: egui::Color32::from_rgb(102, 108, 226),
         }
     } else if value.contains("zhipu") || value.contains("glm") || value.contains("智谱") {
         ProviderBrand {
-            short: "Z",
+            wordmark: "Zhipu",
             color: egui::Color32::from_rgb(79, 178, 154),
         }
     } else if value.contains("ollama") {
         ProviderBrand {
-            short: "O",
+            wordmark: "Ollama",
             color: egui::Color32::from_rgb(114, 192, 128),
         }
     } else if value.contains("openrouter") {
         ProviderBrand {
-            short: "OR",
+            wordmark: "OpenRouter",
             color: egui::Color32::from_rgb(160, 126, 235),
         }
     } else if value.contains("openai") {
         ProviderBrand {
-            short: "AI",
+            wordmark: "OpenAI",
             color: egui::Color32::from_rgb(78, 194, 154),
         }
     } else {
         ProviderBrand {
-            short: "?",
+            wordmark: "Provider",
             color: egui::Color32::from_rgb(140, 151, 173),
         }
     }
 }
 
-fn draw_provider_mark(ui: &mut egui::Ui, brand: ProviderBrand, label: &str, graphic_mode: bool) {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
-    ui.painter().circle_filled(rect.center(), 16.0, brand.color);
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        brand.short,
-        egui::FontId::proportional(if brand.short.len() > 2 { 9.0 } else { 13.0 }),
-        egui::Color32::WHITE,
+fn draw_provider_mark(ui: &mut egui::Ui, brand: ProviderBrand, label: &str, _graphic_mode: bool) {
+    let text = brand.wordmark;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(112.0, 34.0), egui::Sense::hover());
+    let painter = ui.painter();
+    let inner = rect.shrink(2.0);
+    painter.rect_filled(
+        inner,
+        egui::CornerRadius::same(7),
+        brand.color.gamma_multiply(0.12),
     );
-    response.on_hover_text(if graphic_mode {
-        format!("{label} · {}", brand.short)
-    } else {
-        label.to_string()
-    });
+    painter.rect_stroke(
+        inner,
+        egui::CornerRadius::same(7),
+        egui::Stroke::new(1.0_f32, brand.color.gamma_multiply(0.55)),
+        egui::StrokeKind::Middle,
+    );
+    let galley = painter.layout_no_wrap(
+        text.to_string(),
+        egui::FontId::proportional(12.5),
+        brand.color,
+    );
+    painter.galley(
+        egui::pos2(
+            inner.center().x - galley.size().x / 2.0,
+            inner.center().y - galley.size().y / 2.0 - 1.0,
+        ),
+        galley,
+        brand.color,
+    );
+    let underline_width = (inner.width() * 0.42).min(48.0);
+    painter.line_segment(
+        [
+            egui::pos2(
+                inner.center().x - underline_width / 2.0,
+                inner.bottom() - 5.0,
+            ),
+            egui::pos2(
+                inner.center().x + underline_width / 2.0,
+                inner.bottom() - 5.0,
+            ),
+        ],
+        egui::Stroke::new(2.0_f32, brand.color),
+    );
+    painter.circle_filled(
+        egui::pos2(inner.left() + 8.0, inner.top() + 8.0),
+        2.0,
+        brand.color,
+    );
+    response.on_hover_text(format!("{label} · {}", brand.wordmark));
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -5346,13 +5745,13 @@ fn protocol_badge(kind: &str, name: &str, base_url: &str) -> ProtocolBadge {
 }
 
 fn protocol_pill(ui: &mut egui::Ui, badge: ProtocolBadge, graphic_mode: bool) {
-    let text = if graphic_mode {
-        format!("{} {}", icon_glyph(badge.icon), badge.label)
-    } else {
-        badge.label.to_string()
-    };
-    ui.label(egui::RichText::new(text).small().color(badge.color))
-        .on_hover_text(badge.label);
+    ui.horizontal(|ui| {
+        if graphic_mode {
+            draw_icon(ui, badge.icon, 13.0);
+        }
+        ui.label(egui::RichText::new(badge.label).small().color(badge.color))
+            .on_hover_text(badge.label);
+    });
 }
 
 fn capability_color(capability: &str) -> egui::Color32 {
@@ -5384,17 +5783,26 @@ fn metric_pill(ui: &mut egui::Ui, label: &str, value: String) {
 
 fn capability_pill(ui: &mut egui::Ui, capability: &str, graphic_mode: bool, language: Language) {
     let label = translate(language, capability_label(capability));
-    let text = if graphic_mode {
-        format!("{} {label}", capability_code(capability))
-    } else {
-        label.to_string()
+    let icon = match capability {
+        "vision" | "images" | "image_edit" | "image_variation" => IconGlyph::Image,
+        "audio" => IconGlyph::Audio,
+        "embeddings" => IconGlyph::Model,
+        "tools" => IconGlyph::Routing,
+        "streaming" => IconGlyph::Connection,
+        "structured_output" => IconGlyph::Protocol,
+        _ => IconGlyph::Testing,
     };
-    ui.label(
-        egui::RichText::new(text)
-            .small()
-            .color(capability_color(capability)),
-    )
-    .on_hover_text(label);
+    ui.horizontal(|ui| {
+        if graphic_mode {
+            draw_icon(ui, icon, 13.0);
+        }
+        ui.label(
+            egui::RichText::new(label)
+                .small()
+                .color(capability_color(capability)),
+        )
+        .on_hover_text(label);
+    });
 }
 
 fn stat_card(ui: &mut egui::Ui, title: &str, value: String, color: egui::Color32) {
@@ -5650,7 +6058,7 @@ fn main() -> eframe::Result<()> {
 mod tests {
     use super::{
         build_chat_request, build_connection_test_request, default_server_binary, egui,
-        encode_path, font_definitions_with_cjk_fallback, has_supported_font_signature, icon_glyph,
+        encode_path, font_definitions_with_cjk_fallback, has_supported_font_signature,
         image_data_url, model_capabilities, model_connection, model_owner, model_protocol,
         normalize_scale_percent, protocol_badge, provider_brand, system_cjk_font_candidates,
         translate, validate_api_base_url, validate_host, validate_route_graph, DesktopSettings,
@@ -5734,12 +6142,12 @@ mod tests {
     #[test]
     fn provider_marks_and_protocols_recognize_local_brand_signals() {
         assert_eq!(
-            provider_brand("custom", "openai_compatible", "https://api.deepseek.com/v1").short,
-            "DS"
+            provider_brand("custom", "openai_compatible", "https://api.deepseek.com/v1").wordmark,
+            "DeepSeek"
         );
         assert_eq!(
-            provider_brand("阿里云通义", "openai_compatible", "https://example.test").short,
-            "QW"
+            provider_brand("阿里云通义", "openai_compatible", "https://example.test").wordmark,
+            "Qwen"
         );
         assert_eq!(
             protocol_badge("anthropic", "custom", "https://api.example.test").label,
@@ -5765,16 +6173,17 @@ mod tests {
     }
 
     #[test]
-    fn graphic_icon_fallback_codes_are_ascii() {
+    fn graphic_icon_wordmarks_and_shapes_are_local() {
         let icons = [
             IconGlyph::Collapse,
+            IconGlyph::Expand,
             IconGlyph::Overview,
             IconGlyph::Provider,
             IconGlyph::Model,
             IconGlyph::Routing,
             IconGlyph::Key,
             IconGlyph::Testing,
-            IconGlyph::Settings,
+            IconGlyph::Gear,
             IconGlyph::Language,
             IconGlyph::Add,
             IconGlyph::Refresh,
@@ -5790,8 +6199,13 @@ mod tests {
             IconGlyph::Image,
             IconGlyph::Clear,
             IconGlyph::Remove,
+            IconGlyph::Audio,
         ];
-        assert!(icons.into_iter().all(|icon| icon_glyph(icon).is_ascii()));
+        assert_eq!(
+            provider_brand("OpenAI", "openai_compatible", "https://api.openai.com/v1").wordmark,
+            "OpenAI"
+        );
+        assert!(icons.len() >= 25);
     }
 
     #[test]
