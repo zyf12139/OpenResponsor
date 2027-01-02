@@ -70,47 +70,28 @@ fn default_nav_column_widths() -> [u16; 3] {
     [200, 190, 220]
 }
 
-fn default_nav_column_collapsed() -> [bool; 3] {
-    [false, false, false]
-}
+const NAV_RAIL_WIDTH: f32 = 64.0;
+const NAV_SIDEBAR_MIN_WIDTH: f32 = 220.0;
+const NAV_SIDEBAR_MAX_WIDTH: f32 = 320.0;
+const NAV_COLLAPSE_THRESHOLD: f32 = 110.0;
+const NAV_MIN_MAIN_CONTENT_WIDTH: f32 = 600.0;
 
-const NAV_COLLAPSED_WIDTH: f32 = 56.0;
-const NAV_SEPARATOR_WIDTH: f32 = 10.0;
-const NAV_COLUMN_MIN_WIDTH: f32 = 150.0;
-const NAV_COLUMN_MAX_WIDTH: f32 = 360.0;
-const NAV_MIN_MAIN_CONTENT_WIDTH: f32 = 480.0;
-const NAV_MAX_TOTAL_WIDTH: f32 = 720.0;
-
-fn calculate_navigation_layout(
+fn calculate_sidebar_layout(
     available_width: f32,
-    stored_widths: [f32; 3],
-    stored_collapsed: [bool; 3],
-) -> ([f32; 3], [bool; 3]) {
-    let minimum_total = NAV_COLLAPSED_WIDTH * 3.0 + NAV_SEPARATOR_WIDTH * 2.0;
-    let maximum_total = (available_width - NAV_MIN_MAIN_CONTENT_WIDTH)
-        .max(minimum_total)
-        .min(NAV_MAX_TOTAL_WIDTH);
-    let mut collapsed = stored_collapsed;
-    let mut widths = [0.0; 3];
-    loop {
-        for index in 0..3 {
-            widths[index] = if collapsed[index] {
-                NAV_COLLAPSED_WIDTH
-            } else {
-                stored_widths[index].clamp(NAV_COLUMN_MIN_WIDTH, NAV_COLUMN_MAX_WIDTH)
-            };
-        }
-        let total = widths.iter().sum::<f32>() + NAV_SEPARATOR_WIDTH * 2.0;
-        if total <= maximum_total || collapsed.iter().all(|value| *value) {
-            break;
-        }
-        if let Some(index) = [2usize, 1, 0].into_iter().find(|index| !collapsed[*index]) {
-            collapsed[index] = true;
-        } else {
-            break;
-        }
-    }
-    (widths, collapsed)
+    sidebar_width: f32,
+    sidebar_collapsed: bool,
+) -> (f32, f32, bool) {
+    let auto_collapsed = available_width - NAV_MIN_MAIN_CONTENT_WIDTH < NAV_SIDEBAR_MIN_WIDTH;
+    let collapsed = sidebar_collapsed || auto_collapsed;
+    let navigation_width = if collapsed {
+        NAV_RAIL_WIDTH
+    } else {
+        sidebar_width
+            .clamp(NAV_SIDEBAR_MIN_WIDTH, NAV_SIDEBAR_MAX_WIDTH)
+            .min((available_width - NAV_MIN_MAIN_CONTENT_WIDTH).max(NAV_SIDEBAR_MIN_WIDTH))
+    };
+    let content_width = (available_width - navigation_width - 8.0).max(NAV_MIN_MAIN_CONTENT_WIDTH);
+    (navigation_width, content_width, collapsed)
 }
 
 impl Language {
@@ -154,8 +135,6 @@ struct DesktopSettings {
     sidebar_width: u16,
     #[serde(default = "default_nav_column_widths")]
     nav_column_widths: [u16; 3],
-    #[serde(default = "default_nav_column_collapsed")]
-    nav_column_collapsed: [bool; 3],
 }
 
 impl Default for DesktopSettings {
@@ -174,7 +153,6 @@ impl Default for DesktopSettings {
             sidebar_collapsed: false,
             sidebar_width: 244,
             nav_column_widths: default_nav_column_widths(),
-            nav_column_collapsed: default_nav_column_collapsed(),
         }
     }
 }
@@ -967,8 +945,8 @@ struct DesktopApp {
     api_busy: bool,
     api_rx: Option<Receiver<Result<ApiResult, String>>>,
     section: AppSection,
-    nav_column_widths: [f32; 3],
-    nav_column_collapsed: [bool; 3],
+    sidebar_collapsed: bool,
+    sidebar_width: f32,
     active_nav_group: NavGroup,
     active_nav_subsection: NavSubsection,
     show_connection: bool,
@@ -1001,15 +979,11 @@ impl DesktopApp {
         }
         let message = settings_error
             .unwrap_or_else(|| "Connect to a gateway or start a local serve process.".to_string());
-        let mut nav_column_widths = settings.nav_column_widths;
-        if nav_column_widths == default_nav_column_widths() && settings.sidebar_width != 244 {
-            nav_column_widths[0] = settings.sidebar_width.clamp(180, 360);
-        }
-        let nav_column_collapsed = if settings.sidebar_collapsed {
-            [true; 3]
-        } else {
-            settings.nav_column_collapsed
-        };
+        let sidebar_width = f32::from(
+            settings
+                .sidebar_width
+                .clamp(NAV_SIDEBAR_MIN_WIDTH as u16, NAV_SIDEBAR_MAX_WIDTH as u16),
+        );
         let saved_settings = settings.clone();
         Self {
             settings_path,
@@ -1028,8 +1002,8 @@ impl DesktopApp {
             api_busy: false,
             api_rx: None,
             section: AppSection::Overview,
-            nav_column_widths: nav_column_widths.map(f32::from),
-            nav_column_collapsed,
+            sidebar_collapsed: settings.sidebar_collapsed,
+            sidebar_width,
             active_nav_group: NavGroup::Workbench,
             active_nav_subsection: NavSubsection::Overview,
             show_connection: false,
@@ -1072,17 +1046,13 @@ impl DesktopApp {
             api_base_url: self.api_base_url.clone(),
             server_bin: self.server_bin.clone(),
             allow_remote: self.allow_remote,
-            sidebar_collapsed: self.nav_column_collapsed.iter().all(|value| *value),
-            sidebar_width: self.nav_column_widths[0]
+            sidebar_collapsed: self.sidebar_collapsed,
+            sidebar_width: self
+                .sidebar_width
                 .round()
-                .clamp(NAV_COLUMN_MIN_WIDTH, NAV_COLUMN_MAX_WIDTH)
+                .clamp(NAV_SIDEBAR_MIN_WIDTH, NAV_SIDEBAR_MAX_WIDTH)
                 as u16,
-            nav_column_widths: self.nav_column_widths.map(|width| {
-                width
-                    .round()
-                    .clamp(NAV_COLUMN_MIN_WIDTH, NAV_COLUMN_MAX_WIDTH) as u16
-            }),
-            nav_column_collapsed: self.nav_column_collapsed,
+            nav_column_widths: [self.sidebar_width.round() as u16; 3],
         }
     }
 
@@ -1836,60 +1806,8 @@ impl DesktopApp {
         }
     }
 
-    fn draw_sidebar(&mut self, ui: &mut egui::Ui, widths: [f32; 3], collapsed: [bool; 3]) {
-        let column_height = ui.available_height().max(160.0);
-        ui.horizontal(|ui| {
-            self.draw_nav_group_column(ui, widths[0], column_height, collapsed[0]);
-            self.draw_nav_separator(ui, column_height, 0, collapsed[0], collapsed[1]);
-            self.draw_nav_subsection_column(ui, widths[1], column_height, collapsed[1]);
-            self.draw_nav_separator(ui, column_height, 1, collapsed[1], collapsed[2]);
-            self.draw_nav_action_column(ui, widths[2], column_height, collapsed[2]);
-        });
-    }
-
-    fn draw_nav_column_header(
-        &mut self,
-        ui: &mut egui::Ui,
-        index: usize,
-        title: &'static str,
-        collapsed: bool,
-    ) {
-        ui.horizontal(|ui| {
-            if !collapsed {
-                ui.strong(self.tr(title));
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = if collapsed {
-                    self.tr("Expand column")
-                } else {
-                    self.tr("Collapse column")
-                };
-                if icon_button(
-                    ui,
-                    if collapsed {
-                        IconGlyph::Expand
-                    } else {
-                        IconGlyph::Collapse
-                    },
-                    label,
-                )
-                .clicked()
-                {
-                    self.nav_column_collapsed[index] = !collapsed;
-                }
-            });
-        });
-    }
-
-    fn draw_nav_group_column(
-        &mut self,
-        ui: &mut egui::Ui,
-        width: f32,
-        height: f32,
-        collapsed: bool,
-    ) {
-        let language = self.settings.language;
-        let selected = self.active_nav_group;
+    fn draw_sidebar(&mut self, ui: &mut egui::Ui, collapsed: bool) {
+        let height = ui.available_height().max(160.0);
         egui::Frame::new()
             .fill(egui::Color32::from_rgb(15, 24, 39))
             .stroke(egui::Stroke::new(
@@ -1898,251 +1816,249 @@ impl DesktopApp {
             ))
             .inner_margin(egui::Margin::same(7))
             .show(ui, |ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2((width - 14.0).max(120.0), (height - 14.0).max(120.0)),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        self.draw_nav_column_header(ui, 0, "Workspaces", collapsed);
-                        egui::ScrollArea::vertical()
-                            .id_salt("navigation-groups")
-                            .show(ui, |ui| {
-                                if collapsed {
-                                    for group in NavGroup::ALL {
-                                        if self
-                                            .draw_nav_icon_tile(
-                                                ui,
-                                                &format!("collapsed-group-{}", group.index()),
-                                                group.label(language),
-                                                group.icon(),
-                                                selected == group,
-                                                icon_color(group.icon()),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.activate_nav_group(group);
-                                        }
+                if collapsed {
+                    self.draw_icon_rail(ui, height);
+                    return;
+                }
+                ui.horizontal(|ui| {
+                    ui.strong(
+                        egui::RichText::new(self.tr("Navigation"))
+                            .color(egui::Color32::from_rgb(240, 246, 255)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_button(ui, IconGlyph::Collapse, self.tr("Collapse navigation"))
+                            .clicked()
+                        {
+                            self.sidebar_collapsed = true;
+                            self.sidebar_width = NAV_RAIL_WIDTH;
+                        }
+                    });
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("navigation-tree")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let language = self.settings.language;
+                        for group in NavGroup::ALL {
+                            let group_selected = self.active_nav_group == group;
+                            if self
+                                .draw_nav_tree_row(
+                                    ui,
+                                    &format!("nav-group-{}", group.index()),
+                                    group.label(language),
+                                    group.icon(),
+                                    0,
+                                    group_selected,
+                                )
+                                .clicked()
+                            {
+                                self.activate_nav_group(group);
+                            }
+                            if group_selected {
+                                for subsection in group.subsections().iter().copied() {
+                                    let subsection_selected =
+                                        self.active_nav_subsection == subsection;
+                                    if self
+                                        .draw_nav_tree_row(
+                                            ui,
+                                            &format!("nav-subsection-{}", subsection.index()),
+                                            subsection.label(language),
+                                            subsection.icon(),
+                                            1,
+                                            subsection_selected,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.select_nav_subsection(subsection);
                                     }
-                                } else {
-                                    ui.horizontal_wrapped(|ui| {
-                                        let tile_width =
-                                            ((ui.available_width() - 8.0) / 2.0).max(62.0);
-                                        for group in NavGroup::ALL {
-                                            if self
-                                                .draw_nav_tile(
-                                                    ui,
-                                                    tile_width,
-                                                    76.0,
-                                                    &format!("group-{}", group.index()),
-                                                    group.label(language),
-                                                    group.icon(),
-                                                    selected == group,
-                                                    icon_color(group.icon()),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.activate_nav_group(group);
-                                            }
-                                        }
-                                    });
-                                }
-                            });
-                    },
-                );
-            });
-    }
-
-    fn draw_nav_subsection_column(
-        &mut self,
-        ui: &mut egui::Ui,
-        width: f32,
-        height: f32,
-        collapsed: bool,
-    ) {
-        let language = self.settings.language;
-        let group = self.active_nav_group;
-        let selected = self.active_nav_subsection;
-        egui::Frame::new()
-            .fill(egui::Color32::from_rgb(18, 29, 47))
-            .stroke(egui::Stroke::new(
-                1.0_f32,
-                egui::Color32::from_rgb(56, 80, 111),
-            ))
-            .inner_margin(egui::Margin::same(7))
-            .show(ui, |ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2((width - 14.0).max(120.0), (height - 14.0).max(120.0)),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        self.draw_nav_column_header(ui, 1, "Functions", collapsed);
-                        egui::ScrollArea::vertical()
-                            .id_salt("navigation-subsections")
-                            .show(ui, |ui| {
-                                if collapsed {
-                                    for subsection in group.subsections().iter().copied() {
-                                        if self
-                                            .draw_nav_icon_tile(
-                                                ui,
-                                                &format!(
-                                                    "collapsed-subsection-{}",
-                                                    subsection.index()
-                                                ),
-                                                subsection.label(language),
-                                                subsection.icon(),
-                                                selected == subsection,
-                                                icon_color(subsection.icon()),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.select_nav_subsection(subsection);
-                                        }
-                                    }
-                                } else {
-                                    ui.horizontal_wrapped(|ui| {
-                                        let tile_width =
-                                            ((ui.available_width() - 8.0) / 2.0).max(62.0);
-                                        for subsection in group.subsections().iter().copied() {
-                                            if self
-                                                .draw_nav_tile(
-                                                    ui,
-                                                    tile_width,
-                                                    76.0,
-                                                    &format!("subsection-{}", subsection.index()),
-                                                    subsection.label(language),
-                                                    subsection.icon(),
-                                                    selected == subsection,
-                                                    icon_color(subsection.icon()),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.select_nav_subsection(subsection);
-                                            }
-                                        }
-                                    });
-                                }
-                            });
-                    },
-                );
-            });
-    }
-
-    fn draw_nav_action_column(
-        &mut self,
-        ui: &mut egui::Ui,
-        width: f32,
-        height: f32,
-        collapsed: bool,
-    ) {
-        let language = self.settings.language;
-        let subsection = self.active_nav_subsection;
-        egui::Frame::new()
-            .fill(egui::Color32::from_rgb(21, 34, 54))
-            .stroke(egui::Stroke::new(
-                1.0_f32,
-                egui::Color32::from_rgb(65, 91, 124),
-            ))
-            .inner_margin(egui::Margin::same(7))
-            .show(ui, |ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2((width - 14.0).max(120.0), (height - 14.0).max(120.0)),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        self.draw_nav_column_header(ui, 2, "Actions", collapsed);
-                        egui::ScrollArea::vertical()
-                            .id_salt("navigation-actions")
-                            .show(ui, |ui| {
-                                if collapsed {
-                                    for action in subsection.actions().iter().copied() {
-                                        if self
-                                            .draw_nav_icon_tile(
-                                                ui,
-                                                &format!(
-                                                    "collapsed-action-{}-{}",
-                                                    subsection.index(),
-                                                    action as u8
-                                                ),
-                                                action.label(language),
-                                                action.icon(),
-                                                false,
-                                                icon_color(action.icon()),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.execute_nav_action(action);
-                                        }
-                                    }
-                                } else {
-                                    ui.horizontal_wrapped(|ui| {
-                                        let tile_width =
-                                            ((ui.available_width() - 8.0) / 2.0).max(62.0);
+                                    if subsection_selected {
                                         for action in subsection.actions().iter().copied() {
                                             if self
-                                                .draw_nav_tile(
+                                                .draw_nav_tree_row(
                                                     ui,
-                                                    tile_width,
-                                                    82.0,
                                                     &format!(
-                                                        "action-{}-{}",
+                                                        "nav-action-{}-{}",
                                                         subsection.index(),
                                                         action as u8
                                                     ),
                                                     action.label(language),
                                                     action.icon(),
+                                                    2,
                                                     false,
-                                                    icon_color(action.icon()),
                                                 )
                                                 .clicked()
                                             {
                                                 self.execute_nav_action(action);
                                             }
                                         }
-                                    });
+                                    }
                                 }
-                            });
-                    },
-                );
+                            }
+                        }
+                    });
             });
     }
 
-    fn draw_nav_icon_tile(
+    fn draw_icon_rail(&mut self, ui: &mut egui::Ui, height: f32) {
+        ui.horizontal(|ui| {
+            if icon_button(ui, IconGlyph::Expand, self.tr("Expand navigation")).clicked() {
+                self.sidebar_collapsed = false;
+                self.sidebar_width = NAV_SIDEBAR_MIN_WIDTH;
+            }
+        });
+        egui::ScrollArea::vertical()
+            .id_salt("navigation-icon-rail")
+            .max_height((height - 44.0).max(80.0))
+            .show(ui, |ui| {
+                for group in NavGroup::ALL {
+                    if self
+                        .draw_nav_rail_tile(
+                            ui,
+                            &format!("rail-group-{}", group.index()),
+                            group.label(self.settings.language),
+                            group.icon(),
+                            self.active_nav_group == group,
+                        )
+                        .clicked()
+                    {
+                        self.sidebar_collapsed = false;
+                        self.sidebar_width = NAV_SIDEBAR_MIN_WIDTH;
+                        self.activate_nav_group(group);
+                    }
+                }
+            });
+    }
+
+    fn draw_nav_tree_row(
+        &self,
+        ui: &mut egui::Ui,
+        id: &str,
+        label: &str,
+        icon: IconGlyph,
+        level: u8,
+        selected: bool,
+    ) -> egui::Response {
+        ui.push_id(id, |ui| {
+            let height = match level {
+                0 => 38.0,
+                1 => 32.0,
+                _ => 29.0,
+            };
+            let (rect, response) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), height),
+                egui::Sense::click(),
+            );
+            let accent = icon_color(icon);
+            let hovered = response.hovered();
+            let focused = response.has_focus();
+            let fill = if selected {
+                accent.gamma_multiply(0.32)
+            } else if hovered {
+                egui::Color32::from_rgb(35, 62, 93)
+            } else {
+                egui::Color32::TRANSPARENT
+            };
+            if fill != egui::Color32::TRANSPARENT {
+                ui.painter()
+                    .rect_filled(rect.shrink(1.0), egui::CornerRadius::same(4), fill);
+            }
+            if selected || focused {
+                ui.painter().rect_stroke(
+                    rect.shrink(1.0),
+                    egui::CornerRadius::same(4),
+                    egui::Stroke::new(
+                        if focused { 2.0_f32 } else { 1.0_f32 },
+                        if focused {
+                            egui::Color32::from_rgb(133, 222, 255)
+                        } else {
+                            accent
+                        },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let icon_size = match level {
+                0 => 18.0,
+                1 => 16.0,
+                _ => 14.0,
+            };
+            let indent = 8.0 + f32::from(level) * 18.0;
+            let icon_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.left() + indent, rect.center().y - icon_size / 2.0),
+                egui::vec2(icon_size, icon_size),
+            );
+            paint_icon(
+                ui.painter(),
+                icon_rect,
+                icon,
+                accent.gamma_multiply(if hovered || focused { 1.25 } else { 1.0 }),
+            );
+            ui.painter().text(
+                egui::pos2(icon_rect.right() + 9.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                egui::FontId::proportional(match level {
+                    0 => 14.0,
+                    1 => 13.0,
+                    _ => 12.0,
+                }),
+                if level == 0 {
+                    egui::Color32::from_rgb(238, 244, 255)
+                } else if level == 1 {
+                    egui::Color32::from_rgb(205, 218, 235)
+                } else {
+                    egui::Color32::from_rgb(170, 187, 209)
+                },
+            );
+            response.on_hover_text(label)
+        })
+        .inner
+    }
+
+    fn draw_nav_rail_tile(
         &self,
         ui: &mut egui::Ui,
         id: &str,
         label: &str,
         icon: IconGlyph,
         selected: bool,
-        accent: egui::Color32,
     ) -> egui::Response {
         ui.push_id(id, |ui| {
-            let width = ui.available_width().clamp(40.0, 52.0);
             let (rect, response) =
-                ui.allocate_exact_size(egui::vec2(width, 48.0), egui::Sense::click());
+                ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::click());
+            let accent = icon_color(icon);
             let hovered = response.hovered();
             let focused = response.has_focus();
-            let fill = if selected {
-                accent.gamma_multiply(0.34)
-            } else if hovered {
-                egui::Color32::from_rgb(42, 71, 104)
-            } else {
-                egui::Color32::from_rgb(26, 43, 67)
-            };
-            ui.painter()
-                .rect_filled(rect.shrink(2.0), egui::CornerRadius::same(4), fill);
-            ui.painter().rect_stroke(
+            ui.painter().rect_filled(
                 rect.shrink(2.0),
                 egui::CornerRadius::same(4),
-                egui::Stroke::new(
-                    if focused { 2.0_f32 } else { 1.0_f32 },
-                    if focused || selected || hovered {
-                        accent
-                    } else {
-                        egui::Color32::from_rgb(69, 99, 133)
-                    },
-                ),
-                egui::StrokeKind::Inside,
+                if selected {
+                    accent.gamma_multiply(0.32)
+                } else if hovered {
+                    egui::Color32::from_rgb(35, 62, 93)
+                } else {
+                    egui::Color32::TRANSPARENT
+                },
             );
+            if selected || hovered || focused {
+                ui.painter().rect_stroke(
+                    rect.shrink(2.0),
+                    egui::CornerRadius::same(4),
+                    egui::Stroke::new(
+                        if focused { 2.0_f32 } else { 1.0_f32 },
+                        if focused {
+                            egui::Color32::from_rgb(133, 222, 255)
+                        } else {
+                            accent
+                        },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+            }
             paint_icon(
                 ui.painter(),
-                rect.shrink(12.0),
+                rect.shrink(13.0),
                 icon,
                 accent.gamma_multiply(if hovered || focused { 1.25 } else { 1.0 }),
             );
@@ -2151,16 +2067,8 @@ impl DesktopApp {
         .inner
     }
 
-    fn draw_nav_separator(
-        &mut self,
-        ui: &mut egui::Ui,
-        height: f32,
-        separator_index: usize,
-        left_collapsed: bool,
-        right_collapsed: bool,
-    ) {
-        let (rect, response) =
-            ui.allocate_exact_size(egui::vec2(NAV_SEPARATOR_WIDTH, height), egui::Sense::drag());
+    fn draw_sidebar_resize_handle(&mut self, ui: &mut egui::Ui, height: f32) {
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(8.0, height), egui::Sense::drag());
         let hovered = response.hovered() || response.dragged();
         ui.painter().rect_filled(
             rect.shrink2(egui::vec2(2.0, 0.0)),
@@ -2171,88 +2079,22 @@ impl DesktopApp {
                 egui::Color32::from_rgb(47, 72, 101)
             },
         );
-        if response.dragged() && !left_collapsed && !right_collapsed {
+        if response.dragged() {
             let delta = ui.input(|input| input.pointer.delta().x);
-            let left = (self.nav_column_widths[separator_index] + delta)
-                .clamp(NAV_COLUMN_MIN_WIDTH, NAV_COLUMN_MAX_WIDTH);
-            let right = (self.nav_column_widths[separator_index + 1] - delta)
-                .clamp(NAV_COLUMN_MIN_WIDTH, NAV_COLUMN_MAX_WIDTH);
-            self.nav_column_widths[separator_index] = left;
-            self.nav_column_widths[separator_index + 1] = right;
-        }
-        response.on_hover_text(if left_collapsed || right_collapsed {
-            self.tr("Expand columns to resize")
-        } else {
-            self.tr("Drag to resize columns")
-        });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_nav_tile(
-        &self,
-        ui: &mut egui::Ui,
-        width: f32,
-        height: f32,
-        id: &str,
-        label: &str,
-        icon: IconGlyph,
-        selected: bool,
-        accent: egui::Color32,
-    ) -> egui::Response {
-        ui.push_id(id, |ui| {
-            let (rect, response) =
-                ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
-            let hovered = response.hovered();
-            let focused = response.has_focus();
-            let fill = if selected {
-                accent.gamma_multiply(0.34)
-            } else if hovered {
-                egui::Color32::from_rgb(42, 71, 104)
+            let next = if self.sidebar_collapsed {
+                NAV_RAIL_WIDTH + delta
             } else {
-                egui::Color32::from_rgb(26, 43, 67)
+                self.sidebar_width + delta
             };
-            ui.painter()
-                .rect_filled(rect.shrink(2.0), egui::CornerRadius::same(4), fill);
-            ui.painter().rect_stroke(
-                rect.shrink(2.0),
-                egui::CornerRadius::same(4),
-                egui::Stroke::new(
-                    if focused { 2.0_f32 } else { 1.0_f32 },
-                    if focused {
-                        egui::Color32::from_rgb(133, 222, 255)
-                    } else if selected || hovered {
-                        accent
-                    } else {
-                        egui::Color32::from_rgb(69, 99, 133)
-                    },
-                ),
-                egui::StrokeKind::Inside,
-            );
-            let icon_size = (height * 0.38).clamp(22.0, 34.0);
-            let icon_rect = egui::Rect::from_center_size(
-                egui::pos2(rect.center().x, rect.top() + icon_size * 0.72),
-                egui::vec2(icon_size, icon_size),
-            );
-            paint_icon(
-                ui.painter(),
-                icon_rect,
-                icon,
-                accent.gamma_multiply(if hovered || focused { 1.25 } else { 1.0 }),
-            );
-            ui.painter().text(
-                egui::pos2(rect.center().x, rect.bottom() - 15.0),
-                egui::Align2::CENTER_CENTER,
-                label,
-                egui::FontId::proportional(11.0),
-                if selected || hovered {
-                    egui::Color32::from_rgb(245, 249, 255)
-                } else {
-                    egui::Color32::from_rgb(190, 207, 229)
-                },
-            );
-            response.on_hover_text(label)
-        })
-        .inner
+            if next <= NAV_COLLAPSE_THRESHOLD {
+                self.sidebar_collapsed = true;
+                self.sidebar_width = NAV_RAIL_WIDTH;
+            } else {
+                self.sidebar_collapsed = false;
+                self.sidebar_width = next.clamp(NAV_SIDEBAR_MIN_WIDTH, NAV_SIDEBAR_MAX_WIDTH);
+            }
+        }
+        response.on_hover_text(self.tr("Drag to resize navigation"));
     }
 
     fn activate_nav_group(&mut self, group: NavGroup) {
@@ -5269,23 +5111,20 @@ impl eframe::App for DesktopApp {
             .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(12)))
             .show(context, |ui| {
                 let available = ui.available_size();
-                let (widths, collapsed) = calculate_navigation_layout(
+                let (navigation_width, content_width, collapsed) = calculate_sidebar_layout(
                     available.x,
-                    self.nav_column_widths,
-                    self.nav_column_collapsed,
+                    self.sidebar_width,
+                    self.sidebar_collapsed,
                 );
-                let navigation_width = widths.iter().sum::<f32>() + NAV_SEPARATOR_WIDTH * 2.0;
-                let content_width =
-                    (available.x - navigation_width - 8.0).max(NAV_MIN_MAIN_CONTENT_WIDTH);
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(
                         egui::vec2(navigation_width, available.y),
                         egui::Layout::top_down(egui::Align::Min),
                         |navigation_ui| {
-                            self.draw_sidebar(navigation_ui, widths, collapsed);
+                            self.draw_sidebar(navigation_ui, collapsed);
                         },
                     );
-                    ui.add_space(8.0);
+                    self.draw_sidebar_resize_handle(ui, available.y);
                     ui.allocate_ui_with_layout(
                         egui::vec2(content_width, available.y),
                         egui::Layout::top_down(egui::Align::Min),
@@ -5632,7 +5471,10 @@ fn translate(language: Language, english: &'static str) -> &'static str {
         "Chinese and English" => "中文和 English",
         "Gateway connected" => "网关已连接",
         "Gateway status" => "网关状态",
+        "Navigation" => "导航",
         "Expand navigation" => "展开导航",
+        "Collapse navigation" => "收缩导航",
+        "Drag to resize navigation" => "拖动调整导航宽度",
         "Expand column" => "展开栏",
         "Collapse column" => "收缩栏",
         "Cancel" => "取消",
@@ -5830,9 +5672,9 @@ fn load_desktop_settings() -> (PathBuf, DesktopSettings, Option<String>) {
                 settings.scale_percent = normalize_scale_percent(settings.scale_percent);
                 settings.sidebar_width = settings
                     .sidebar_width
-                    .clamp(NAV_COLUMN_MIN_WIDTH as u16, NAV_COLUMN_MAX_WIDTH as u16);
+                    .clamp(NAV_SIDEBAR_MIN_WIDTH as u16, NAV_SIDEBAR_MAX_WIDTH as u16);
                 settings.nav_column_widths = settings.nav_column_widths.map(|width| {
-                    width.clamp(NAV_COLUMN_MIN_WIDTH as u16, NAV_COLUMN_MAX_WIDTH as u16)
+                    width.clamp(NAV_SIDEBAR_MIN_WIDTH as u16, NAV_SIDEBAR_MAX_WIDTH as u16)
                 });
                 (path, settings, None)
             }
@@ -7157,7 +6999,7 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_chat_request, build_connection_test_request, calculate_navigation_layout,
+        build_chat_request, build_connection_test_request, calculate_sidebar_layout,
         default_server_binary, egui, encode_path, font_definitions_with_cjk_fallback,
         has_supported_font_signature, image_data_url, model_capabilities, model_connection,
         model_owner, model_protocol, normalize_scale_percent, protocol_badge, provider_brand,
@@ -7165,8 +7007,8 @@ mod tests {
         validate_route_graph, DesktopSettings, IconGlyph, ImagePayload, Language, ModelTestingMode,
         NavAction, NavGroup, NavSubsection, PlaygroundProtocol, ANTHROPIC_LOGO, AWS_LOGO,
         AZURE_LOGO, BEDROCK_LOGO, DEEPSEEK_LOGO, GOOGLE_GEMINI_LOGO, GROQ_LOGO, MISTRAL_LOGO,
-        NAV_COLLAPSED_WIDTH, NAV_MIN_MAIN_CONTENT_WIDTH, NAV_SEPARATOR_WIDTH, OLLAMA_LOGO,
-        OPENAI_LOGO, OPENROUTER_LOGO, QWEN_LOGO, UI_SCALE_PRESETS, ZHIPU_LOGO,
+        NAV_MIN_MAIN_CONTENT_WIDTH, NAV_RAIL_WIDTH, OLLAMA_LOGO, OPENAI_LOGO, OPENROUTER_LOGO,
+        QWEN_LOGO, UI_SCALE_PRESETS, ZHIPU_LOGO,
     };
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use serde_json::json;
@@ -7221,7 +7063,7 @@ mod tests {
         assert_eq!(settings.sidebar_width, 244);
         assert!(settings.prefer_graphic_mode);
         assert_eq!(settings.nav_column_widths, [200, 190, 220]);
-        assert_eq!(settings.nav_column_collapsed, [false, false, false]);
+        assert!(!settings.sidebar_collapsed);
         assert_eq!(UI_SCALE_PRESETS, [80, 90, 100, 110, 125, 150]);
         assert!(!settings.allow_remote);
         let encoded = serde_json::to_string(&settings).expect("settings json");
@@ -7242,7 +7084,7 @@ mod tests {
             serde_json::from_str::<DesktopSettings>(&encoded).expect("settings deserialize");
         assert_eq!(decoded.sidebar_width, 312);
         assert_eq!(decoded.nav_column_widths, [240, 280, 320]);
-        assert_eq!(decoded.nav_column_collapsed, [false, false, false]);
+        assert!(!decoded.sidebar_collapsed);
         assert_eq!(NavGroup::ALL.len(), 6);
         assert!(NavGroup::ALL
             .iter()
@@ -7261,39 +7103,32 @@ mod tests {
         assert!(!source.contains(&format!("{}{}", "egui::", "Window")));
         assert!(!source.contains(&format!("{}{}", "Provider card ", "preview")));
         assert!(!source.contains(&format!("{}{}", "Create a provider ", "connection")));
-        assert!(source.contains("draw_nav_group_column"));
-        assert!(source.contains("draw_nav_subsection_column"));
-        assert!(source.contains("draw_nav_action_column"));
+        assert!(source.contains("draw_nav_tree_row"));
+        assert!(source.contains("draw_sidebar_resize_handle"));
     }
 
     #[test]
-    fn navigation_layout_applies_widths_and_preserves_main_content() {
-        let (wide, collapsed) =
-            calculate_navigation_layout(1280.0, [200.0, 190.0, 220.0], [false; 3]);
-        assert_eq!(collapsed, [false, false, false]);
-        assert_eq!(wide, [200.0, 190.0, 220.0]);
-        let total = wide.iter().sum::<f32>() + NAV_SEPARATOR_WIDTH * 2.0;
-        assert!(1280.0 - total >= NAV_MIN_MAIN_CONTENT_WIDTH);
+    fn navigation_layout_applies_sidebar_width_and_preserves_main_content() {
+        let (navigation, content, collapsed) = calculate_sidebar_layout(1280.0, 244.0, false);
+        assert!(!collapsed);
+        assert_eq!(navigation, 244.0);
+        assert!(content >= NAV_MIN_MAIN_CONTENT_WIDTH);
 
-        let (narrow, narrow_collapsed) =
-            calculate_navigation_layout(900.0, [200.0, 190.0, 220.0], [false; 3]);
-        assert!(narrow_collapsed[2]);
-        assert_eq!(narrow[2], NAV_COLLAPSED_WIDTH);
-        assert!(
-            900.0 - (narrow.iter().sum::<f32>() + NAV_SEPARATOR_WIDTH * 2.0)
-                >= NAV_MIN_MAIN_CONTENT_WIDTH
-        );
+        let (rail, narrow_content, collapsed) = calculate_sidebar_layout(780.0, 244.0, false);
+        assert!(collapsed);
+        assert_eq!(rail, NAV_RAIL_WIDTH);
+        assert!(narrow_content >= NAV_MIN_MAIN_CONTENT_WIDTH);
     }
 
     #[test]
-    fn navigation_column_collapse_changes_applied_width() {
-        let (expanded, _) = calculate_navigation_layout(1280.0, [200.0, 190.0, 220.0], [false; 3]);
-        let (collapsed, state) =
-            calculate_navigation_layout(1280.0, [200.0, 190.0, 220.0], [false, true, false]);
-        assert_eq!(state, [false, true, false]);
-        assert_eq!(expanded[1], 190.0);
-        assert_eq!(collapsed[1], NAV_COLLAPSED_WIDTH);
-        assert!(collapsed.iter().sum::<f32>() < expanded.iter().sum::<f32>());
+    fn navigation_collapse_changes_applied_width() {
+        let (expanded, _, expanded_state) = calculate_sidebar_layout(1280.0, 244.0, false);
+        let (collapsed, _, collapsed_state) = calculate_sidebar_layout(1280.0, 244.0, true);
+        assert!(!expanded_state);
+        assert!(collapsed_state);
+        assert_eq!(expanded, 244.0);
+        assert_eq!(collapsed, NAV_RAIL_WIDTH);
+        assert!(collapsed < expanded);
     }
 
     #[test]

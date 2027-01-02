@@ -41,7 +41,7 @@ A local-first, cross-platform model API gateway and centralized model manager wr
 - **内嵌管理 Web UI（M4 管理闭环）**：仪表盘、首次向导、Provider 测试/同步/启停、凭据添加/删除与优先级/启停/过期编辑、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 限额/预算/过期编辑与吊销、用量/日志/审计、控制面导出/导入、观测数据清理、运行配置摘要；静态资源直接嵌入 Rust 二进制
 - **内嵌 Playground（M5 第一切片）**：当前 tab 的客户端 API Key、`/v1/models` 模型选择、Chat Completions/Responses/Anthropic Messages 非流式与基本 SSE 流式请求、Images generations/edits/variations、Audio transcriptions/speech、工具定义与调用参数、请求预览、usage/耗时与鉴权/限流/unsupported 错误提示
 - **桌面模型测试工作区（Model Testing / Model Test）**：直接调用现有客户端 API；连接测试按 Chat/Responses 路由使用兼容的 `max_tokens` 或 `max_output_tokens` 并限制为 1 个输出 Token，展示成功/失败、HTTP 状态、错误、耗时和实际 usage；图文聊天可选择 PNG/JPEG/GIF/WebP 图片，读取为受大小限制的 data URL 后与文本一起发送，显示文件名、预览、模型回答和原始响应。视觉能力取决于所选模型，连接测试仍可能产生费用。
-- **统一桌面控制窗口（M7）**：纯 Rust `openresponsor-desktop` 在同一 eframe 窗口提供项目管理式布局：紧凑顶部状态条、可调宽度的固定三栏导航、中央工作区；Providers 卡片支持搜索、类型/健康过滤、排序、分组、连接/模型详情和最近测试/同步状态，Models 按 Provider → API/连接 → 模型所属 → 协议 → 模型分层折叠，Routing 使用拖拽画布与节点连线，Dashboard 聚合健康、就绪、用量、请求日志和路由目标状态，Settings 从右下角齿轮切换到主工作区，支持中文/English、优先图形模式、80–150% 缩放、API 基础 URL、监听地址和远程访问提示。导航宽度、语言、缩放、图形模式和非敏感连接偏好持久化；admin/client token 只保存在进程内存。外部浏览器仅作为可选辅助入口
+- **统一桌面控制窗口（M7）**：纯 Rust `openresponsor-desktop` 在同一 eframe 窗口提供项目管理式布局：紧凑顶部状态条、可调宽度的垂直树形侧栏、中央工作区；Providers 卡片支持搜索、类型/健康过滤、排序、分组、连接/模型详情和最近测试/同步状态，Models 按 Provider → API/连接 → 模型所属 → 协议 → 模型分层折叠，Routing 使用拖拽画布与节点连线，Dashboard 聚合健康、就绪、用量、请求日志和路由目标状态，Settings 从右下角齿轮切换到主工作区，支持中文/English、优先图形模式、80–150% 缩放、API 基础 URL、监听地址和远程访问提示。侧栏默认约 244px，可拖动到 220–320px；拖到窄阈值或窗口空间不足时变成约 64px 的图标轨，主操作区保留至少 600px。宽度、收缩状态、语言、缩放、图形模式和非敏感连接偏好持久化；admin/client token 只保存在进程内存。外部浏览器仅作为可选辅助入口
 - **可观测性**：管理 API 变更写入审计日志；`/metrics` 可选导出 Prometheus 指标；请求日志、用量与 Responses 状态支持查询和按保留天数清理；后台清理任务默认关闭，启用后不会清理审计日志
 
 内置模型目录版本为 `builtin-1`，随二进制发布，不访问在线价格服务。它覆盖常见 OpenAI、Anthropic、Gemini 模型族以及严格按已知部署名匹配的 Azure OpenAI 条目；价格字段的单位是货币单位/百万 Token，当前目录只为少数明确价格写入 USD，其他条目标记为未知。目录应用只更新 `discovered`/`builtin` 模型，保留 `manual` 模型的全部修改。Azure deployment 名称通常是租户自定义值，未精确匹配目录时不会套用 OpenAI 价格或能力。
@@ -525,11 +525,11 @@ Models 的 Provider、API/连接、模型所属、协议和模型各层均显示
 等能力。Routing 面板保留原有 canonical model ID 拖拽和保存校验，同时展示
 Provider、协议和能力信息。Settings 中的“优先图形模式”默认启用并持久化；
 彩色厂商字标和本地图形按钮带工具提示，含义模糊或影响较大的操作仍保留文字。
-左侧导航固定为横向并列的三栏：一级是工作台、模型资源、路由编排、访问控制、观测运维、
+左侧导航是纵向树形侧栏：一级是工作台、模型资源、路由编排、访问控制、观测运维、
 系统设置等功能大类；二级是当前大类下的功能小类；三级提供连接测试、添加供应商、模型同步、
-路由目标、筛选和设置快捷入口。三栏独立滚动、每栏可单独收缩为垂直图标栏，拖动栏间
-高亮分隔线会实时调整相邻栏宽度并持久化；窄窗口会自动收缩右侧栏，主操作区始终占据
-剩余空间。三栏只负责选择，Provider/Model 卡片、模型测试、路由和表单显示在右侧主操作区。
+路由目标、筛选和设置快捷入口。侧栏独立滚动，右边缘分隔线可拖动调整 220–320px 宽度；
+拖到窄阈值或窗口空间不足时切换为约 64px 的垂直图标轨，点击图标即可恢复。侧栏只负责选择，
+Provider/Model 卡片、模型测试、路由和表单显示在剩余主操作区，主操作区至少保留 600px。
 顶部只保留紧凑的
 工作区标题、健康/管理员状态和连接、刷新、启停图标按钮；连接、设置和资源编辑都在
 中央工作区内切换，支持返回、取消和保存。图标按钮、导航行、卡片和右下角设置在
@@ -696,7 +696,7 @@ enabled = true
 - 控制面 JSON 导出/导入与 Prometheus 指标端点
 - 本地注册工具元数据、按 API Key 隔离的 Responses 工具审批运行、管理员/受信任 callback output 提交、显式异步 continuation、状态查询/取消/过期与审计；不自动执行任意代码
 - 路由约束与参数级策略：最小上下文窗口、Provider allow/deny，以及虚拟模型/API Key 的 `max_tokens`、temperature/top-p 边界；违反策略时明确拒绝，不静默改写请求
-- 纯 Rust 统一桌面控制窗口：紧凑顶部状态条、可调宽度三栏项目管理式导航、Provider 卡片/分组、按 Provider 的模型资源面板、可拖拽虚拟模型路由画布、中央内嵌资源编辑、路由校验与保存、Management 与 Model Testing 同窗、连接测试和图文聊天、直接调用 Admin/客户端 API、本地 serve 启停、已运行服务连接、健康/status 检查，以及导航/按钮/卡片的 hover 与键盘 focus 视觉反馈；浏览器打开仅为辅助
+- 纯 Rust 统一桌面控制窗口：紧凑顶部状态条、可调宽度垂直树形侧栏与图标轨、Provider 卡片/分组、按 Provider 的模型资源面板、可拖拽虚拟模型路由画布、中央内嵌资源编辑、路由校验与保存、Management 与 Model Testing 同窗、连接测试和图文聊天、直接调用 Admin/客户端 API、本地 serve 启停、已运行服务连接、健康/status 检查，以及导航/按钮/卡片的 hover 与键盘 focus 视觉反馈；浏览器打开仅为辅助
 - 内嵌管理 Web UI 静态壳、仪表盘、首次向导、Provider 测试/同步/启停、凭据添加/删除与控制项编辑、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 创建/编辑/吊销、用量/日志/审计、控制面导出/导入、观测数据清理、运行配置摘要与 admin token 连接状态提示
 - CLI、Mock 上游（OpenAI + Anthropic + Gemini 协议）、单元测试与端到端集成测试
 - M6 输入边界与凭据错误脱敏：请求 JSON 大小/嵌套深度限制、Admin 数值溢出拒绝、Provider 自定义敏感 header 脱敏、SSE 分块回归测试和客户端取消资源回收覆盖

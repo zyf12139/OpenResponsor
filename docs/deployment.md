@@ -118,7 +118,7 @@ Responses. Vision support depends on the selected model. The browser helper is
 optional and does not form the main desktop path.
 
 The desktop management workspace uses a project management layout: a compact
-top status bar, three adjustable navigation columns, and a central work area.
+top status bar, one adjustable vertical tree sidebar, and a central work area.
 Providers are
 shown as cards with health, model and credential counts, filtering, grouping,
 enable/disable, testing and sync actions. Models are grouped by provider with
@@ -185,18 +185,19 @@ Settings includes **Prefer graphic mode**, saved with the other desktop
 preferences. Enabled mode uses color-coded vendor logos, locally painted
 gear/display/network/refresh/add/edit/delete/test/sync/expand/filter icons, and
 protocol/capability badges with tooltips. Action labels stay visible,
-especially for ambiguous or impactful operations. The left navigation has three fixed parallel columns: broad categories such as
-**Workbench**, **Model resources**, **Routing orchestration**, **Access control**,
-**Observability and operations**, and **System settings**; function groups such
-as Overview, Model Testing, Providers and connections, Model catalog, Route
-rules, Logs and usage, and Gateway connection; and actionable shortcuts such as
-connection test, provider/model sync, route validation, filtering, and
-preferences. Each column has its own scroll area and collapse button; a
-collapsed column remains as a vertical icon strip with tooltips. The highlighted
-dividers can be dragged to resize adjacent columns, and the applied widths are
-persisted with other layout preferences. The layout caps navigation width and
-automatically collapses columns when the window is narrow, preserving a
-minimum-sized central operation area. The top bar is intentionally compact and retains only the current
+especially for ambiguous or impactful operations. The left navigation is one
+vertical tree: broad categories such as **Workbench**, **Model resources**,
+**Routing orchestration**, **Access control**, **Observability and operations**,
+and **System settings** contain function groups such as Overview, Model Testing,
+Providers and connections, Model catalog, Route rules, Logs and usage, and
+Gateway connection. The selected group expands to show its third-level
+shortcuts, including connection test, provider/model sync, route validation,
+filtering, and preferences. The sidebar has its own vertical scroll area and a
+visible right-edge drag handle. Its expanded width is clamped to 220–320px and
+persisted with other layout preferences. Dragging below the collapse threshold,
+or opening a narrow window, switches it to a roughly 64px vertical icon rail;
+clicking the rail restores the tree. The layout preserves at least 600px for
+the central operation area. The top bar is intentionally compact and retains only the current
 workspace, health/admin status, and minimal connection/refresh/serve controls.
 Hover and keyboard focus apply visible background, border, and icon emphasis to
 navigation rows, icon buttons, cards, and the bottom-right Settings control.
