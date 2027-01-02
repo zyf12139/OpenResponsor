@@ -189,6 +189,10 @@ impl GatewayState {
             .route("/v1/models", get(proxy::list_models))
             .route("/v1/chat/completions", post(proxy::chat_completions))
             .route("/v1/responses", post(proxy::responses))
+            .route(
+                "/v1/responses/{id}",
+                get(proxy::get_response).delete(proxy::delete_response),
+            )
             .route("/v1/embeddings", post(proxy::embeddings))
             .route("/v1/images/generations", post(proxy::image_generations))
             .route("/v1/images/edits", post(proxy::image_edits))

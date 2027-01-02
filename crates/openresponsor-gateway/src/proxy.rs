@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use axum::body::to_bytes;
-use axum::extract::{FromRequest, Multipart, Request, State};
+use axum::extract::{FromRequest, Multipart, Path, Request, State};
 use axum::http::header::{CONTENT_TYPE, USER_AGENT};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::Response;
@@ -32,7 +32,7 @@ use uuid::Uuid;
 use crate::auth::{allowed_matches_name, authenticate, is_model_allowed, peer_ip, AuthContext};
 use crate::errors::{ApiFailure, IngressProtocol};
 use crate::streaming::{stream_response, StreamResponseParams};
-use crate::{GatewayState, RequestId};
+use crate::{json_response, GatewayState, RequestId};
 
 // ---------------------------------------------------------------------------
 // Request/response logging helpers (also used by streaming.rs)
@@ -1150,6 +1150,100 @@ pub(crate) async fn chat_completions(
 
 pub(crate) async fn responses(State(state): State<GatewayState>, request: Request) -> Response {
     handle_proxy(state, IngressProtocol::OpenAiResponses, request).await
+}
+
+pub(crate) async fn get_response(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    response_state_request(state, id, request, false).await
+}
+
+pub(crate) async fn delete_response(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    response_state_request(state, id, request, true).await
+}
+
+async fn response_state_request(
+    state: GatewayState,
+    id: String,
+    request: Request,
+    delete: bool,
+) -> Response {
+    let protocol = IngressProtocol::OpenAiResponses;
+    let (parts, _) = request.into_parts();
+    let client_ip = peer_ip(&parts.extensions);
+    let auth = match authenticate(
+        &state,
+        &parts.headers,
+        client_ip.as_deref(),
+        "chat",
+        protocol,
+    )
+    .await
+    {
+        Ok(auth) => auth,
+        Err(failure) => return failure.into_response(),
+    };
+    let Some(api_key_id) = auth.api_key_id.as_deref() else {
+        return ApiFailure::custom(
+            protocol,
+            404,
+            "invalid_request_error",
+            "response_not_found",
+            "Response not found for this API key.",
+        )
+        .into_response();
+    };
+    if delete {
+        match state
+            .inner
+            .store
+            .delete_response_state(&id, api_key_id)
+            .await
+        {
+            Ok(true) => json_response(
+                200,
+                &json!({
+                    "id": id,
+                    "object": "response.deleted",
+                    "deleted": true,
+                }),
+            ),
+            Ok(false) => ApiFailure::custom(
+                protocol,
+                404,
+                "invalid_request_error",
+                "response_not_found",
+                "Response not found for this API key.",
+            )
+            .into_response(),
+            Err(err) => {
+                error!("failed to delete response state {id}: {err}");
+                ApiFailure::internal(protocol, "Failed to delete response state.").into_response()
+            }
+        }
+    } else {
+        match state.inner.store.get_response_state(&id, api_key_id).await {
+            Ok(Some(state)) => json_response(200, &state.output),
+            Ok(None) => ApiFailure::custom(
+                protocol,
+                404,
+                "invalid_request_error",
+                "response_not_found",
+                "Response not found for this API key.",
+            )
+            .into_response(),
+            Err(err) => {
+                error!("failed to load response state {id}: {err}");
+                ApiFailure::internal(protocol, "Failed to load response state.").into_response()
+            }
+        }
+    }
 }
 
 pub(crate) async fn anthropic_messages(

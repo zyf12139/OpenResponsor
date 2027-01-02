@@ -953,6 +953,24 @@ impl Store {
         row.map(ResponseState::try_from).transpose()
     }
 
+    /// Delete a response only when it belongs to the requesting API key.
+    pub async fn delete_response_state(
+        &self,
+        id: &str,
+        api_key_id: &str,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "DELETE FROM response_states
+             WHERE id = ? AND api_key_id = ? AND expires_at > ?",
+        )
+        .bind(id)
+        .bind(api_key_id)
+        .bind(now())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn delete_expired_response_states(&self) -> Result<u64, StoreError> {
         let result = sqlx::query("DELETE FROM response_states WHERE expires_at <= ?")
             .bind(now())
@@ -2033,6 +2051,19 @@ mod tests {
             .await
             .expect("cross-key lookup")
             .is_none());
+        assert!(!store
+            .delete_response_state(&state.id, &other_key.id)
+            .await
+            .expect("cross-key delete"));
+        assert!(store
+            .delete_response_state(&state.id, &key.id)
+            .await
+            .expect("delete response state"));
+        assert!(store
+            .get_response_state(&state.id, &key.id)
+            .await
+            .expect("deleted lookup")
+            .is_none());
 
         let expired = ResponseState {
             id: "resp_state_expired".to_string(),
@@ -2043,6 +2074,10 @@ mod tests {
             .insert_response_state(&expired)
             .await
             .expect("insert expired state");
+        assert!(!store
+            .delete_response_state(&expired.id, &key.id)
+            .await
+            .expect("delete expired response state"));
         assert!(store
             .get_response_state(&expired.id, &key.id)
             .await

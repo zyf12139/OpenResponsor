@@ -14,7 +14,7 @@ A local-first, cross-platform model API gateway and centralized model manager wr
 - **单一二进制 CLI**：`openresponsor init / doctor / serve / provider / model / virtual-model / key / usage`
 - **协议入口**：
   - OpenAI-compatible：`POST /v1/chat/completions`（流式 SSE + 非流式）
-  - OpenAI Responses：`POST /v1/responses`（非流式 + 基本流式 SSE）
+  - OpenAI Responses：`POST /v1/responses`（非流式 + 基本流式 SSE）、`GET/DELETE /v1/responses/{id}`（API Key 隔离的状态读取/删除）
   - OpenAI Embeddings：`POST /v1/embeddings`（字符串/字符串数组输入）
   - OpenAI Images：`POST /v1/images/generations`（JSON 生成）
   - OpenAI Images edit：`POST /v1/images/edits`（multipart 编辑）
@@ -36,7 +36,7 @@ A local-first, cross-platform model API gateway and centralized model manager wr
 - **模型管理**：同步自动发现 + 本地版本化内置目录富化 + 手动添加/更新（`model update` 可修改能力、上下文窗口、最大输出、价格与启用状态），手动修改后标记为 `manual` 不被同步覆盖；未知模型保持 `discovered` 且不虚构价格
 - **客户端配额**：每个 API Key 可配置 RPM、TPM、并发数、日/月成本预算、过期时间、作用域与允许模型；超限返回 429 和 `Retry-After`
 - **管理 API**：`/api/v1/*` 提供 Provider、模型、虚拟模型、路由目标、API Key、用量、请求日志、审计、清理与配置导入导出
-- **Responses 适配**：将 `input`、`instructions`、函数工具与模型参数转换为现有 Chat/Anthropic 路由请求，并将结果转换为 Responses envelope/event；不支持的字段会返回带字段名的 400
+- **Responses 适配**：将 `input`、`instructions`、函数工具与模型参数转换为现有 Chat/Anthropic 路由请求，并将结果转换为 Responses envelope/event；支持 API Key 隔离的状态读取/删除；不支持的字段会返回带字段名的 400
 - **Gemini 适配**：原生 `generateContent`/`streamGenerateContent`、文本/多轮消息、system instruction、函数声明、usage metadata 和上游错误映射；模型同步读取 Gemini `models` API 并保存为 `<provider>/<model>` 规范 ID
 - **内嵌管理 Web UI（M4 管理闭环）**：仪表盘、首次向导、Provider 测试/同步/启停、凭据添加/删除与优先级/启停/过期编辑、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 限额/预算/过期编辑与吊销、用量/日志/审计、控制面导出/导入、观测数据清理、运行配置摘要；静态资源直接嵌入 Rust 二进制
 - **内嵌 Playground（M5 第一切片）**：当前 tab 的客户端 API Key、`/v1/models` 模型选择、Chat Completions/Responses/Anthropic Messages 非流式与基本 SSE 流式请求、Images generations/edits/variations、Audio transcriptions/speech、工具定义与调用参数、请求预览、usage/耗时与鉴权/限流/unsupported 错误提示
@@ -186,7 +186,7 @@ curl http://127.0.0.1:8787/v1/responses \
   }'
 ```
 
-Responses 状态默认不保存；`store: true` 会在成功的非流式响应完成后保存规范化消息和 Responses envelope，流式响应只在完整收到上游结束事件后保存。保存记录按 API Key 隔离，支持同一 API Key 的 `previous_response_id` 链和字符串 `conversation`，跨 Key、过期或不存在的响应返回稳定的 `404 response_not_found`。状态记录默认按 `logging.retention_days`（默认 30 天）保留，`openresponsor prune` 和 `POST /api/v1/maintenance/prune` 会同时清理过期响应状态；普通请求日志不会保存原始 Responses body。为避免把图片二进制写入状态，`store: true` 的消息历史会移除 inline data URL 图像，远程 `https://` 引用可以保留；图像输入、其他未实现字段以及无法安全转换到目标 Provider 的 reasoning 语义仍会返回明确错误，不会静默丢弃。
+Responses 状态默认不保存；`store: true` 会在成功的非流式响应完成后保存规范化消息和 Responses envelope，流式响应只在完整收到上游结束事件后保存。保存记录按 API Key 隔离，支持同一 API Key 的 `previous_response_id` 链和字符串 `conversation`，跨 Key、过期或不存在的响应返回稳定的 `404 response_not_found`。对已保存响应，可以使用同一 API Key 调用 `GET /v1/responses/{id}` 读取原始 Responses envelope，或调用 `DELETE /v1/responses/{id}` 删除并得到 `response.deleted` 确认；其他 Key 不能读取或删除该响应。状态记录默认按 `logging.retention_days`（默认 30 天）保留，`openresponsor prune` 和 `POST /api/v1/maintenance/prune` 会同时清理过期响应状态；普通请求日志不会保存原始 Responses body。为避免把图片二进制写入状态，`store: true` 的消息历史会移除 inline data URL 图像，远程 `https://` 引用可以保留；图像输入、其他未实现字段以及无法安全转换到目标 Provider 的 reasoning 语义仍会返回明确错误，不会静默丢弃。
 
 ### 使用 OpenAI Embeddings API
 
@@ -507,6 +507,12 @@ master key；控制面导出/导入不能替代文件级备份。
 {"error": {"message": "...", "type": "...", "param": null, "code": "..."}}
 ```
 
+### `POST /v1/responses`、`GET/DELETE /v1/responses/{id}`
+
+- `POST` 支持 Responses 请求体和 `store: true` 状态保存；保存状态、`previous_response_id` 和 `conversation` 都绑定到当前 API Key。
+- `GET` 返回保存时的 Responses envelope；`DELETE` 返回 `{"id":"...","object":"response.deleted","deleted":true}`。
+- 读取或删除不存在、过期或属于其他 API Key 的状态均返回 `404` 和 `response_not_found`，不会暴露状态是否属于另一个 Key。
+
 ### `POST /v1/messages`（Anthropic Messages 入口）
 
 - 鉴权：`x-api-key: <client-key>` 或 `Authorization: Bearer <client-key>`。
@@ -616,7 +622,7 @@ enabled = true
 - SQLite 迁移与 Repository：providers、credentials、models、virtual_models、route_targets、api_keys、request_logs、usage_records、audit_logs、settings
 - AEAD 加密保险库、env/file/Keychain（Win/macOS）master key、API Key 生成与哈希
 - OpenAI Chat、Responses、Embeddings、Images 与 Anthropic 入口；OpenAI-compatible/Anthropic/Gemini/Ollama 上游适配
-- OpenAI Responses `/v1/responses` 最小适配：非流式与基本 SSE、文本/多输入项/函数工具转换、鉴权与配额复用、明确拒绝未支持字段
+- OpenAI Responses `/v1/responses`：非流式与基本 SSE、文本/多输入项/函数工具转换、API Key 隔离的保存/续接/读取/删除、鉴权与配额复用、明确拒绝未支持字段
 - Gemini 原生 Provider：`models` 发现、`generateContent`/`streamGenerateContent`、文本/多轮/system instruction/函数工具转换、usage metadata、认证与错误映射
 - OpenAI Embeddings `/v1/embeddings` 最小适配：单字符串/字符串数组、encoding format、dimensions、usage、模型能力发现、鉴权/路由/限流/预算/凭据轮换与错误透传
 - OpenAI Images `/v1/images/generations`、`/v1/images/edits`、`/v1/images/variations` 最小适配：JSON 生成与 multipart 编辑/变体、mask、URL/base64 响应、模型能力发现、鉴权/路由/限流/预算/凭据轮换与错误透传
@@ -634,7 +640,7 @@ enabled = true
 尚未实现（M5 后续切片及 M6+）：
 
 - 桌面端
-- Responses 的更完整状态语义与更完整的工具事件语义
+- Responses 更完整的工具事件语义
 - 更完整的 Azure 专属能力发现与资源级 deployment 管理
 - 更复杂的路由条件（按请求参数/上下文窗口选择目标）与参数级策略
 

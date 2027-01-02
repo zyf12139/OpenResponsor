@@ -3794,6 +3794,77 @@ async fn responses_api_persists_store_true_and_resumes_same_key_context() {
 }
 
 #[tokio::test]
+async fn responses_api_retrieves_and_deletes_stored_state_by_api_key() {
+    let harness = Harness::start().await;
+    harness
+        .seed_openai_provider(&["sk-responses-lifecycle"], None)
+        .await;
+    let (key, _) = harness.create_key(None).await;
+    let (other_key, _) = harness.create_key(None).await;
+    let client = harness.client();
+
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "input": "Persist this response",
+            "store": true
+        }))
+        .send()
+        .await
+        .expect("stored response");
+    assert_eq!(response.status(), 200);
+    let stored: Value = response.json().await.expect("stored response json");
+    let id = stored["id"].as_str().expect("stored response id");
+
+    let response = client
+        .get(format!("{}/v1/responses/{id}", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .send()
+        .await
+        .expect("retrieve stored response");
+    assert_eq!(response.status(), 200);
+    let retrieved: Value = response.json().await.expect("retrieved response json");
+    assert_eq!(retrieved["id"], id);
+    assert_eq!(retrieved["status"], "completed");
+
+    let response = client
+        .get(format!("{}/v1/responses/{id}", harness.base_url))
+        .header("authorization", format!("Bearer {other_key}"))
+        .send()
+        .await
+        .expect("cross-key retrieve");
+    assert_eq!(response.status(), 404);
+    let error: Value = response.json().await.expect("cross-key retrieve error");
+    assert_eq!(error["error"]["code"], "response_not_found");
+
+    let response = client
+        .delete(format!("{}/v1/responses/{id}", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .send()
+        .await
+        .expect("delete stored response");
+    assert_eq!(response.status(), 200);
+    let deleted: Value = response.json().await.expect("deleted response json");
+    assert_eq!(deleted["id"], id);
+    assert_eq!(deleted["object"], "response.deleted");
+    assert_eq!(deleted["deleted"], true);
+
+    let response = client
+        .get(format!("{}/v1/responses/{id}", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .send()
+        .await
+        .expect("retrieve deleted response");
+    assert_eq!(response.status(), 404);
+    let error: Value = response.json().await.expect("deleted retrieve error");
+    assert_eq!(error["error"]["code"], "response_not_found");
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn responses_api_rejects_malformed_and_expired_state() {
     let harness = Harness::start().await;
     harness
