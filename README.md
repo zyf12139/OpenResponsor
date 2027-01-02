@@ -40,7 +40,7 @@ A local-first, cross-platform model API gateway and centralized model manager wr
 - **Gemini 适配**：原生 `generateContent`/`streamGenerateContent`、文本/多轮消息、system instruction、函数声明、usage metadata 和上游错误映射；模型同步读取 Gemini `models` API 并保存为 `<provider>/<model>` 规范 ID
 - **内嵌管理 Web UI（M4 管理闭环）**：仪表盘、首次向导、Provider 测试/同步/启停、凭据添加/删除与优先级/启停/过期编辑、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 限额/预算/过期编辑与吊销、用量/日志/审计、控制面导出/导入、观测数据清理、运行配置摘要；静态资源直接嵌入 Rust 二进制
 - **内嵌 Playground（M5 第一切片）**：当前 tab 的客户端 API Key、`/v1/models` 模型选择、Chat Completions/Responses/Anthropic Messages 非流式与基本 SSE 流式请求、Images generations/edits/variations、Audio transcriptions/speech、工具定义与调用参数、请求预览、usage/耗时与鉴权/限流/unsupported 错误提示
-- **桌面控制窗口（M7 最小部署闭环）**：纯 Rust `openresponsor-desktop` 窗口提供 data-dir、服务地址/端口、admin token 和服务二进制路径配置，可初始化数据目录、启动/停止本地 `serve`、连接已运行服务、查看健康/status，并打开内嵌管理 UI 或 Playground
+- **统一桌面控制窗口（M7）**：纯 Rust `openresponsor-desktop` 在同一 eframe 窗口提供连接配置、data-dir、admin token、服务启停和 health/status；Management 页签直接调用 Admin API，Playground 页签直接调用 Chat/Responses 客户端 API。外部浏览器仅作为可选辅助入口
 - **可观测性**：管理 API 变更写入审计日志；`/metrics` 可选导出 Prometheus 指标；请求日志、用量与 Responses 状态支持查询和按保留天数清理；后台清理任务默认关闭，启用后不会清理审计日志
 
 内置模型目录版本为 `builtin-1`，随二进制发布，不访问在线价格服务。它覆盖常见 OpenAI、Anthropic、Gemini 模型族以及严格按已知部署名匹配的 Azure OpenAI 条目；价格字段的单位是货币单位/百万 Token，当前目录只为少数明确价格写入 USD，其他条目标记为未知。目录应用只更新 `discovered`/`builtin` 模型，保留 `manual` 模型的全部修改。Azure deployment 名称通常是租户自定义值，未精确匹配目录时不会套用 OpenAI 价格或能力。
@@ -456,9 +456,9 @@ Playground 页面使用独立的客户端 API Key，不会复用或发送 admin 
 
 ### 发布与部署
 
-发布物是 `openresponsor` 单一 Rust 二进制；管理 SPA 和 SQLite migrations 已经
-嵌入二进制，不需要 Node、静态资源目录或外部数据库。Linux、macOS、Windows
-分别分发对应平台的 release binary，并让每个平台的服务固定使用同一个
+发布物包含 `openresponsor` 网关和可选的 `openresponsor-desktop` 统一桌面窗口；
+管理 SPA 和 SQLite migrations 已经嵌入网关二进制，不需要 Node、静态资源目录或
+外部数据库。Linux、macOS、Windows 分别分发对应平台的 release binary，并让每个平台的服务固定使用同一个
 `--data-dir`。升级时先停止服务，备份完整数据目录，再替换二进制、运行
 `upgrade-check` 和 `doctor` 并检查 `/readyz`；不要删除或重新生成 `master.key`。
 `openresponsor about` 可显示版本、构建信息、实际数据目录和配置路径。
@@ -476,10 +476,25 @@ Playground 页面使用独立的客户端 API Key，不会复用或发送 admin 
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build --locked --release --bin openresponsor
+cargo build --locked --release --bin openresponsor --bin openresponsor-desktop
+node --check crates\openresponsor-gateway\web\app.js
 openresponsor --data-dir ./data about
 openresponsor --data-dir ./data upgrade-check
 ```
+
+Windows 11 的本地发布构建会把两个可执行文件和运行说明放到
+`artifacts\windows-x64\`：
+
+```powershell
+cargo build --locked --release --bin openresponsor --bin openresponsor-desktop
+New-Item -ItemType Directory -Force artifacts\windows-x64 | Out-Null
+Copy-Item target\release\openresponsor.exe, target\release\openresponsor-desktop.exe artifacts\windows-x64\
+```
+
+先运行 `openresponsor.exe --data-dir .\data init` 保存一次性 admin token，再启动
+`openresponsor-desktop.exe --data-dir .\data --server-bin .\openresponsor.exe`。
+桌面窗口的 Management 与 Playground 页签共享同一个连接配置；admin token 和客户端
+API Key 只在进程内存中使用，不写入源码、日志或发布目录。
 
 `upgrade-check` 会打开 SQLite 并执行内嵌 migrations，然后报告当前/最新 schema
 版本、待处理或异常 migration；请在替换二进制前先做完整目录备份。需要跨数据目录
@@ -640,7 +655,7 @@ enabled = true
 - 控制面 JSON 导出/导入与 Prometheus 指标端点
 - 本地注册工具元数据、按 API Key 隔离的 Responses 工具审批运行、管理员/受信任 callback output 提交、显式异步 continuation、状态查询/取消/过期与审计；不自动执行任意代码
 - 路由约束与参数级策略：最小上下文窗口、Provider allow/deny，以及虚拟模型/API Key 的 `max_tokens`、temperature/top-p 边界；违反策略时明确拒绝，不静默改写请求
-- 纯 Rust 桌面控制窗口：本地 serve 启停、已运行服务连接、健康/status 检查和管理 UI/Playground 打开
+- 纯 Rust 统一桌面控制窗口：Management 与 Playground 同窗、直接调用 Admin/客户端 API、本地 serve 启停、已运行服务连接、健康/status 检查；浏览器打开仅为辅助
 - 内嵌管理 Web UI 静态壳、仪表盘、首次向导、Provider 测试/同步/启停、凭据添加/删除与控制项编辑、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 创建/编辑/吊销、用量/日志/审计、控制面导出/导入、观测数据清理、运行配置摘要与 admin token 连接状态提示
 - CLI、Mock 上游（OpenAI + Anthropic + Gemini 协议）、单元测试与端到端集成测试
 - M6 输入边界与凭据错误脱敏：请求 JSON 大小/嵌套深度限制、Admin 数值溢出拒绝、Provider 自定义敏感 header 脱敏、SSE 分块回归测试和客户端取消资源回收覆盖

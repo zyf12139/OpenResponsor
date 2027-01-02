@@ -101,13 +101,16 @@ build timestamp fields are only shown when the binary was built with
 `OPENRESPONSOR_BUILD_COMMIT` or `OPENRESPONSOR_BUILD_TIMESTAMP`; no secret is
 read or printed by these commands.
 
-## Desktop control window
+## Unified Windows desktop window
 
-The repository includes a native Rust desktop control window in
-`openresponsor-desktop`. It is a local launcher and connection tool, not a
-second gateway implementation and not a cloud client. Package it beside the
-gateway binary so the default "Start local serve" action can find the sibling
-`openresponsor` executable:
+The repository includes a native Rust `openresponsor-desktop` window. It is a
+local launcher and connection tool, not a second gateway implementation and not
+a cloud client. The same window contains a **Management** view and a
+**Playground** view. Management calls the existing `/api/v1/*` Admin API for
+overview, providers, models, virtual models/routes, API keys, usage/logs, and
+runtime status. Playground calls the existing client endpoints for basic Chat
+Completions and Responses requests. The browser helper is optional and does not
+form the main desktop path.
 
 ```text
 cargo build --locked --release --bin openresponsor --bin openresponsor-desktop
@@ -119,15 +122,31 @@ the data directory, server address, port, admin token, and an optional explicit
 server binary path. `Initialize data dir` runs the local `openresponsor init`
 command and holds a newly generated admin token in memory. `Start local serve`
 and `Stop local serve` manage only the process started by this window; the
-window can also refresh health/status for an already running gateway. The
-management UI and Playground buttons open the embedded Web UI in the default
-browser.
+window can also refresh health/status for an already running gateway.
 
-The desktop binary does not copy or reimplement the SPA, does not contact a
-cloud service, and does not persist the admin token. A packaged desktop
-distribution therefore contains two native executables plus the user's
-persistent data directory. Automatic tool execution and Azure cloud control
-plane operations remain outside this desktop slice.
+For a Windows 11 x64 artifact directory at the repository root:
+
+```powershell
+cargo build --locked --release --bin openresponsor --bin openresponsor-desktop
+New-Item -ItemType Directory -Force artifacts\windows-x64 | Out-Null
+Copy-Item target\release\openresponsor.exe, target\release\openresponsor-desktop.exe artifacts\windows-x64\
+@'
+OpenResponsor Windows x64
+
+1. Run openresponsor.exe --data-dir .\data init and save the one-time admin token.
+2. Run openresponsor-desktop.exe --data-dir .\data --server-bin .\openresponsor.exe.
+3. Enter the admin token in the Connection panel.
+4. Use Management for control-plane operations or Playground for Chat/Responses.
+
+The desktop process keeps admin and client keys in memory only. It does not write
+tokens to logs or the artifact directory. The browser helper is optional.
+'@ | Set-Content -Encoding utf8 artifacts\windows-x64\README.txt
+```
+
+The desktop binary does not contact a cloud service or persist the admin token.
+Automatic tool execution and Azure cloud control-plane operations remain outside
+this desktop slice. The `artifacts` directory is ignored by Git so generated
+Windows binaries are not committed.
 
 ## Network and TLS
 

@@ -2492,6 +2492,7 @@ dependencies = [
  "eframe",
  "openresponsor-core",
  "reqwest",
+ "serde",
  "serde_json",
  "tokio",
 ]
