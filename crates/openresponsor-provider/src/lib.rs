@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
-use openresponsor_core::{classify_http_status, AuthType, ErrorClass, Provider, ProviderKind};
+use openresponsor_core::{
+    classify_http_status, AuthType, ErrorClass, Provider, ProviderKind, AZURE_DEFAULT_API_VERSION,
+};
 use openresponsor_protocol::{
     estimate_embedding_tokens, gemini_response_to_openai, normalize_audio_speech_content_type,
     normalize_audio_transcription_response, normalize_embeddings_response,
@@ -1340,7 +1342,7 @@ fn azure_operation_url(provider: &Provider, deployment: &str, operation: &str) -
         .api_version
         .as_deref()
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or("2024-02-01");
+        .unwrap_or(AZURE_DEFAULT_API_VERSION);
     format!(
         "{base}/openai/deployments/{deployment}/{operation}?api-version={}",
         escape_query_value(api_version)

@@ -8,7 +8,7 @@ use axum::response::Response;
 use chrono::{DateTime, Utc};
 use openresponsor_app::{
     AddModelInput, AddProviderInput, AddRouteTargetInput, AddVirtualModelInput, App, AppError,
-    CreateKeyInput, SecretInput, UpdateModelInput, UpdateVirtualModelInput,
+    CreateKeyInput, SecretInput, UpdateModelInput, UpdateProviderInput, UpdateVirtualModelInput,
 };
 use openresponsor_core::{
     json_exceeds_nesting_depth, new_id, now, sanitize_credential_error, ApiKey, AuditLog, AuthType,
@@ -161,6 +161,17 @@ fn provider_view(provider: &Provider, credentials: &[Credential]) -> Value {
         "auth_header": provider.auth_header,
         "headers": redact_provider_headers(&provider.settings.headers),
         "api_version": provider.settings.api_version,
+        "azure_resource": provider.settings.azure_resource,
+        "deployment_management": if provider.kind == ProviderKind::AzureOpenAi {
+            json!({
+                "supported": true,
+                "discovery_supported": false,
+                "source": "local_models",
+                "endpoint_scope": "deployment",
+            })
+        } else {
+            Value::Null
+        },
         "enabled": provider.enabled,
         "created_at": provider.created_at,
         "updated_at": provider.updated_at,
@@ -479,6 +490,7 @@ pub(crate) async fn create_provider(
         },
     };
     let api_version = opt_string(&payload, "api_version");
+    let azure_resource = opt_string(&payload, "azure_resource");
     let secret_input = match payload.get("credential") {
         None | Some(Value::Null) => None,
         Some(credential) => {
@@ -521,6 +533,7 @@ pub(crate) async fn create_provider(
                 auth_header: opt_string(&payload, "auth_header"),
                 headers,
                 api_version,
+                azure_resource,
             },
             secret_input,
         )
@@ -592,12 +605,51 @@ pub(crate) async fn update_provider(
         Err(failure) => return failure.into_response(),
     };
     let enabled = match opt_bool(&payload, "enabled") {
-        Ok(Some(value)) => value,
-        Ok(None) => return bad_request("'enabled' is required.").into_response(),
+        Ok(value) => value,
         Err(failure) => return failure.into_response(),
     };
+    let auth_type = match payload.get("auth_type").and_then(Value::as_str) {
+        None => None,
+        Some(value) => match value.parse::<AuthType>() {
+            Ok(value) => Some(value),
+            Err(err) => return bad_request(err).into_response(),
+        },
+    };
+    let headers = match payload.get("headers") {
+        None => None,
+        Some(value) => match serde_json::from_value(value.clone()) {
+            Ok(value) => Some(value),
+            Err(err) => return bad_request(format!("invalid headers: {err}")).into_response(),
+        },
+    };
+    if enabled.is_none()
+        && payload.get("display_name").is_none()
+        && payload.get("base_url").is_none()
+        && auth_type.is_none()
+        && payload.get("auth_header").is_none()
+        && headers.is_none()
+        && payload.get("api_version").is_none()
+        && payload.get("azure_resource").is_none()
+    {
+        return bad_request("provide at least one provider configuration field.").into_response();
+    }
     let app = app(&state);
-    let provider = match app.set_provider_enabled(&name, enabled).await {
+    let provider = match app
+        .update_provider(
+            &name,
+            UpdateProviderInput {
+                display_name: opt_string(&payload, "display_name"),
+                base_url: opt_string(&payload, "base_url"),
+                auth_type,
+                auth_header: opt_string(&payload, "auth_header"),
+                headers,
+                api_version: opt_string(&payload, "api_version"),
+                azure_resource: opt_string(&payload, "azure_resource"),
+                enabled,
+            },
+        )
+        .await
+    {
         Ok(provider) => provider,
         Err(err) => return app_failure(err).into_response(),
     };
@@ -881,6 +933,226 @@ pub(crate) async fn list_models(State(state): State<GatewayState>, request: Requ
     let app = app(&state);
     match app.list_models(None).await {
         Ok(models) => json_response(200, &json!({ "data": models })),
+        Err(err) => app_failure(err).into_response(),
+    }
+}
+
+fn deployment_view(model: &openresponsor_core::Model) -> Value {
+    json!({
+        "deployment_name": model.upstream_model_id,
+        "model_id": model.id,
+        "display_name": model.display_name,
+        "capabilities": model.capabilities,
+        "context_window": model.context_window,
+        "max_output_tokens": model.max_output_tokens,
+        "enabled": model.enabled,
+        "source": model.source,
+        "created_at": model.created_at,
+        "updated_at": model.updated_at,
+    })
+}
+
+pub(crate) async fn list_deployments(
+    State(state): State<GatewayState>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    let (parts, _) = request.into_parts();
+    if let Err(failure) = require_admin(&state, &parts.headers).await {
+        return failure.into_response();
+    }
+    let app = app(&state);
+    let provider = match app.get_provider(&name).await {
+        Ok(provider) => provider,
+        Err(err) => return app_failure(err).into_response(),
+    };
+    if provider.kind != ProviderKind::AzureOpenAi {
+        return bad_request("deployment management only supports azure_openai providers")
+            .into_response();
+    }
+    match app.list_models(Some(&name)).await {
+        Ok(models) => json_response(
+            200,
+            &json!({
+                "provider": name,
+                "discovery_supported": false,
+                "data": models.iter().map(deployment_view).collect::<Vec<_>>(),
+            }),
+        ),
+        Err(err) => app_failure(err).into_response(),
+    }
+}
+
+pub(crate) async fn create_deployment(
+    State(state): State<GatewayState>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    if let Err(failure) = require_admin(&state, &parts.headers).await {
+        return failure.into_response();
+    }
+    let client_ip = peer_ip(&parts.extensions);
+    let payload = match read_json(&state, body).await {
+        Ok(value) => value,
+        Err(failure) => return failure.into_response(),
+    };
+    let app = app(&state);
+    let provider = match app.get_provider(&name).await {
+        Ok(provider) => provider,
+        Err(err) => return app_failure(err).into_response(),
+    };
+    if provider.kind != ProviderKind::AzureOpenAi {
+        return bad_request("deployment management only supports azure_openai providers")
+            .into_response();
+    }
+    let deployment_name = payload
+        .get("deployment_name")
+        .or_else(|| payload.get("upstream_id"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .ok_or_else(|| bad_request("Missing required string field 'deployment_name'."));
+    let deployment_name = match deployment_name {
+        Ok(value) => value,
+        Err(failure) => return failure.into_response(),
+    };
+    let model = match app
+        .add_model(AddModelInput {
+            provider_name: name.clone(),
+            upstream_model_id: deployment_name,
+            display_name: opt_string(&payload, "display_name"),
+            context_window: match opt_u32(&payload, "context_window") {
+                Ok(value) => value,
+                Err(failure) => return failure.into_response(),
+            },
+            max_output_tokens: match opt_u32(&payload, "max_output_tokens") {
+                Ok(value) => value,
+                Err(failure) => return failure.into_response(),
+            },
+            input_price_per_million: None,
+            output_price_per_million: None,
+            cached_input_price_per_million: None,
+            currency: None,
+        })
+        .await
+    {
+        Ok(model) => model,
+        Err(err) => return app_failure(err).into_response(),
+    };
+    write_audit(
+        &state,
+        client_ip.as_deref(),
+        "azure_deployment.create",
+        "model",
+        Some(model.id.clone()),
+        Some(deployment_view(&model)),
+    )
+    .await;
+    json_response(201, &deployment_view(&model))
+}
+
+pub(crate) async fn update_deployment(
+    State(state): State<GatewayState>,
+    Path((name, deployment_name)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    if let Err(failure) = require_admin(&state, &parts.headers).await {
+        return failure.into_response();
+    }
+    let client_ip = peer_ip(&parts.extensions);
+    let payload = match read_json(&state, body).await {
+        Ok(value) => value,
+        Err(failure) => return failure.into_response(),
+    };
+    let app = app(&state);
+    let provider = match app.get_provider(&name).await {
+        Ok(provider) => provider,
+        Err(err) => return app_failure(err).into_response(),
+    };
+    if provider.kind != ProviderKind::AzureOpenAi {
+        return bad_request("deployment management only supports azure_openai providers")
+            .into_response();
+    }
+    let model_id = format!("{name}/{deployment_name}");
+    let model = match app
+        .update_model(UpdateModelInput {
+            model_id: model_id.clone(),
+            display_name: opt_string(&payload, "display_name"),
+            enabled: match opt_bool(&payload, "enabled") {
+                Ok(value) => value,
+                Err(failure) => return failure.into_response(),
+            },
+            tools: None,
+            vision: None,
+            streaming: None,
+            images: None,
+            image_edit: None,
+            image_variation: None,
+            audio: None,
+            context_window: match opt_u32(&payload, "context_window") {
+                Ok(value) => value,
+                Err(failure) => return failure.into_response(),
+            },
+            max_output_tokens: match opt_u32(&payload, "max_output_tokens") {
+                Ok(value) => value,
+                Err(failure) => return failure.into_response(),
+            },
+            input_price_per_million: None,
+            output_price_per_million: None,
+            cached_input_price_per_million: None,
+            currency: None,
+        })
+        .await
+    {
+        Ok(model) => model,
+        Err(err) => return app_failure(err).into_response(),
+    };
+    write_audit(
+        &state,
+        client_ip.as_deref(),
+        "azure_deployment.update",
+        "model",
+        Some(model_id),
+        Some(deployment_view(&model)),
+    )
+    .await;
+    json_response(200, &deployment_view(&model))
+}
+
+pub(crate) async fn delete_deployment(
+    State(state): State<GatewayState>,
+    Path((name, deployment_name)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    let (parts, _) = request.into_parts();
+    if let Err(failure) = require_admin(&state, &parts.headers).await {
+        return failure.into_response();
+    }
+    let client_ip = peer_ip(&parts.extensions);
+    let app = app(&state);
+    let provider = match app.get_provider(&name).await {
+        Ok(provider) => provider,
+        Err(err) => return app_failure(err).into_response(),
+    };
+    if provider.kind != ProviderKind::AzureOpenAi {
+        return bad_request("deployment management only supports azure_openai providers")
+            .into_response();
+    }
+    let model_id = format!("{name}/{deployment_name}");
+    match app.remove_model(&model_id).await {
+        Ok(()) => {
+            write_audit(
+                &state,
+                client_ip.as_deref(),
+                "azure_deployment.delete",
+                "model",
+                Some(model_id),
+                None,
+            )
+            .await;
+            json_response(200, &json!({"deleted": deployment_name, "provider": name}))
+        }
         Err(err) => app_failure(err).into_response(),
     }
 }

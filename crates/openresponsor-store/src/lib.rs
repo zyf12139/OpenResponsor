@@ -309,6 +309,27 @@ impl Store {
         Ok(result.rows_affected() > 0)
     }
 
+    pub async fn update_provider(&self, provider: &Provider) -> Result<bool, StoreError> {
+        let settings_json = serde_json::to_string(&provider.settings)?;
+        let result = sqlx::query(
+            "UPDATE providers
+             SET display_name = ?, base_url = ?, auth_type = ?, auth_header = ?,
+                 settings_json = ?, enabled = ?, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(&provider.display_name)
+        .bind(&provider.base_url)
+        .bind(provider.auth_type.as_str())
+        .bind(&provider.auth_header)
+        .bind(settings_json)
+        .bind(provider.enabled)
+        .bind(provider.updated_at)
+        .bind(&provider.id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     // ----- credentials -----
 
     pub async fn insert_credential(&self, credential: &Credential) -> Result<(), StoreError> {

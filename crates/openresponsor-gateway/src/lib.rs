@@ -223,6 +223,14 @@ impl GatewayState {
             .route("/api/v1/providers/{name}/test", post(admin::test_provider))
             .route("/api/v1/providers/{name}/sync", post(admin::sync_provider))
             .route(
+                "/api/v1/providers/{name}/deployments",
+                get(admin::list_deployments).post(admin::create_deployment),
+            )
+            .route(
+                "/api/v1/providers/{name}/deployments/{deployment}",
+                patch(admin::update_deployment).delete(admin::delete_deployment),
+            )
+            .route(
                 "/api/v1/models",
                 get(admin::list_models).post(admin::create_model),
             )

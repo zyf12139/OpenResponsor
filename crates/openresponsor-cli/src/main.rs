@@ -75,6 +75,11 @@ enum Command {
         #[command(subcommand)]
         command: ModelCommand,
     },
+    /// Manage locally configured Azure OpenAI deployments
+    Deployment {
+        #[command(subcommand)]
+        command: DeploymentCommand,
+    },
     /// Manage virtual models (aliases / failover groups) and their route targets
     VirtualModel {
         #[command(subcommand)]
@@ -154,6 +159,9 @@ enum ProviderCommand {
         /// Azure OpenAI API version, for example 2024-02-01
         #[arg(long)]
         api_version: Option<String>,
+        /// Azure resource name, for example my-resource
+        #[arg(long)]
+        azure_resource: Option<String>,
         /// Extra upstream header in NAME=VALUE form (repeatable)
         #[arg(long = "header", value_name = "NAME=VALUE")]
         headers: Vec<String>,
@@ -264,6 +272,50 @@ enum ModelCommand {
         cached_input_price: Option<f64>,
         #[arg(long)]
         currency: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DeploymentCommand {
+    /// List locally configured Azure deployments
+    List {
+        #[arg(long)]
+        provider: String,
+    },
+    /// Add an Azure deployment without calling the Azure control plane
+    Add {
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        deployment: String,
+        #[arg(long)]
+        display_name: Option<String>,
+        #[arg(long)]
+        context_window: Option<u32>,
+        #[arg(long)]
+        max_output_tokens: Option<u32>,
+    },
+    /// Update a locally configured Azure deployment
+    Update {
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        deployment: String,
+        #[arg(long)]
+        display_name: Option<String>,
+        #[arg(long)]
+        enabled: Option<bool>,
+        #[arg(long)]
+        context_window: Option<u32>,
+        #[arg(long)]
+        max_output_tokens: Option<u32>,
+    },
+    /// Remove a locally configured Azure deployment
+    Remove {
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        deployment: String,
     },
 }
 
@@ -542,6 +594,7 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Command::Provider { command } => cmd_provider(loaded, command, json).await,
         Command::Model { command } => cmd_model(loaded, command, json).await,
+        Command::Deployment { command } => cmd_deployment(loaded, command, json).await,
         Command::VirtualModel { command } => cmd_virtual_model(loaded, command, json).await,
         Command::Key { command } => cmd_key(loaded, command, json).await,
         Command::Usage { command } => cmd_usage(loaded, command, json).await,
@@ -828,6 +881,7 @@ async fn cmd_provider(loaded: LoadedConfig, command: ProviderCommand, json: bool
             auth_type,
             auth_header,
             api_version,
+            azure_resource,
             headers,
             api_key,
             api_key_env,
@@ -839,7 +893,15 @@ async fn cmd_provider(loaded: LoadedConfig, command: ProviderCommand, json: bool
                 bail!("--auth-header requires --auth-type header");
             }
             let auth_header = if auth_type == AuthType::Header {
-                Some(auth_header.unwrap_or_else(|| "x-api-key".to_string()))
+                Some(auth_header.unwrap_or_else(|| {
+                    if kind == ProviderKind::AzureOpenAi {
+                        "api-key".to_string()
+                    } else if kind == ProviderKind::Gemini {
+                        "x-goog-api-key".to_string()
+                    } else {
+                        "x-api-key".to_string()
+                    }
+                }))
             } else {
                 auth_header
             };
@@ -871,6 +933,7 @@ async fn cmd_provider(loaded: LoadedConfig, command: ProviderCommand, json: bool
                         auth_header,
                         headers: parsed_headers,
                         api_version,
+                        azure_resource,
                     },
                     secret_input,
                 )
@@ -1154,6 +1217,127 @@ async fn cmd_model(loaded: LoadedConfig, command: ModelCommand, json: bool) -> R
             Ok(0)
         }
     }
+}
+
+async fn cmd_deployment(
+    loaded: LoadedConfig,
+    command: DeploymentCommand,
+    json: bool,
+) -> Result<i32> {
+    let app = App::open(loaded).await?;
+    let app_ref = &app;
+    let ensure_provider = move |provider: &str| {
+        let provider = provider.to_owned();
+        async move {
+            let provider = app_ref.get_provider(&provider).await?;
+            if provider.kind != ProviderKind::AzureOpenAi {
+                bail!("deployment management only supports azure_openai providers");
+            }
+            Ok::<_, anyhow::Error>(provider)
+        }
+    };
+    match command {
+        DeploymentCommand::List { provider } => {
+            ensure_provider(&provider).await?;
+            let models = app.list_models(Some(&provider)).await?;
+            if json {
+                print_json(&json!({
+                    "provider": provider,
+                    "discovery_supported": false,
+                    "data": models,
+                }))?;
+            } else if models.is_empty() {
+                println!("No Azure deployments configured for provider '{provider}'.");
+            } else {
+                println!("{:<34} {:<28} ENABLED", "DEPLOYMENT", "MODEL ID");
+                for model in models {
+                    println!(
+                        "{:<34} {:<28} {}",
+                        model.upstream_model_id, model.id, model.enabled
+                    );
+                }
+            }
+        }
+        DeploymentCommand::Add {
+            provider,
+            deployment,
+            display_name,
+            context_window,
+            max_output_tokens,
+        } => {
+            ensure_provider(&provider).await?;
+            let model = app
+                .add_model(AddModelInput {
+                    provider_name: provider.clone(),
+                    upstream_model_id: deployment,
+                    display_name,
+                    context_window,
+                    max_output_tokens,
+                    input_price_per_million: None,
+                    output_price_per_million: None,
+                    cached_input_price_per_million: None,
+                    currency: None,
+                })
+                .await?;
+            if json {
+                print_json(&model)?;
+            } else {
+                println!(
+                    "Azure deployment '{}' added as model '{}'.",
+                    model.upstream_model_id, model.id
+                );
+            }
+        }
+        DeploymentCommand::Update {
+            provider,
+            deployment,
+            display_name,
+            enabled,
+            context_window,
+            max_output_tokens,
+        } => {
+            ensure_provider(&provider).await?;
+            let model = app
+                .update_model(UpdateModelInput {
+                    model_id: format!("{provider}/{deployment}"),
+                    display_name,
+                    enabled,
+                    tools: None,
+                    vision: None,
+                    streaming: None,
+                    images: None,
+                    image_edit: None,
+                    image_variation: None,
+                    audio: None,
+                    context_window,
+                    max_output_tokens,
+                    input_price_per_million: None,
+                    output_price_per_million: None,
+                    cached_input_price_per_million: None,
+                    currency: None,
+                })
+                .await?;
+            if json {
+                print_json(&model)?;
+            } else {
+                println!("Azure deployment '{}' updated.", model.upstream_model_id);
+            }
+        }
+        DeploymentCommand::Remove {
+            provider,
+            deployment,
+        } => {
+            ensure_provider(&provider).await?;
+            app.remove_model(&format!("{provider}/{deployment}"))
+                .await?;
+            if json {
+                print_json(&json!({"provider": provider, "removed": deployment}))?;
+            } else {
+                println!("Azure deployment '{deployment}' removed.");
+            }
+        }
+    }
+    Ok(0)
 }
 
 async fn cmd_virtual_model(

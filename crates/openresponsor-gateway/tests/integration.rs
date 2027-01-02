@@ -160,6 +160,7 @@ impl Harness {
             auth_header: None,
             settings: ProviderSettings {
                 api_version: Some("2024-06-01".to_string()),
+                azure_resource: None,
                 ..ProviderSettings::default()
             },
             enabled: true,

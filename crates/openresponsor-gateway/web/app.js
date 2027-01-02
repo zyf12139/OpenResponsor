@@ -268,6 +268,7 @@
           <button class="inline-button" type="button" data-provider-action="add-credential" data-provider-name="${escapeHtml(provider.name)}">Credential</button>
           <button class="inline-button neutral" type="button" data-provider-action="test" data-provider-name="${escapeHtml(provider.name)}">Test</button>
           <button class="inline-button neutral" type="button" data-provider-action="sync" data-provider-name="${escapeHtml(provider.name)}">Sync</button>
+          ${provider.kind === "azure_openai" ? `<button class="inline-button neutral" type="button" data-provider-action="deployments" data-provider-name="${escapeHtml(provider.name)}">Deployments</button>` : ""}
           <button class="inline-button neutral" type="button" data-provider-action="toggle" data-provider-name="${escapeHtml(provider.name)}" data-provider-enabled="${provider.enabled}">${provider.enabled ? "Disable" : "Enable"}</button>
         </div></td>
       </tr>`;
@@ -1476,6 +1477,8 @@
       base_url: String(form.get("base_url")).trim(),
       auth_type: form.get("auth_type"),
     };
+    const azureResource = String(form.get("azure_resource") || "").trim();
+    if (azureResource) body.azure_resource = azureResource;
     const apiVersion = String(form.get("api_version") || "").trim();
     if (apiVersion) body.api_version = apiVersion;
     if (secret) body.credential = { label: "default", secret, priority: 1 };
@@ -1555,6 +1558,10 @@
         await deleteCredential(name, credentialId);
         return;
       }
+      if (action === "deployments") {
+        await openDeploymentModal(name);
+        return;
+      }
       if (action === "toggle") {
         await api(`/api/v1/providers/${encodeURIComponent(name)}`, {
           method: "PATCH",
@@ -1563,6 +1570,43 @@
         toast(`${name}: ${providerEnabled === "true" ? "disabled" : "enabled"}`);
         await loadProviders();
         return;
+      }
+
+      async function openDeploymentModal(providerName) {
+        const response = await api(`/api/v1/providers/${encodeURIComponent(providerName)}/deployments`);
+        const deployments = response.data || [];
+        openModal(
+          `Azure deployments · ${providerName}`,
+          `<p class="muted">OpenResponsor stores deployment metadata locally and never creates or changes Azure resources.</p>
+           <div class="stack">${deployments.length
+             ? deployments.map((deployment) => `<div class="credential-row"><span><strong>${escapeHtml(deployment.deployment_name)}</strong><small>${escapeHtml(deployment.display_name || deployment.model_id)} · ${deployment.enabled ? "enabled" : "disabled"}</small></span></div>`).join("")
+             : '<span class="muted">No deployments configured.</span>'}</div>
+           <hr>
+           <div class="modal-grid">
+             <label><span>Deployment name</span><input name="deployment_name" required placeholder="my-gpt4o-deployment" /></label>
+             <label><span>Display name</span><input name="display_name" placeholder="Production GPT-4o" /></label>
+             <label><span>Context window</span><input name="context_window" type="number" min="1" /></label>
+             <label><span>Max output tokens</span><input name="max_output_tokens" type="number" min="1" /></label>
+           </div>`,
+          async (form) => {
+            const body = { deployment_name: String(form.elements.deployment_name.value).trim() };
+            const displayName = String(form.elements.display_name.value || "").trim();
+            const contextWindow = optionalNumber(form.elements.context_window.value, true);
+            const maxOutputTokens = optionalNumber(form.elements.max_output_tokens.value, true);
+            if (displayName) body.display_name = displayName;
+            if (contextWindow !== null) body.context_window = contextWindow;
+            if (maxOutputTokens !== null) body.max_output_tokens = maxOutputTokens;
+            await api(`/api/v1/providers/${encodeURIComponent(providerName)}/deployments`, {
+              method: "POST",
+              body: JSON.stringify(body),
+            });
+            closeModal();
+            toast("Azure deployment added");
+            await loadProviders();
+            await loadModels();
+          },
+          "Add deployment",
+        );
       }
       const response = await api(`/api/v1/providers/${encodeURIComponent(name)}/${action}`, { method: "POST" });
       if (action === "test") {

@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 /// The single application version comes from the workspace package metadata.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const AZURE_DEFAULT_API_VERSION: &str = "2024-02-01";
 pub const BUILD_PROFILE: &str = if cfg!(debug_assertions) {
     "debug"
 } else {

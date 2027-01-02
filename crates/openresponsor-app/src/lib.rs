@@ -7,7 +7,7 @@ use openresponsor_core::{
     find_model_preset, new_id, now, ApiKey, AuditLog, AuthType, Budget, Capabilities, Credential,
     MasterKeySource, Model, ModelPreset, ModelSource, ParameterPolicy, Pricing, Provider,
     ProviderKind, ProviderSettings, RequestLog, RouteTarget, RoutingConstraints, RoutingStrategy,
-    UsageSummary, VirtualModel, MODEL_CATALOG_VERSION,
+    UsageSummary, VirtualModel, AZURE_DEFAULT_API_VERSION, MODEL_CATALOG_VERSION,
 };
 use openresponsor_provider::{ProviderClient, ProviderError, UpstreamTimeouts};
 use openresponsor_secrets::{
@@ -458,6 +458,14 @@ impl App {
                 None
             }
         });
+        let (api_version, azure_resource) = validate_azure_provider_config(
+            input.kind,
+            &base_url,
+            input.auth_type,
+            auth_header.as_deref(),
+            input.api_version,
+            input.azure_resource,
+        )?;
         let provider = Provider {
             id: new_id(),
             name: name.clone(),
@@ -468,7 +476,8 @@ impl App {
             auth_header,
             settings: ProviderSettings {
                 headers: input.headers,
-                api_version: input.api_version,
+                api_version,
+                azure_resource,
             },
             enabled: true,
             created_at: ts,
@@ -616,6 +625,63 @@ impl App {
         self.get_provider(name).await
     }
 
+    pub async fn update_provider(
+        &self,
+        name: &str,
+        input: UpdateProviderInput,
+    ) -> Result<Provider, AppError> {
+        let mut provider = self.get_provider(name).await?;
+        if let Some(display_name) = input.display_name {
+            provider.display_name = Some(display_name);
+        }
+        if let Some(base_url) = input.base_url {
+            provider.base_url = normalize_base_url(&base_url)?;
+        }
+        if let Some(auth_type) = input.auth_type {
+            provider.auth_type = auth_type;
+        }
+        if let Some(auth_header) = input.auth_header {
+            provider.auth_header = Some(auth_header);
+        } else if provider.auth_type == AuthType::Header && provider.auth_header.is_none() {
+            provider.auth_header = Some(if provider.kind == ProviderKind::Gemini {
+                "x-goog-api-key".to_string()
+            } else if provider.kind.is_anthropic() {
+                "x-api-key".to_string()
+            } else if provider.kind == ProviderKind::AzureOpenAi {
+                "api-key".to_string()
+            } else {
+                "x-api-key".to_string()
+            });
+        }
+        if let Some(headers) = input.headers {
+            provider.settings.headers = headers;
+        }
+        if let Some(api_version) = input.api_version {
+            provider.settings.api_version = Some(api_version);
+        }
+        if let Some(azure_resource) = input.azure_resource {
+            provider.settings.azure_resource = Some(azure_resource);
+        }
+        if let Some(enabled) = input.enabled {
+            provider.enabled = enabled;
+        }
+        let (api_version, azure_resource) = validate_azure_provider_config(
+            provider.kind,
+            &provider.base_url,
+            provider.auth_type,
+            provider.auth_header.as_deref(),
+            provider.settings.api_version.take(),
+            provider.settings.azure_resource.take(),
+        )?;
+        provider.settings.api_version = api_version;
+        provider.settings.azure_resource = azure_resource;
+        provider.updated_at = now();
+        if !self.store.update_provider(&provider).await? {
+            return Err(AppError::NotFound(format!("provider '{name}'")));
+        }
+        self.get_provider(name).await
+    }
+
     pub async fn remove_provider(&self, name: &str) -> Result<(), AppError> {
         let provider = self.get_provider(name).await?;
         if !self.store.delete_provider(&provider.id).await? {
@@ -664,6 +730,9 @@ impl App {
             return Err(AppError::InvalidInput(
                 "upstream model id must not be empty".to_string(),
             ));
+        }
+        if provider.kind == ProviderKind::AzureOpenAi {
+            validate_azure_deployment_name(&upstream_model_id)?;
         }
         let id = format!("{}/{}", provider.name, upstream_model_id);
         if self.store.get_model(&id).await?.is_some() {
@@ -1071,6 +1140,8 @@ impl App {
                 "auth_type": provider.auth_type.as_str(),
                 "auth_header": provider.auth_header,
                 "headers": provider.settings.headers,
+                "api_version": provider.settings.api_version,
+                "azure_resource": provider.settings.azure_resource,
                 "enabled": provider.enabled,
                 "credentials": exported_credentials,
             }));
@@ -1235,6 +1306,10 @@ impl App {
                                 headers,
                                 api_version: entry
                                     .get("api_version")
+                                    .and_then(Value::as_str)
+                                    .map(ToString::to_string),
+                                azure_resource: entry
+                                    .get("azure_resource")
                                     .and_then(Value::as_str)
                                     .map(ToString::to_string),
                             },
@@ -1919,6 +1994,18 @@ pub struct AddProviderInput {
     pub auth_header: Option<String>,
     pub headers: std::collections::BTreeMap<String, String>,
     pub api_version: Option<String>,
+    pub azure_resource: Option<String>,
+}
+
+pub struct UpdateProviderInput {
+    pub display_name: Option<String>,
+    pub base_url: Option<String>,
+    pub auth_type: Option<AuthType>,
+    pub auth_header: Option<String>,
+    pub headers: Option<std::collections::BTreeMap<String, String>>,
+    pub api_version: Option<String>,
+    pub azure_resource: Option<String>,
+    pub enabled: Option<bool>,
 }
 
 pub struct SecretInput {
@@ -2160,6 +2247,124 @@ fn normalize_base_url(input: &str) -> Result<String, AppError> {
     Ok(trimmed.to_string())
 }
 
+fn validate_azure_provider_config(
+    kind: ProviderKind,
+    base_url: &str,
+    auth_type: AuthType,
+    auth_header: Option<&str>,
+    api_version: Option<String>,
+    azure_resource: Option<String>,
+) -> Result<(Option<String>, Option<String>), AppError> {
+    if kind != ProviderKind::AzureOpenAi {
+        if azure_resource.is_some() {
+            return Err(AppError::InvalidInput(
+                "azure_resource is only valid for azure_openai providers".to_string(),
+            ));
+        }
+        return Ok((api_version, None));
+    }
+    if !base_url.starts_with("https://") {
+        return Err(AppError::InvalidInput(
+            "Azure OpenAI base URL must use https://".to_string(),
+        ));
+    }
+    let rest = base_url.strip_prefix("https://").unwrap_or_default();
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('?') || authority.contains('#') {
+        return Err(AppError::InvalidInput(
+            "Azure OpenAI base URL must include a valid resource host".to_string(),
+        ));
+    }
+    let path = &rest[authority.len()..];
+    if !path.is_empty() && path != "/openai" {
+        return Err(AppError::InvalidInput(
+            "Azure OpenAI base URL must be the resource root or end with /openai".to_string(),
+        ));
+    }
+    if auth_type != AuthType::Header
+        || !auth_header
+            .unwrap_or_default()
+            .eq_ignore_ascii_case("api-key")
+    {
+        return Err(AppError::InvalidInput(
+            "Azure OpenAI providers must use the api-key header authentication".to_string(),
+        ));
+    }
+    let api_version = api_version
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| AZURE_DEFAULT_API_VERSION.to_string());
+    if api_version.len() > 64
+        || !api_version
+            .chars()
+            .all(|character| character.is_ascii_graphic() || character == ' ')
+        || api_version.contains('?')
+        || api_version.contains('&')
+        || api_version.contains('#')
+    {
+        return Err(AppError::InvalidInput(
+            "Azure OpenAI api_version must be a printable value without query delimiters"
+                .to_string(),
+        ));
+    }
+    let azure_resource = azure_resource
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    if let Some(resource) = &azure_resource {
+        validate_azure_resource_name(resource)?;
+        let host = authority.split(':').next().unwrap_or(authority);
+        if let Some(prefix) = host.strip_suffix(".openai.azure.com") {
+            if !prefix.is_empty() && prefix != resource {
+                return Err(AppError::InvalidInput(
+                    "azure_resource must match the resource host in the Azure base URL".to_string(),
+                ));
+            }
+        }
+    }
+    Ok((Some(api_version), azure_resource))
+}
+
+fn validate_azure_resource_name(resource: &str) -> Result<(), AppError> {
+    if resource.is_empty()
+        || resource.len() > 63
+        || !resource
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '-')
+        || !resource
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_alphanumeric())
+        || !resource
+            .chars()
+            .last()
+            .is_some_and(|character| character.is_ascii_alphanumeric())
+    {
+        return Err(AppError::InvalidInput(
+            "azure_resource must be 1-63 characters using letters, digits, or '-' and start/end alphanumeric"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_azure_deployment_name(name: &str) -> Result<(), AppError> {
+    if name.is_empty()
+        || name.len() > 128
+        || !name.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+        })
+        || !name
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_alphanumeric())
+    {
+        return Err(AppError::InvalidInput(
+            "Azure deployment name must be 1-128 characters using letters, digits, '-', '_' or '.' and start alphanumeric"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn default_auth_type(kind: ProviderKind) -> AuthType {
     match kind {
         ProviderKind::Ollama => AuthType::None,
@@ -2237,6 +2442,7 @@ mod tests {
                     auth_header: None,
                     headers: BTreeMap::new(),
                     api_version: None,
+                    azure_resource: None,
                 },
                 Some(SecretInput {
                     label: "primary".to_string(),
@@ -2273,6 +2479,7 @@ mod tests {
                     auth_header: None,
                     headers: BTreeMap::new(),
                     api_version: None,
+                    azure_resource: None,
                 },
                 None,
             )
@@ -2345,6 +2552,7 @@ mod tests {
                     auth_header: None,
                     headers: BTreeMap::new(),
                     api_version: None,
+                    azure_resource: None,
                 },
                 None,
             )
@@ -2362,6 +2570,7 @@ mod tests {
                     auth_header: None,
                     headers: BTreeMap::new(),
                     api_version: None,
+                    azure_resource: None,
                 },
                 None,
             )
@@ -2389,6 +2598,7 @@ mod tests {
                 auth_header: None,
                 headers: BTreeMap::new(),
                 api_version: None,
+                azure_resource: None,
             },
             Some(SecretInput {
                 label: "test".to_string(),
@@ -2469,6 +2679,7 @@ mod tests {
                     auth_header: None,
                     headers: BTreeMap::new(),
                     api_version: None,
+                    azure_resource: None,
                 },
                 None,
             )
@@ -2567,6 +2778,7 @@ mod tests {
                     auth_header: None,
                     headers: BTreeMap::new(),
                     api_version: None,
+                    azure_resource: None,
                 },
                 Some(SecretInput {
                     label: "work".to_string(),
@@ -2589,6 +2801,7 @@ mod tests {
                 auth_header: None,
                 headers: BTreeMap::new(),
                 api_version: None,
+                azure_resource: None,
             },
             Some(SecretInput {
                 label: "work".to_string(),

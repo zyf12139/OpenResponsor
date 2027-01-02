@@ -142,6 +142,11 @@ pub struct ProviderSettings {
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub api_version: Option<String>,
+    /// Azure resource name when the provider uses an Azure OpenAI endpoint.
+    ///
+    /// Older settings JSON does not contain this field and remains valid.
+    #[serde(default)]
+    pub azure_resource: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
