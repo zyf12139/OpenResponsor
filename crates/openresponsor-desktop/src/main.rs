@@ -63,20 +63,43 @@ const CJK_FONT_NAME: &str = "openresponsor-system-cjk";
 const MODEL_TEST_IMAGE_BYTES_LIMIT: usize = 5 * 1024 * 1024;
 
 fn default_nav_column_widths() -> [u16; 3] {
-    [184, 172, 192]
+    [120, 120, 130]
 }
 
 fn default_nav_collapsed() -> [bool; 3] {
     [false; 3]
 }
 
+fn navigation_resize_step(
+    drag_width: f32,
+    delta: f32,
+    min_width: f32,
+    max_width: f32,
+) -> (f32, bool, f32) {
+    let next_drag_width = drag_width + delta;
+    if next_drag_width <= NAV_COLLAPSE_THRESHOLD {
+        (NAV_RAIL_WIDTH, true, next_drag_width)
+    } else {
+        (
+            next_drag_width.clamp(min_width, max_width),
+            false,
+            next_drag_width,
+        )
+    }
+}
+
 const NAV_RAIL_WIDTH: f32 = 60.0;
-const NAV_COLUMN_MIN_WIDTHS: [f32; 3] = [156.0, 148.0, 160.0];
-const NAV_COLUMN_MAX_WIDTHS: [f32; 3] = [240.0, 230.0, 250.0];
+const NAV_COLUMN_MIN_WIDTHS: [f32; 3] = [120.0, 120.0, 130.0];
+const NAV_COLUMN_MAX_WIDTHS: [f32; 3] = [170.0, 160.0, 180.0];
 const NAV_RESIZE_HANDLE_WIDTH: f32 = 8.0;
+const NAV_RESIZE_HANDLE_COUNT: f32 = 3.0;
 const NAV_CONTENT_GAP: f32 = 8.0;
 const NAV_COLLAPSE_THRESHOLD: f32 = 110.0;
-const NAV_MIN_MAIN_CONTENT_WIDTH: f32 = 600.0;
+const NAV_MIN_MAIN_CONTENT_WIDTH: f32 = 700.0;
+const NAV_MIN_MAIN_CONTENT_RATIO: f32 = 0.65;
+const NAV_MAX_NAVIGATION_RATIO: f32 = 0.28;
+const NAV_CENTRAL_PANEL_MARGIN: i8 = 12;
+const NAV_WINDOW_HORIZONTAL_MARGIN: f32 = NAV_CENTRAL_PANEL_MARGIN as f32 * 2.0;
 
 fn calculate_navigation_layout(
     available_width: f32,
@@ -91,10 +114,13 @@ fn calculate_navigation_layout(
             stored_widths[index].clamp(NAV_COLUMN_MIN_WIDTHS[index], NAV_COLUMN_MAX_WIDTHS[index])
         }
     });
-    let available_navigation_width = (available_width
-        - NAV_MIN_MAIN_CONTENT_WIDTH
-        - NAV_RESIZE_HANDLE_WIDTH * 3.0
-        - NAV_CONTENT_GAP)
+    let main_content_minimum =
+        (available_width * NAV_MIN_MAIN_CONTENT_RATIO).max(NAV_MIN_MAIN_CONTENT_WIDTH);
+    let navigation_overhead = NAV_RESIZE_HANDLE_WIDTH * NAV_RESIZE_HANDLE_COUNT + NAV_CONTENT_GAP;
+    let ratio_budget = (available_width + NAV_WINDOW_HORIZONTAL_MARGIN) * NAV_MAX_NAVIGATION_RATIO
+        - navigation_overhead;
+    let available_navigation_width = (available_width - main_content_minimum - navigation_overhead)
+        .min(ratio_budget)
         .max(0.0);
     let mut total_navigation_width: f32 = widths.iter().sum();
     for index in (0..3).rev() {
@@ -107,11 +133,8 @@ fn calculate_navigation_layout(
             widths[index] = NAV_RAIL_WIDTH;
         }
     }
-    let content_width = (available_width
-        - total_navigation_width
-        - NAV_RESIZE_HANDLE_WIDTH * 3.0
-        - NAV_CONTENT_GAP)
-        .max(NAV_MIN_MAIN_CONTENT_WIDTH);
+    let content_width =
+        (available_width - total_navigation_width - navigation_overhead).max(main_content_minimum);
     (widths, collapsed, content_width)
 }
 
@@ -370,6 +393,22 @@ enum NavAction {
 }
 
 impl NavAction {
+    fn subsection(self) -> NavSubsection {
+        match self {
+            Self::RefreshDashboard | Self::GatewayStatus => NavSubsection::Overview,
+            Self::ConnectionTest | Self::ChatTest => NavSubsection::ModelTesting,
+            Self::AddProvider | Self::SyncProviders | Self::FilterProviders => {
+                NavSubsection::Providers
+            }
+            Self::AddModel | Self::SyncModels | Self::FilterModels => NavSubsection::Models,
+            Self::NewRoute | Self::RouteTargets | Self::ValidateRoutes => NavSubsection::RouteRules,
+            Self::CreateKey => NavSubsection::ApiKeys,
+            Self::RecentRequests | Self::Usage => NavSubsection::LogsUsage,
+            Self::OpenPreferences => NavSubsection::Preferences,
+            Self::OpenConnection | Self::ToggleServe => NavSubsection::Connection,
+        }
+    }
+
     fn label(self, language: Language) -> &'static str {
         match self {
             Self::RefreshDashboard => translate(language, "Refresh dashboard"),
@@ -934,6 +973,7 @@ struct DesktopApp {
     section: AppSection,
     nav_column_widths: [f32; 3],
     nav_collapsed: [bool; 3],
+    nav_resize_drag_widths: [f32; 3],
     active_nav_group: NavGroup,
     active_nav_subsection: NavSubsection,
     active_nav_action: Option<NavAction>,
@@ -991,6 +1031,7 @@ impl DesktopApp {
             section: AppSection::Overview,
             nav_column_widths,
             nav_collapsed: settings.nav_collapsed,
+            nav_resize_drag_widths: nav_column_widths,
             active_nav_group: NavGroup::Workbench,
             active_nav_subsection: NavSubsection::Overview,
             active_nav_action: None,
@@ -1823,9 +1864,9 @@ impl DesktopApp {
                 ui.horizontal(|ui| {
                     if !collapsed {
                         let title = match index {
-                            0 => self.tr("Categories"),
-                            1 => self.tr("Sections"),
-                            _ => self.tr("Detailed actions"),
+                            0 => self.tr("Level 1"),
+                            1 => self.tr("Level 2"),
+                            _ => self.tr("Actions"),
                         };
                         ui.strong(
                             egui::RichText::new(title)
@@ -2036,7 +2077,7 @@ impl DesktopApp {
     ) -> egui::Response {
         ui.push_id(id, |ui| {
             let (rect, response) =
-                ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::click());
+                ui.allocate_exact_size(egui::vec2(42.0, 48.0), egui::Sense::click());
             let accent = icon_color(icon);
             let hovered = response.hovered();
             let focused = response.has_focus();
@@ -2098,23 +2139,25 @@ impl DesktopApp {
                 egui::Color32::from_rgb(47, 72, 101)
             },
         );
-        if response.dragged() {
-            let delta = ui.input(|input| input.pointer.delta().x);
-            let current = if collapsed {
+        if response.drag_started() {
+            self.nav_resize_drag_widths[index] = if collapsed {
                 NAV_RAIL_WIDTH
             } else {
                 self.nav_column_widths[index]
             };
-            let next = current + delta;
-            if next <= NAV_COLLAPSE_THRESHOLD {
-                self.nav_collapsed[index] = true;
-                self.nav_column_widths[index] = self.nav_column_widths[index]
-                    .max(NAV_COLUMN_MIN_WIDTHS[index])
-                    .min(NAV_COLUMN_MAX_WIDTHS[index]);
-            } else {
-                self.nav_collapsed[index] = false;
-                self.nav_column_widths[index] =
-                    next.clamp(NAV_COLUMN_MIN_WIDTHS[index], NAV_COLUMN_MAX_WIDTHS[index]);
+        }
+        if response.dragged() {
+            let delta = ui.input(|input| input.pointer.delta().x);
+            let (width, collapsed, drag_width) = navigation_resize_step(
+                self.nav_resize_drag_widths[index],
+                delta,
+                NAV_COLUMN_MIN_WIDTHS[index],
+                NAV_COLUMN_MAX_WIDTHS[index],
+            );
+            self.nav_resize_drag_widths[index] = drag_width;
+            self.nav_collapsed[index] = collapsed;
+            if !collapsed {
+                self.nav_column_widths[index] = width;
             }
         }
         response.on_hover_text(self.tr("Drag to resize this rail"));
@@ -2176,6 +2219,7 @@ impl DesktopApp {
     }
 
     fn execute_nav_action(&mut self, action: NavAction) {
+        self.select_nav_subsection(action.subsection());
         match action {
             NavAction::RefreshDashboard => {
                 self.select_section(AppSection::Overview);
@@ -2187,62 +2231,42 @@ impl DesktopApp {
                 self.refresh_status();
             }
             NavAction::ConnectionTest => {
-                self.select_nav_subsection(NavSubsection::ModelTesting);
                 self.playground.mode = ModelTestingMode::Connection;
             }
             NavAction::ChatTest => {
-                self.select_nav_subsection(NavSubsection::ModelTesting);
                 self.playground.mode = ModelTestingMode::Chat;
             }
             NavAction::AddProvider => {
-                self.select_nav_subsection(NavSubsection::Providers);
                 self.management.inspector = InspectorSelection::NewProvider;
             }
             NavAction::SyncProviders => {
-                self.select_nav_subsection(NavSubsection::Providers);
                 self.launch_admin_get(ApiOperation::LoadProviders, "/api/v1/providers");
                 self.launch_admin_get(ApiOperation::LoadModels, "/api/v1/models");
             }
             NavAction::AddModel => {
-                self.select_nav_subsection(NavSubsection::Models);
                 self.management.inspector = InspectorSelection::NewModel;
             }
             NavAction::SyncModels => {
-                self.select_nav_subsection(NavSubsection::Models);
                 self.launch_admin_get(ApiOperation::LoadModels, "/api/v1/models");
             }
-            NavAction::FilterProviders => {
-                self.select_nav_subsection(NavSubsection::Providers);
-            }
-            NavAction::FilterModels => {
-                self.select_nav_subsection(NavSubsection::Models);
-            }
+            NavAction::FilterProviders | NavAction::FilterModels => {}
             NavAction::NewRoute => {
-                self.select_nav_subsection(NavSubsection::RouteRules);
                 self.management.inspector = InspectorSelection::NewVirtualModel;
             }
-            NavAction::RouteTargets => {
-                self.select_nav_subsection(NavSubsection::RouteRules);
-            }
+            NavAction::RouteTargets => {}
             NavAction::ValidateRoutes => {
-                self.select_nav_subsection(NavSubsection::RouteRules);
                 self.validate_selected_routing();
             }
-            NavAction::CreateKey => {
-                self.select_nav_subsection(NavSubsection::ApiKeys);
-            }
+            NavAction::CreateKey => {}
             NavAction::RecentRequests | NavAction::Usage => {
-                self.select_nav_subsection(NavSubsection::LogsUsage);
                 self.dashboard_paused = false;
                 self.refresh_dashboard();
             }
             NavAction::OpenPreferences => {
-                self.select_nav_subsection(NavSubsection::Preferences);
                 self.show_settings = true;
                 self.show_connection = false;
             }
             NavAction::OpenConnection => {
-                self.select_nav_subsection(NavSubsection::Connection);
                 self.show_connection = true;
                 self.show_settings = false;
             }
@@ -2252,6 +2276,8 @@ impl DesktopApp {
                 } else {
                     self.start_server();
                 }
+                self.show_connection = true;
+                self.show_settings = false;
             }
         }
     }
@@ -5102,7 +5128,7 @@ impl eframe::App for DesktopApp {
                 });
             });
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(12)))
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(NAV_CENTRAL_PANEL_MARGIN)))
             .show(context, |ui| {
                 let available = ui.available_size();
                 let (navigation_widths, collapsed, content_width) = calculate_navigation_layout(
@@ -5566,7 +5592,6 @@ fn translate(language: Language, english: &'static str) -> &'static str {
         "Settings saved to" => "设置已保存至",
         "Workspaces" => "工作区",
         "Functions" => "功能",
-        "Actions" => "操作",
         "Dashboard refreshed." => "仪表盘已刷新。",
         "Workspace health, routing inventory and recent control-plane activity." => "工作区健康状态、路由资源和近期控制面活动。",
         "Pause refresh" => "暂停刷新",
@@ -5631,9 +5656,9 @@ fn translate(language: Language, english: &'static str) -> &'static str {
         "Logs and usage" => "日志与用量",
         "Gateway connection" => "网关连接",
         "Start or stop local serve" => "启动或停止本地服务",
-        "Categories" => "功能大类",
-        "Sections" => "功能小类",
-        "Detailed actions" => "详细功能",
+        "Level 1" => "一级",
+        "Level 2" => "二级",
+        "Actions" => "操作",
         "Expand this workspace category." => "展开或收起此功能大类。",
         "Expand or collapse this workspace category." => "展开或收起此功能大类。",
         "Expand or collapse this function group." => "展开或收起此功能小类。",
@@ -5669,7 +5694,12 @@ fn load_desktop_settings() -> (PathBuf, DesktopSettings, Option<String>) {
                 if stored_widths.iter().all(|width| *width == 0) {
                     settings.nav_column_widths = default_nav_column_widths();
                 } else {
-                    settings.nav_column_widths = stored_widths.map(|width| width.clamp(120, 250));
+                    settings.nav_column_widths = std::array::from_fn(|index| {
+                        stored_widths[index].clamp(
+                            NAV_COLUMN_MIN_WIDTHS[index] as u16,
+                            NAV_COLUMN_MAX_WIDTHS[index] as u16,
+                        )
+                    });
                 }
                 (path, settings, None)
             }
@@ -6973,7 +7003,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([840.0, 700.0]),
+            .with_min_inner_size([960.0, 700.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -6994,15 +7024,17 @@ fn main() -> eframe::Result<()> {
 mod tests {
     use super::{
         build_chat_request, build_connection_test_request, calculate_navigation_layout,
-        default_server_binary, egui, encode_path, font_definitions_with_cjk_fallback,
-        has_supported_font_signature, image_data_url, model_capabilities, model_connection,
-        model_owner, model_protocol, normalize_scale_percent, protocol_badge, provider_brand,
-        system_cjk_font_candidates, translate, validate_api_base_url, validate_host,
-        validate_route_graph, DesktopSettings, IconGlyph, ImagePayload, Language, ModelTestingMode,
-        NavAction, NavGroup, NavSubsection, PlaygroundProtocol, ANTHROPIC_LOGO, AWS_LOGO,
-        AZURE_LOGO, BEDROCK_LOGO, DEEPSEEK_LOGO, GOOGLE_GEMINI_LOGO, GROQ_LOGO, MISTRAL_LOGO,
-        NAV_COLUMN_MIN_WIDTHS, NAV_MIN_MAIN_CONTENT_WIDTH, NAV_RAIL_WIDTH, OLLAMA_LOGO,
-        OPENAI_LOGO, OPENROUTER_LOGO, QWEN_LOGO, UI_SCALE_PRESETS, ZHIPU_LOGO,
+        default_nav_column_widths, default_server_binary, egui, encode_path,
+        font_definitions_with_cjk_fallback, has_supported_font_signature, image_data_url,
+        model_capabilities, model_connection, model_owner, model_protocol, navigation_resize_step,
+        normalize_scale_percent, protocol_badge, provider_brand, system_cjk_font_candidates,
+        translate, validate_api_base_url, validate_host, validate_route_graph, DesktopSettings,
+        IconGlyph, ImagePayload, Language, ModelTestingMode, NavAction, NavGroup, NavSubsection,
+        PlaygroundProtocol, ANTHROPIC_LOGO, AWS_LOGO, AZURE_LOGO, BEDROCK_LOGO, DEEPSEEK_LOGO,
+        GOOGLE_GEMINI_LOGO, GROQ_LOGO, MISTRAL_LOGO, NAV_COLUMN_MAX_WIDTHS, NAV_COLUMN_MIN_WIDTHS,
+        NAV_CONTENT_GAP, NAV_MAX_NAVIGATION_RATIO, NAV_MIN_MAIN_CONTENT_WIDTH, NAV_RAIL_WIDTH,
+        NAV_RESIZE_HANDLE_COUNT, NAV_RESIZE_HANDLE_WIDTH, OLLAMA_LOGO, OPENAI_LOGO,
+        OPENROUTER_LOGO, QWEN_LOGO, UI_SCALE_PRESETS, ZHIPU_LOGO,
     };
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use serde_json::json;
@@ -7055,7 +7087,7 @@ mod tests {
         let settings = DesktopSettings::default();
         assert_eq!(settings.scale_percent, 100);
         assert!(settings.prefer_graphic_mode);
-        assert_eq!(settings.nav_column_widths, [184, 172, 192]);
+        assert_eq!(settings.nav_column_widths, [120, 120, 130]);
         assert_eq!(settings.nav_collapsed, [false; 3]);
         assert_eq!(UI_SCALE_PRESETS, [80, 90, 100, 110, 125, 150]);
         assert!(!settings.allow_remote);
@@ -7068,14 +7100,14 @@ mod tests {
     #[test]
     fn three_level_navigation_has_real_actions_and_persists_width() {
         let settings = DesktopSettings {
-            nav_column_widths: [240, 280, 320],
+            nav_column_widths: [160, 150, 170],
             nav_collapsed: [true, false, true],
             ..DesktopSettings::default()
         };
         let encoded = serde_json::to_string(&settings).expect("settings json");
         let decoded =
             serde_json::from_str::<DesktopSettings>(&encoded).expect("settings deserialize");
-        assert_eq!(decoded.nav_column_widths, [240, 280, 320]);
+        assert_eq!(decoded.nav_column_widths, [160, 150, 170]);
         assert_eq!(decoded.nav_collapsed, [true, false, true]);
         assert_eq!(NavGroup::ALL.len(), 6);
         assert!(NavGroup::ALL
@@ -7102,27 +7134,29 @@ mod tests {
 
     #[test]
     fn navigation_layout_applies_independent_widths_and_preserves_main_content() {
-        let widths = [184.0, 172.0, 192.0];
+        let widths = [120.0, 120.0, 130.0];
         let (navigation, collapsed, content) =
-            calculate_navigation_layout(1280.0, widths, [false; 3]);
+            calculate_navigation_layout(1440.0, widths, [false; 3]);
         assert_eq!(navigation, widths);
         assert_eq!(collapsed, [false; 3]);
         assert!(content >= NAV_MIN_MAIN_CONTENT_WIDTH);
+        assert!(content >= 1440.0 * 0.65);
 
         let (narrow_navigation, narrow_collapsed, narrow_content) =
             calculate_navigation_layout(1_080.0, widths, [false; 3]);
-        assert_eq!(narrow_navigation[2], NAV_RAIL_WIDTH);
-        assert!(narrow_collapsed[2]);
+        assert_eq!(narrow_navigation, [120.0, NAV_RAIL_WIDTH, NAV_RAIL_WIDTH]);
+        assert_eq!(narrow_collapsed, [false, true, true]);
         assert!(!narrow_collapsed[0]);
         assert!(narrow_content >= NAV_MIN_MAIN_CONTENT_WIDTH);
+        assert!(narrow_content >= 1_080.0 * 0.65);
     }
 
     #[test]
     fn navigation_collapse_changes_applied_width_and_has_priority() {
-        let widths = [184.0, 172.0, 192.0];
-        let (expanded, expanded_state, _) = calculate_navigation_layout(1280.0, widths, [false; 3]);
+        let widths = [120.0, 120.0, 130.0];
+        let (expanded, expanded_state, _) = calculate_navigation_layout(1440.0, widths, [false; 3]);
         let (collapsed, collapsed_state, _) =
-            calculate_navigation_layout(1280.0, widths, [false, false, true]);
+            calculate_navigation_layout(1440.0, widths, [false, false, true]);
         assert_eq!(expanded_state, [false; 3]);
         assert_eq!(collapsed_state, [false, false, true]);
         assert_eq!(expanded, widths);
@@ -7134,18 +7168,53 @@ mod tests {
     }
 
     #[test]
+    fn dragging_a_collapsed_rail_tracks_small_pointer_deltas_until_expanded() {
+        let (width, collapsed, drag_width) =
+            navigation_resize_step(NAV_RAIL_WIDTH, 30.0, 120.0, 170.0);
+        assert_eq!(width, NAV_RAIL_WIDTH);
+        assert!(collapsed);
+        assert_eq!(drag_width, 90.0);
+
+        let (width, collapsed, _) = navigation_resize_step(drag_width, 25.0, 120.0, 170.0);
+        assert_eq!(width, 120.0);
+        assert!(!collapsed);
+
+        let (width, collapsed, _) = navigation_resize_step(130.0, -30.0, 120.0, 170.0);
+        assert_eq!(width, NAV_RAIL_WIDTH);
+        assert!(collapsed);
+    }
+
+    #[test]
     fn navigation_minimum_widths_keep_expanded_labels_readable() {
-        assert_eq!(NAV_COLUMN_MIN_WIDTHS, [156.0, 148.0, 160.0]);
+        assert_eq!(NAV_COLUMN_MIN_WIDTHS, [120.0, 120.0, 130.0]);
+        assert_eq!(NAV_COLUMN_MAX_WIDTHS, [170.0, 160.0, 180.0]);
+        assert_eq!(NAV_RAIL_WIDTH, 60.0);
+        assert_eq!(NAV_MIN_MAIN_CONTENT_WIDTH, 700.0);
+        let default_total = default_nav_column_widths()
+            .iter()
+            .map(|width| f32::from(*width))
+            .sum::<f32>()
+            + NAV_RESIZE_HANDLE_WIDTH * NAV_RESIZE_HANDLE_COUNT
+            + NAV_CONTENT_GAP;
+        assert!(default_total <= 1440.0 * NAV_MAX_NAVIGATION_RATIO);
+
+        let (bounded_widths, _, _) =
+            calculate_navigation_layout(1_600.0, [170.0, 160.0, 180.0], [false; 3]);
+        let bounded_total = bounded_widths.iter().sum::<f32>()
+            + NAV_RESIZE_HANDLE_WIDTH * NAV_RESIZE_HANDLE_COUNT
+            + NAV_CONTENT_GAP;
+        assert!(bounded_total <= 1_600.0 * NAV_MAX_NAVIGATION_RATIO);
+
         let (widths, collapsed, _) =
-            calculate_navigation_layout(1280.0, [1.0, 1.0, 1.0], [false; 3]);
+            calculate_navigation_layout(1440.0, [1.0, 1.0, 1.0], [false; 3]);
         assert_eq!(collapsed, [false; 3]);
         assert_eq!(widths, NAV_COLUMN_MIN_WIDTHS);
 
         let (minimum_window_widths, minimum_window_collapsed, content) =
-            calculate_navigation_layout(816.0, [184.0, 172.0, 192.0], [false; 3]);
+            calculate_navigation_layout(936.0, [170.0, 160.0, 180.0], [false; 3]);
         assert_eq!(minimum_window_widths, [NAV_RAIL_WIDTH; 3]);
         assert_eq!(minimum_window_collapsed, [true; 3]);
-        assert_eq!(content, 604.0);
+        assert_eq!(content, 724.0);
     }
 
     #[test]
@@ -7177,8 +7246,26 @@ mod tests {
                 .filter(|group| group.subsections().contains(&subsection))
                 .count();
             assert_eq!(owners, 1, "{subsection:?} must have exactly one category");
-            assert!(!subsection.actions().is_empty());
+            for action in subsection.actions() {
+                assert_eq!(action.subsection(), subsection);
+            }
         }
+        assert_eq!(
+            NavAction::AddProvider.subsection().section(),
+            Some(super::AppSection::Providers)
+        );
+        assert_eq!(
+            NavAction::ChatTest.subsection().section(),
+            Some(super::AppSection::Playground)
+        );
+        assert_eq!(
+            NavAction::OpenPreferences.subsection(),
+            NavSubsection::Preferences
+        );
+        assert_eq!(
+            NavAction::OpenConnection.subsection(),
+            NavSubsection::Connection
+        );
         assert!(NavSubsection::Preferences
             .actions()
             .contains(&NavAction::OpenPreferences));
