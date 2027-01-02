@@ -4056,6 +4056,19 @@ async fn responses_api_maps_reasoning_and_function_call_metadata() {
     let body: Value = response.json().await.expect("responses reasoning json");
     assert_eq!(body["status"], "incomplete");
     assert_eq!(body["incomplete_details"]["reason"], "tool_calls");
+    assert_eq!(body["required_action"]["type"], "submit_tool_outputs");
+    assert_eq!(
+        body["required_action"]["tool_calls"][0]["id"],
+        "call_lookup"
+    );
+    assert_eq!(
+        body["required_action"]["tool_calls"][0]["function"]["name"],
+        "lookup"
+    );
+    assert_eq!(
+        body["required_action"]["tool_calls"][0]["function"]["arguments"],
+        "{\"key\":\"x\"}"
+    );
     assert_eq!(body["output_text"], "");
     assert_eq!(body["reasoning_summary"], "The lookup tool is needed.");
     assert_eq!(body["reasoning"]["effort"], "high");
@@ -4179,6 +4192,9 @@ async fn responses_api_streams_reasoning_and_function_call_events_in_order() {
     assert!(stream.contains("\"arguments\":\"{\\\"key\\\":\\\"y\\\"}\""));
     assert!(stream.contains("\"status\":\"incomplete\""));
     assert!(stream.contains("\"incomplete_details\":{\"reason\":\"tool_calls\"}"));
+    assert!(stream.contains("\"required_action\":{\"tool_calls\""));
+    assert!(stream.contains("\"type\":\"submit_tool_outputs\""));
+    assert!(stream.contains("\"id\":\"call_stream\""));
 
     harness.shutdown().await;
 }
@@ -4317,6 +4333,29 @@ async fn responses_api_rejects_unsupported_semantics_explicitly() {
         .as_str()
         .expect("error message")
         .contains("previous_response_id"));
+
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "input": "Hello",
+            "execute_tools": true
+        }))
+        .send()
+        .await
+        .expect("server-side tool execution request");
+    assert_eq!(response.status(), 400);
+    let error: Value = response
+        .json()
+        .await
+        .expect("server-side tool execution error");
+    assert_eq!(error["error"]["code"], "invalid_request");
+    assert_eq!(
+        error["error"]["message"],
+        "protocol conversion failed: 'execute_tools' is not supported; OpenResponsor does not execute tools server-side; submit 'function_call_output'"
+    );
+    assert_eq!(harness.mock.request_count(), 0);
 
     harness.shutdown().await;
 }

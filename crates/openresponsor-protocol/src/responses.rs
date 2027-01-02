@@ -593,6 +593,11 @@ pub fn responses_to_chat_request(responses: &Value) -> Result<Value, ConversionE
     let object = responses
         .as_object()
         .ok_or_else(|| conversion_error("request body must be an object"))?;
+    if object.contains_key("execute_tools") {
+        return Err(conversion_error(
+            "'execute_tools' is not supported; OpenResponsor does not execute tools server-side; submit 'function_call_output'",
+        ));
+    }
     let unsupported: Vec<&str> = object
         .keys()
         .filter_map(|key| (!SUPPORTED_FIELDS.contains(&key.as_str())).then_some(key.as_str()))
@@ -796,6 +801,36 @@ fn response_usage(usage: &TokenUsage) -> Value {
     })
 }
 
+fn required_action_from_output(output: &[Value]) -> Value {
+    let tool_calls: Vec<Value> = output
+        .iter()
+        .filter_map(|item| {
+            if item.get("type").and_then(Value::as_str) != Some("function_call") {
+                return None;
+            }
+            let call_id = item.get("call_id").and_then(Value::as_str)?;
+            let name = item.get("name").and_then(Value::as_str)?;
+            let arguments = item.get("arguments").and_then(Value::as_str)?;
+            Some(json!({
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": arguments,
+                },
+            }))
+        })
+        .collect();
+    if tool_calls.is_empty() {
+        Value::Null
+    } else {
+        json!({
+            "type": "submit_tool_outputs",
+            "tool_calls": tool_calls,
+        })
+    }
+}
+
 /// Convert a Chat Completions response into an OpenAI Responses envelope.
 pub fn chat_response_to_responses(
     chat: &Value,
@@ -914,6 +949,7 @@ pub fn chat_response_to_responses_with_request(
         }
     }
 
+    let required_action = required_action_from_output(&output);
     json!({
         "id": id,
         "object": "response",
@@ -929,6 +965,7 @@ pub fn chat_response_to_responses_with_request(
         } else {
             Value::String(reasoning_summary)
         },
+        "required_action": required_action,
         "parallel_tool_calls": chat
             .get("parallel_tool_calls")
             .and_then(Value::as_bool)
@@ -1223,6 +1260,7 @@ impl ResponsesStream {
             "output_text": "",
             "reasoning": response_reasoning_options(self.request.as_ref()),
             "reasoning_summary": null,
+            "required_action": null,
             "parallel_tool_calls": true,
             "usage": Value::Null,
         })
@@ -1588,6 +1626,20 @@ mod tests {
     }
 
     #[test]
+    fn rejects_server_side_tool_execution_request() {
+        let error = responses_to_chat_request(&json!({
+            "model": "gpt-4.1",
+            "input": "Run the tool",
+            "execute_tools": true
+        }))
+        .expect_err("server-side tool execution must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "protocol conversion failed: 'execute_tools' is not supported; OpenResponsor does not execute tools server-side; submit 'function_call_output'"
+        );
+    }
+
+    #[test]
     fn converts_image_parts_and_preserves_mixed_content_order() {
         let chat = responses_to_chat_request(&json!({
             "model": "gpt-4.1",
@@ -1818,6 +1870,19 @@ mod tests {
         assert_eq!(response["output"][1]["type"], "function_call");
         assert_eq!(response["output"][1]["call_id"], "call_lookup");
         assert_eq!(response["output"][1]["arguments"], "{\"key\":\"x\"}");
+        assert_eq!(response["required_action"]["type"], "submit_tool_outputs");
+        assert_eq!(
+            response["required_action"]["tool_calls"][0]["id"],
+            "call_lookup"
+        );
+        assert_eq!(
+            response["required_action"]["tool_calls"][0]["function"]["name"],
+            "lookup"
+        );
+        assert_eq!(
+            response["required_action"]["tool_calls"][0]["function"]["arguments"],
+            "{\"key\":\"x\"}"
+        );
         assert_eq!(
             response["usage"]["output_tokens_details"]["reasoning_tokens"],
             3
@@ -1888,6 +1953,12 @@ mod tests {
         assert!(output.contains("\"reasoning\":{\"effort\":\"low\",\"summary\":\"auto\"}"));
         assert!(output.contains("\"status\":\"incomplete\""));
         assert!(output.contains("\"incomplete_details\":{\"reason\":\"tool_calls\"}"));
+        assert!(
+            output.contains("\"required_action\":{\"tool_calls\""),
+            "stream output did not contain required_action: {output}"
+        );
+        assert!(output.contains("\"type\":\"submit_tool_outputs\""));
+        assert!(output.contains("\"id\":\"call_lookup\""));
     }
 
     #[test]
@@ -1912,6 +1983,7 @@ mod tests {
         );
         assert_eq!(response["object"], "response");
         assert_eq!(response["output"][0]["content"][0]["text"], "Hello");
+        assert_eq!(response["required_action"], Value::Null);
         assert_eq!(response["usage"]["total_tokens"], 8);
     }
 }
