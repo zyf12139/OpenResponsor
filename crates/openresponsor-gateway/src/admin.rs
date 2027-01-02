@@ -12,8 +12,8 @@ use openresponsor_app::{
 };
 use openresponsor_core::{
     json_exceeds_nesting_depth, new_id, now, sanitize_credential_error, ApiKey, AuditLog, AuthType,
-    Budget, Credential, ErrorClass, Provider, ProviderKind, RoutingConstraints, RoutingStrategy,
-    MAX_JSON_NESTING_DEPTH,
+    Budget, Credential, ErrorClass, ParameterPolicy, Provider, ProviderKind, RoutingConstraints,
+    RoutingStrategy, MAX_JSON_NESTING_DEPTH,
 };
 use openresponsor_provider::ProviderError;
 use openresponsor_store::RequestLogFilter;
@@ -179,6 +179,7 @@ fn key_view(key: &ApiKey) -> Value {
         "tpm_limit": key.tpm_limit,
         "concurrency_limit": key.concurrency_limit,
         "budget": key.budget,
+        "parameter_policy": key.parameter_policy,
         "expires_at": key.expires_at,
         "enabled": key.enabled,
         "last_used_at": key.last_used_at,
@@ -211,6 +212,21 @@ fn parse_constraints(body: &Value) -> Result<Option<RoutingConstraints>, ApiFail
         .validate()
         .map_err(|err| bad_request(format!("Invalid 'constraints': {err}")))?;
     Ok(Some(constraints))
+}
+
+fn parse_parameter_policy(body: &Value) -> Result<Option<ParameterPolicy>, ApiFailure> {
+    let Some(value) = body
+        .get("parameter_policy")
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(None);
+    };
+    let policy: ParameterPolicy = serde_json::from_value(value.clone())
+        .map_err(|err| bad_request(format!("Invalid 'parameter_policy': {err}")))?;
+    policy
+        .validate()
+        .map_err(|err| bad_request(format!("Invalid 'parameter_policy': {err}")))?;
+    Ok(Some(policy))
 }
 
 fn opt_string(body: &Value, key: &str) -> Option<String> {
@@ -1204,6 +1220,7 @@ pub(crate) async fn list_virtual_models(
             "strategy": virtual_model.strategy.as_str(),
             "enabled": virtual_model.enabled,
             "constraints": virtual_model.constraints,
+            "parameter_policy": virtual_model.parameter_policy,
             "metadata": virtual_model.metadata,
             "created_at": virtual_model.created_at,
             "updated_at": virtual_model.updated_at,
@@ -1242,6 +1259,10 @@ pub(crate) async fn create_virtual_model(
         Ok(value) => value.unwrap_or_default(),
         Err(failure) => return failure.into_response(),
     };
+    let parameter_policy = match parse_parameter_policy(&payload) {
+        Ok(value) => value.unwrap_or_default(),
+        Err(failure) => return failure.into_response(),
+    };
     match app
         .add_virtual_model(AddVirtualModelInput {
             name,
@@ -1249,6 +1270,7 @@ pub(crate) async fn create_virtual_model(
             description: opt_string(&payload, "description"),
             strategy,
             constraints,
+            parameter_policy,
         })
         .await
     {
@@ -1326,6 +1348,10 @@ pub(crate) async fn update_virtual_model(
         Ok(value) => value,
         Err(failure) => return failure.into_response(),
     };
+    let parameter_policy = match parse_parameter_policy(&payload) {
+        Ok(value) => value,
+        Err(failure) => return failure.into_response(),
+    };
     let app = app(&state);
     match app
         .update_virtual_model(UpdateVirtualModelInput {
@@ -1335,6 +1361,7 @@ pub(crate) async fn update_virtual_model(
             strategy,
             enabled,
             constraints,
+            parameter_policy,
         })
         .await
     {
@@ -1553,6 +1580,10 @@ pub(crate) async fn create_key(State(state): State<GatewayState>, request: Reque
             Err(err) => return bad_request(format!("invalid scopes: {err}")).into_response(),
         },
     };
+    let parameter_policy = match parse_parameter_policy(&payload) {
+        Ok(value) => value.unwrap_or_default(),
+        Err(failure) => return failure.into_response(),
+    };
     let input = CreateKeyInput {
         name,
         allowed_models,
@@ -1569,6 +1600,7 @@ pub(crate) async fn create_key(State(state): State<GatewayState>, request: Reque
             Err(failure) => return failure.into_response(),
         },
         budget,
+        parameter_policy,
         expires_at,
         scopes,
     };
@@ -1648,6 +1680,12 @@ pub(crate) async fn update_key(
     if let Some(value) = payload.get("budget") {
         key.budget = match parse_budget(Some(value)) {
             Ok(value) => value,
+            Err(failure) => return failure.into_response(),
+        };
+    }
+    if payload.get("parameter_policy").is_some() {
+        key.parameter_policy = match parse_parameter_policy(&payload) {
+            Ok(value) => value.unwrap_or_default(),
             Err(failure) => return failure.into_response(),
         };
     }

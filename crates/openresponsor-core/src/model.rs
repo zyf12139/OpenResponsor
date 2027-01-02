@@ -290,6 +290,55 @@ impl RoutingConstraints {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ParameterPolicy {
+    pub max_tokens: Option<u32>,
+    pub temperature_min: Option<f64>,
+    pub temperature_max: Option<f64>,
+    pub top_p_min: Option<f64>,
+    pub top_p_max: Option<f64>,
+}
+
+impl ParameterPolicy {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_tokens == Some(0) {
+            return Err("max_tokens must be greater than 0".to_string());
+        }
+        validate_parameter_range(
+            "temperature",
+            self.temperature_min,
+            self.temperature_max,
+            0.0,
+            2.0,
+        )?;
+        validate_parameter_range("top_p", self.top_p_min, self.top_p_max, 0.0, 1.0)?;
+        Ok(())
+    }
+}
+
+fn validate_parameter_range(
+    name: &str,
+    minimum: Option<f64>,
+    maximum: Option<f64>,
+    lower: f64,
+    upper: f64,
+) -> Result<(), String> {
+    for value in [minimum, maximum].into_iter().flatten() {
+        if !value.is_finite() || value < lower || value > upper {
+            return Err(format!(
+                "{name} policy values must be finite and between {lower} and {upper}"
+            ));
+        }
+    }
+    if let (Some(minimum), Some(maximum)) = (minimum, maximum) {
+        if minimum > maximum {
+            return Err(format!("{name}_min must not exceed {name}_max"));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VirtualModel {
     /// Public model name exposed to clients (e.g. `coding`).
@@ -300,6 +349,8 @@ pub struct VirtualModel {
     pub enabled: bool,
     #[serde(default)]
     pub constraints: RoutingConstraints,
+    #[serde(default)]
+    pub parameter_policy: ParameterPolicy,
     pub metadata: Value,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -415,6 +466,8 @@ pub struct ApiKey {
     pub concurrency_limit: Option<u32>,
     #[serde(default)]
     pub budget: Budget,
+    #[serde(default)]
+    pub parameter_policy: ParameterPolicy,
     pub expires_at: Option<DateTime<Utc>>,
     pub enabled: bool,
     pub last_used_at: Option<DateTime<Utc>>,
@@ -516,7 +569,7 @@ pub struct AuditLog {
 
 #[cfg(test)]
 mod tests {
-    use super::RoutingConstraints;
+    use super::{ParameterPolicy, RoutingConstraints};
 
     #[test]
     fn routing_constraints_validate_provider_names() {
@@ -546,5 +599,29 @@ mod tests {
         assert_eq!(constraints.min_context_window, None);
         assert_eq!(constraints.provider_allow, None);
         assert!(constraints.provider_deny.is_empty());
+    }
+
+    #[test]
+    fn parameter_policy_validates_ranges_and_defaults_to_unlimited() {
+        assert!(ParameterPolicy::default().validate().is_ok());
+        assert!(ParameterPolicy {
+            max_tokens: Some(0),
+            ..ParameterPolicy::default()
+        }
+        .validate()
+        .is_err());
+        assert!(ParameterPolicy {
+            temperature_min: Some(1.5),
+            temperature_max: Some(0.5),
+            ..ParameterPolicy::default()
+        }
+        .validate()
+        .is_err());
+        assert!(ParameterPolicy {
+            top_p_max: Some(1.1),
+            ..ParameterPolicy::default()
+        }
+        .validate()
+        .is_err());
     }
 }

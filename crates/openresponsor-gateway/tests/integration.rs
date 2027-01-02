@@ -4,8 +4,8 @@ use std::time::Duration;
 use openresponsor_config::BootstrapConfig;
 use openresponsor_core::{
     new_id, now, ApiKey, AuditLog, AuthType, Budget, Capabilities, Credential, Model, ModelSource,
-    Pricing, Provider, ProviderKind, ProviderSettings, RequestLog, RouteTarget, RoutingConstraints,
-    RoutingStrategy, UsageRecord, VirtualModel,
+    ParameterPolicy, Pricing, Provider, ProviderKind, ProviderSettings, RequestLog, RouteTarget,
+    RoutingConstraints, RoutingStrategy, UsageRecord, VirtualModel,
 };
 use openresponsor_gateway::{serve, GatewayState};
 use openresponsor_secrets::{generate_api_key, hash_secret, Vault};
@@ -385,6 +385,7 @@ impl Harness {
             strategy,
             enabled: true,
             constraints: RoutingConstraints::default(),
+            parameter_policy: ParameterPolicy::default(),
             metadata: json!({}),
             created_at: ts,
             updated_at: ts,
@@ -456,6 +457,7 @@ impl Harness {
             tpm_limit,
             concurrency_limit,
             budget,
+            parameter_policy: ParameterPolicy::default(),
             expires_at: None,
             enabled: true,
             last_used_at: None,
@@ -3100,6 +3102,99 @@ async fn routing_constraints_filter_targets_before_ordering() {
 }
 
 #[tokio::test]
+async fn parameter_policies_reject_excessive_request_parameters() {
+    let harness = Harness::start().await;
+    let (provider, _) = harness.seed_openai_provider(&["sk-good"], None).await;
+    harness
+        .add_virtual(
+            "policy-route",
+            RoutingStrategy::Failover,
+            &[("mock/mock-model", 1, 1)],
+        )
+        .await;
+
+    let mut virtual_model = harness
+        .store
+        .get_virtual_model("policy-route")
+        .await
+        .expect("get virtual model")
+        .expect("virtual model exists");
+    virtual_model.parameter_policy = ParameterPolicy {
+        max_tokens: Some(8),
+        temperature_min: Some(0.2),
+        temperature_max: Some(0.8),
+        top_p_min: Some(0.1),
+        top_p_max: Some(0.9),
+    };
+    harness
+        .store
+        .update_virtual_model(&virtual_model)
+        .await
+        .expect("update virtual parameter policy");
+
+    let (key, mut api_key) = harness.create_key(None).await;
+    api_key.parameter_policy.max_tokens = Some(12);
+    harness
+        .store
+        .update_api_key(&api_key)
+        .await
+        .expect("update key parameter policy");
+    let client = harness.client();
+
+    let response = post_chat(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": "policy-route",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 10
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+    let body: Value = response.json().await.expect("key policy error");
+    assert_eq!(body["error"]["code"], "parameter_policy_violation");
+    assert!(harness.mock.requests().is_empty());
+
+    let response = post_chat(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": "policy-route",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 4,
+            "temperature": 1.0
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+    let body: Value = response.json().await.expect("virtual policy error");
+    assert_eq!(body["error"]["code"], "parameter_policy_violation");
+    assert!(harness.mock.requests().is_empty());
+
+    let response = post_chat(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": "policy-route",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 4,
+            "temperature": 0.5,
+            "top_p": 0.5
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(harness.mock.requests().len(), 1);
+
+    let _ = provider;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn virtual_model_failover_across_protocols() {
     let harness = Harness::start().await;
     harness.seed_openai_provider(&["sk-openai"], None).await;
@@ -4241,6 +4336,11 @@ async fn admin_management_actions_cover_provider_model_routing_and_keys() {
                 "min_context_window": 8192,
                 "provider_allow": ["managed-mock"],
                 "provider_deny": ["legacy-provider"]
+            },
+            "parameter_policy": {
+                "max_tokens": 512,
+                "temperature_min": 0.1,
+                "temperature_max": 0.9
             }
         }))
         .send()
@@ -4274,6 +4374,7 @@ async fn admin_management_actions_cover_provider_model_routing_and_keys() {
         virtual_model["constraints"]["provider_allow"][0],
         "managed-mock"
     );
+    assert_eq!(virtual_model["parameter_policy"]["max_tokens"], 512);
 
     let response = client
         .post(format!(
@@ -4340,6 +4441,10 @@ async fn admin_management_actions_cover_provider_model_routing_and_keys() {
         bundle["route_targets"][0]["constraints"]["min_context_window"],
         16384
     );
+    assert_eq!(
+        bundle["virtual_models"][0]["parameter_policy"]["max_tokens"],
+        512
+    );
 
     let response = client
         .delete(format!(
@@ -4386,6 +4491,7 @@ async fn admin_management_actions_cover_provider_model_routing_and_keys() {
         .find(|item| item["id"] == "managed-route")
         .expect("restored managed route");
     assert_eq!(restored_route["constraints"]["min_context_window"], 8192);
+    assert_eq!(restored_route["parameter_policy"]["max_tokens"], 512);
     assert_eq!(
         restored_route["targets"][0]["constraints"]["min_context_window"],
         16384
@@ -4396,7 +4502,11 @@ async fn admin_management_actions_cover_provider_model_routing_and_keys() {
         .header("x-admin-token", admin)
         .json(&json!({
             "name": "managed-key",
-            "scopes": ["models", "chat"]
+            "scopes": ["models", "chat"],
+            "parameter_policy": {
+                "max_tokens": 256,
+                "top_p_max": 0.8
+            }
         }))
         .send()
         .await
@@ -4404,6 +4514,7 @@ async fn admin_management_actions_cover_provider_model_routing_and_keys() {
     assert_eq!(response.status(), 201);
     let key: Value = response.json().await.expect("managed key response");
     let key_id = key["key"]["id"].as_str().expect("managed key id");
+    assert_eq!(key["key"]["parameter_policy"]["max_tokens"], 256);
 
     let response = client
         .patch(format!("{}/api/v1/keys/{}", harness.base_url, key_id))
@@ -4418,6 +4529,10 @@ async fn admin_management_actions_cover_provider_model_routing_and_keys() {
                 "daily_cost_micros": 1000,
                 "monthly_cost_micros": 2000
             },
+            "parameter_policy": {
+                "max_tokens": 128,
+                "top_p_min": 0.2
+            },
             "expires_at": "2030-01-01T00:00:00Z",
             "enabled": false
         }))
@@ -4429,6 +4544,7 @@ async fn admin_management_actions_cover_provider_model_routing_and_keys() {
     assert_eq!(key["name"], "managed-key-updated");
     assert_eq!(key["rpm_limit"], 12);
     assert_eq!(key["budget"]["daily_cost_micros"], 1000);
+    assert_eq!(key["parameter_policy"]["max_tokens"], 128);
     assert_eq!(key["enabled"], false);
 
     let response = client

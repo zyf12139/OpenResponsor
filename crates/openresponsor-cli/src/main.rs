@@ -9,8 +9,8 @@ use openresponsor_app::{
 };
 use openresponsor_config::{LoadedConfig, LogFormat};
 use openresponsor_core::{
-    ApiKey, AuditLog, AuthType, Budget, Model, ProviderKind, RequestLog, RouteTarget,
-    RoutingConstraints, RoutingStrategy,
+    ApiKey, AuditLog, AuthType, Budget, Model, ParameterPolicy, ProviderKind, RequestLog,
+    RouteTarget, RoutingConstraints, RoutingStrategy,
 };
 use openresponsor_store::{RequestLogFilter, UsageBreakdownRow};
 use serde::Serialize;
@@ -303,6 +303,16 @@ enum VirtualModelCommand {
         /// Comma-separated provider names or ids denied by this route
         #[arg(long, value_delimiter = ',')]
         provider_deny: Vec<String>,
+        #[arg(long)]
+        max_tokens: Option<u32>,
+        #[arg(long)]
+        temperature_min: Option<f64>,
+        #[arg(long)]
+        temperature_max: Option<f64>,
+        #[arg(long)]
+        top_p_min: Option<f64>,
+        #[arg(long)]
+        top_p_max: Option<f64>,
     },
     /// Update virtual model metadata, status, strategy, or routing constraints
     Update {
@@ -322,6 +332,16 @@ enum VirtualModelCommand {
         provider_allow: Option<Vec<String>>,
         #[arg(long, value_delimiter = ',')]
         provider_deny: Option<Vec<String>>,
+        #[arg(long)]
+        max_tokens: Option<u32>,
+        #[arg(long)]
+        temperature_min: Option<f64>,
+        #[arg(long)]
+        temperature_max: Option<f64>,
+        #[arg(long)]
+        top_p_min: Option<f64>,
+        #[arg(long)]
+        top_p_max: Option<f64>,
     },
     /// List virtual models
     List,
@@ -404,6 +424,16 @@ enum KeyCommand {
         /// Comma-separated scopes (default: models,chat)
         #[arg(long, value_delimiter = ',')]
         scopes: Vec<String>,
+        #[arg(long)]
+        max_tokens: Option<u32>,
+        #[arg(long)]
+        temperature_min: Option<f64>,
+        #[arg(long)]
+        temperature_max: Option<f64>,
+        #[arg(long)]
+        top_p_min: Option<f64>,
+        #[arg(long)]
+        top_p_max: Option<f64>,
     },
     /// List client API keys (without plaintext secrets)
     List,
@@ -443,6 +473,16 @@ enum KeyCommand {
         clear_expires_at: bool,
         #[arg(long)]
         enabled: Option<bool>,
+        #[arg(long)]
+        max_tokens: Option<String>,
+        #[arg(long)]
+        temperature_min: Option<String>,
+        #[arg(long)]
+        temperature_max: Option<String>,
+        #[arg(long)]
+        top_p_min: Option<String>,
+        #[arg(long)]
+        top_p_max: Option<String>,
     },
     /// Revoke an API key by id or prefix
     Revoke { id_or_prefix: String },
@@ -1131,6 +1171,11 @@ async fn cmd_virtual_model(
             min_context_window,
             provider_allow,
             provider_deny,
+            max_tokens,
+            temperature_min,
+            temperature_max,
+            top_p_min,
+            top_p_max,
         } => {
             let strategy = strategy
                 .parse::<RoutingStrategy>()
@@ -1145,6 +1190,13 @@ async fn cmd_virtual_model(
                         min_context_window,
                         provider_allow: (!provider_allow.is_empty()).then_some(provider_allow),
                         provider_deny,
+                    },
+                    parameter_policy: ParameterPolicy {
+                        max_tokens,
+                        temperature_min,
+                        temperature_max,
+                        top_p_min,
+                        top_p_max,
                     },
                 })
                 .await?;
@@ -1166,6 +1218,11 @@ async fn cmd_virtual_model(
             min_context_window,
             provider_allow,
             provider_deny,
+            max_tokens,
+            temperature_min,
+            temperature_max,
+            top_p_min,
+            top_p_max,
         } => {
             let strategy = strategy
                 .map(|value| {
@@ -1182,6 +1239,18 @@ async fn cmd_virtual_model(
                 provider_allow,
                 provider_deny: provider_deny.unwrap_or_default(),
             });
+            let parameter_policy = (max_tokens.is_some()
+                || temperature_min.is_some()
+                || temperature_max.is_some()
+                || top_p_min.is_some()
+                || top_p_max.is_some())
+            .then_some(ParameterPolicy {
+                max_tokens,
+                temperature_min,
+                temperature_max,
+                top_p_min,
+                top_p_max,
+            });
             let virtual_model = app
                 .update_virtual_model(UpdateVirtualModelInput {
                     name,
@@ -1190,6 +1259,7 @@ async fn cmd_virtual_model(
                     strategy,
                     enabled,
                     constraints,
+                    parameter_policy,
                 })
                 .await?;
             if json {
@@ -1345,6 +1415,11 @@ async fn cmd_key(loaded: LoadedConfig, command: KeyCommand, json: bool) -> Resul
             monthly_budget,
             expires_at,
             scopes,
+            max_tokens,
+            temperature_min,
+            temperature_max,
+            top_p_min,
+            top_p_max,
         } => {
             let budget = Budget {
                 daily_cost_micros: daily_budget
@@ -1367,6 +1442,13 @@ async fn cmd_key(loaded: LoadedConfig, command: KeyCommand, json: bool) -> Resul
                     tpm_limit,
                     concurrency_limit,
                     budget,
+                    parameter_policy: ParameterPolicy {
+                        max_tokens,
+                        temperature_min,
+                        temperature_max,
+                        top_p_min,
+                        top_p_max,
+                    },
                     expires_at,
                     scopes: if scopes.is_empty() {
                         None
@@ -1418,6 +1500,11 @@ async fn cmd_key(loaded: LoadedConfig, command: KeyCommand, json: bool) -> Resul
             expires_at,
             clear_expires_at,
             enabled,
+            max_tokens,
+            temperature_min,
+            temperature_max,
+            top_p_min,
+            top_p_max,
         } => {
             let mut key = app.get_key(&id).await?;
             if let Some(name) = name {
@@ -1459,6 +1546,23 @@ async fn cmd_key(loaded: LoadedConfig, command: KeyCommand, json: bool) -> Resul
             }
             if let Some(value) = enabled {
                 key.enabled = value;
+            }
+            if let Some(value) = max_tokens {
+                key.parameter_policy.max_tokens = parse_limit_arg::<u32>(&value, "--max-tokens")?;
+            }
+            if let Some(value) = temperature_min {
+                key.parameter_policy.temperature_min =
+                    parse_limit_arg::<f64>(&value, "--temperature-min")?;
+            }
+            if let Some(value) = temperature_max {
+                key.parameter_policy.temperature_max =
+                    parse_limit_arg::<f64>(&value, "--temperature-max")?;
+            }
+            if let Some(value) = top_p_min {
+                key.parameter_policy.top_p_min = parse_limit_arg::<f64>(&value, "--top-p-min")?;
+            }
+            if let Some(value) = top_p_max {
+                key.parameter_policy.top_p_max = parse_limit_arg::<f64>(&value, "--top-p-max")?;
             }
             let updated = app.update_key(&key).await?;
             if json {

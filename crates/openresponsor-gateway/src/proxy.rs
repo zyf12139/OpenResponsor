@@ -8,8 +8,9 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::Response;
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 use openresponsor_core::{
-    json_exceeds_nesting_depth, new_id, now, AuthType, Credential, ErrorClass, Model, Provider,
-    RequestLog, RouteTarget, RoutingConstraints, TokenUsage, UsageRecord, MAX_JSON_NESTING_DEPTH,
+    json_exceeds_nesting_depth, new_id, now, AuthType, Credential, ErrorClass, Model,
+    ParameterPolicy, Provider, RequestLog, RouteTarget, RoutingConstraints, TokenUsage,
+    UsageRecord, MAX_JSON_NESTING_DEPTH,
 };
 use openresponsor_protocol::{
     anthropic, audio, convert, embeddings, images, openai, speech, AnthropicPassthroughTracker,
@@ -542,13 +543,85 @@ fn route_constraint_violation(
     None
 }
 
+fn parameter_policy_violation(policy: &ParameterPolicy, raw: &Value) -> Option<String> {
+    if let Some(maximum) = policy.max_tokens {
+        for field in ["max_tokens", "max_completion_tokens", "max_output_tokens"] {
+            if let Some(value) = raw.get(field).and_then(Value::as_u64) {
+                if value > u64::from(maximum) {
+                    return Some(format!("{field} must be at most {maximum} tokens"));
+                }
+            }
+        }
+    }
+    if let Some(value) = raw.get("temperature").and_then(Value::as_f64) {
+        if policy
+            .temperature_min
+            .is_some_and(|minimum| value < minimum)
+        {
+            return Some(format!(
+                "temperature must be at least {}",
+                policy.temperature_min.unwrap_or_default()
+            ));
+        }
+        if policy
+            .temperature_max
+            .is_some_and(|maximum| value > maximum)
+        {
+            return Some(format!(
+                "temperature must be at most {}",
+                policy.temperature_max.unwrap_or_default()
+            ));
+        }
+    }
+    if let Some(value) = raw.get("top_p").and_then(Value::as_f64) {
+        if policy.top_p_min.is_some_and(|minimum| value < minimum) {
+            return Some(format!(
+                "top_p must be at least {}",
+                policy.top_p_min.unwrap_or_default()
+            ));
+        }
+        if policy.top_p_max.is_some_and(|maximum| value > maximum) {
+            return Some(format!(
+                "top_p must be at most {}",
+                policy.top_p_max.unwrap_or_default()
+            ));
+        }
+    }
+    None
+}
+
+fn parameter_policy_failure(
+    protocol: IngressProtocol,
+    scope: &str,
+    policy: &ParameterPolicy,
+    raw: &Value,
+) -> Option<ApiFailure> {
+    parameter_policy_violation(policy, raw).map(|violation| {
+        ApiFailure::custom(
+            protocol,
+            400,
+            "invalid_request_error",
+            "parameter_policy_violation",
+            format!("{scope} parameter policy violation: {violation}."),
+        )
+    })
+}
+
 async fn resolve_candidates(
     state: &GatewayState,
     protocol: IngressProtocol,
     requested: &str,
     requirements: &Requirements,
     auth: &AuthContext,
+    raw: &Value,
 ) -> Result<Resolution, ApiFailure> {
+    if let Some(api_key) = &auth.api_key {
+        if let Some(failure) =
+            parameter_policy_failure(protocol, "API key", &api_key.parameter_policy, raw)
+        {
+            return Err(failure);
+        }
+    }
     if let Some(virtual_model) = state
         .inner
         .store
@@ -559,6 +632,14 @@ async fn resolve_candidates(
             ApiFailure::internal(protocol, "Failed to load the requested model.")
         })?
     {
+        if let Some(failure) = parameter_policy_failure(
+            protocol,
+            "Virtual model",
+            &virtual_model.parameter_policy,
+            raw,
+        ) {
+            return Err(failure);
+        }
         if !virtual_model.enabled {
             return Err(ApiFailure::from_class(
                 protocol,
@@ -1568,11 +1649,19 @@ async fn handle_image_multipart(
             ..Requirements::default()
         },
     };
-    let resolution =
-        match resolve_candidates(&state, protocol, &requested_model, &requirements, &auth).await {
-            Ok(resolution) => resolution,
-            Err(failure) => return image_multipart_failure(&state, &ctx, failure).await,
-        };
+    let resolution = match resolve_candidates(
+        &state,
+        protocol,
+        &requested_model,
+        &requirements,
+        &auth,
+        &validated,
+    )
+    .await
+    {
+        Ok(resolution) => resolution,
+        Err(failure) => return image_multipart_failure(&state, &ctx, failure).await,
+    };
     let total_candidates = resolution.candidates.len();
     let mut total_attempts = 0usize;
     let mut last_failure: Option<(ErrorClass, String, Option<i32>)> = None;
@@ -2477,22 +2566,30 @@ async fn handle_proxy(
     };
 
     let requirements = detect_requirements(&body_json);
-    let resolution =
-        match resolve_candidates(&state, protocol, &requested_model, &requirements, &auth).await {
-            Ok(resolution) => resolution,
-            Err(failure) => {
-                record_failure(
-                    &state,
-                    &ctx,
-                    failure.status,
-                    failure.class,
-                    &failure.error_code,
-                    None,
-                )
-                .await;
-                return failure.into_response();
-            }
-        };
+    let resolution = match resolve_candidates(
+        &state,
+        protocol,
+        &requested_model,
+        &requirements,
+        &auth,
+        &request_json,
+    )
+    .await
+    {
+        Ok(resolution) => resolution,
+        Err(failure) => {
+            record_failure(
+                &state,
+                &ctx,
+                failure.status,
+                failure.class,
+                &failure.error_code,
+                None,
+            )
+            .await;
+            return failure.into_response();
+        }
+    };
 
     let total_candidates = resolution.candidates.len();
     let mut total_attempts = 0usize;
@@ -3387,22 +3484,30 @@ async fn handle_embeddings(state: GatewayState, request: Request) -> Response {
         embeddings: true,
         ..Requirements::default()
     };
-    let resolution =
-        match resolve_candidates(&state, protocol, &requested_model, &requirements, &auth).await {
-            Ok(resolution) => resolution,
-            Err(failure) => {
-                record_failure(
-                    &state,
-                    &ctx,
-                    failure.status,
-                    failure.class,
-                    &failure.error_code,
-                    None,
-                )
-                .await;
-                return failure.into_response();
-            }
-        };
+    let resolution = match resolve_candidates(
+        &state,
+        protocol,
+        &requested_model,
+        &requirements,
+        &auth,
+        &request_json,
+    )
+    .await
+    {
+        Ok(resolution) => resolution,
+        Err(failure) => {
+            record_failure(
+                &state,
+                &ctx,
+                failure.status,
+                failure.class,
+                &failure.error_code,
+                None,
+            )
+            .await;
+            return failure.into_response();
+        }
+    };
 
     let total_candidates = resolution.candidates.len();
     let mut total_attempts = 0usize;
@@ -4011,22 +4116,30 @@ async fn handle_images(state: GatewayState, request: Request) -> Response {
         images: true,
         ..Requirements::default()
     };
-    let resolution =
-        match resolve_candidates(&state, protocol, &requested_model, &requirements, &auth).await {
-            Ok(resolution) => resolution,
-            Err(failure) => {
-                record_failure(
-                    &state,
-                    &ctx,
-                    failure.status,
-                    failure.class,
-                    &failure.error_code,
-                    None,
-                )
-                .await;
-                return failure.into_response();
-            }
-        };
+    let resolution = match resolve_candidates(
+        &state,
+        protocol,
+        &requested_model,
+        &requirements,
+        &auth,
+        &validated,
+    )
+    .await
+    {
+        Ok(resolution) => resolution,
+        Err(failure) => {
+            record_failure(
+                &state,
+                &ctx,
+                failure.status,
+                failure.class,
+                &failure.error_code,
+                None,
+            )
+            .await;
+            return failure.into_response();
+        }
+    };
 
     let total_candidates = resolution.candidates.len();
     let mut total_attempts = 0usize;
@@ -4862,11 +4975,19 @@ async fn handle_audio_transcriptions(state: GatewayState, request: Request) -> R
         audio: true,
         ..Requirements::default()
     };
-    let resolution =
-        match resolve_candidates(&state, protocol, &requested_model, &requirements, &auth).await {
-            Ok(resolution) => resolution,
-            Err(failure) => return audio_failure(&state, &ctx, failure).await,
-        };
+    let resolution = match resolve_candidates(
+        &state,
+        protocol,
+        &requested_model,
+        &requirements,
+        &auth,
+        &validated,
+    )
+    .await
+    {
+        Ok(resolution) => resolution,
+        Err(failure) => return audio_failure(&state, &ctx, failure).await,
+    };
 
     let total_candidates = resolution.candidates.len();
     let mut total_attempts = 0usize;
@@ -5418,11 +5539,19 @@ async fn handle_audio_speech(state: GatewayState, request: Request) -> Response 
         audio: true,
         ..Requirements::default()
     };
-    let resolution =
-        match resolve_candidates(&state, protocol, &requested_model, &requirements, &auth).await {
-            Ok(resolution) => resolution,
-            Err(failure) => return audio_failure(&state, &ctx, failure).await,
-        };
+    let resolution = match resolve_candidates(
+        &state,
+        protocol,
+        &requested_model,
+        &requirements,
+        &auth,
+        &validated,
+    )
+    .await
+    {
+        Ok(resolution) => resolution,
+        Err(failure) => return audio_failure(&state, &ctx, failure).await,
+    };
 
     let total_candidates = resolution.candidates.len();
     let mut total_attempts = 0usize;

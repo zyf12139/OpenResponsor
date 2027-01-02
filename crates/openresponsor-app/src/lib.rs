@@ -5,9 +5,9 @@ use chrono::{DateTime, Utc};
 use openresponsor_config::{BootstrapConfig, ConfigError, LoadedConfig};
 use openresponsor_core::{
     find_model_preset, new_id, now, ApiKey, AuditLog, AuthType, Budget, Capabilities, Credential,
-    MasterKeySource, Model, ModelPreset, ModelSource, Pricing, Provider, ProviderKind,
-    ProviderSettings, RequestLog, RouteTarget, RoutingConstraints, RoutingStrategy, UsageSummary,
-    VirtualModel, MODEL_CATALOG_VERSION,
+    MasterKeySource, Model, ModelPreset, ModelSource, ParameterPolicy, Pricing, Provider,
+    ProviderKind, ProviderSettings, RequestLog, RouteTarget, RoutingConstraints, RoutingStrategy,
+    UsageSummary, VirtualModel, MODEL_CATALOG_VERSION,
 };
 use openresponsor_provider::{ProviderClient, ProviderError, UpstreamTimeouts};
 use openresponsor_secrets::{
@@ -920,6 +920,10 @@ impl App {
                     .collect::<Vec<_>>()
             })
             .filter(|models| !models.is_empty());
+        input
+            .parameter_policy
+            .validate()
+            .map_err(AppError::InvalidInput)?;
         let key = ApiKey {
             id: new_id(),
             name,
@@ -931,6 +935,7 @@ impl App {
             tpm_limit: input.tpm_limit,
             concurrency_limit: input.concurrency_limit,
             budget: input.budget,
+            parameter_policy: input.parameter_policy,
             expires_at: input.expires_at,
             enabled: true,
             last_used_at: None,
@@ -957,6 +962,9 @@ impl App {
 
     /// Persist an already-merged API key update.
     pub async fn update_key(&self, key: &ApiKey) -> Result<ApiKey, AppError> {
+        key.parameter_policy
+            .validate()
+            .map_err(AppError::InvalidInput)?;
         if !self.store.update_api_key(key).await? {
             return Err(AppError::NotFound(format!("API key '{}'", key.id)));
         }
@@ -1099,6 +1107,7 @@ impl App {
                     "strategy": virtual_model.strategy.as_str(),
                     "enabled": virtual_model.enabled,
                     "constraints": virtual_model.constraints,
+                    "parameter_policy": virtual_model.parameter_policy,
                     "metadata": virtual_model.metadata,
                 })
             })
@@ -1132,6 +1141,7 @@ impl App {
                     "tpm_limit": key.tpm_limit,
                     "concurrency_limit": key.concurrency_limit,
                     "budget": key.budget,
+                    "parameter_policy": key.parameter_policy,
                     "expires_at": key.expires_at,
                     "enabled": key.enabled,
                 });
@@ -1390,6 +1400,11 @@ impl App {
                 .unwrap_or(RoutingStrategy::Failover);
             let constraints = parse_policy_value::<RoutingConstraints>(&entry, "constraints")?;
             constraints.validate().map_err(AppError::InvalidInput)?;
+            let parameter_policy =
+                parse_policy_value::<ParameterPolicy>(&entry, "parameter_policy")?;
+            parameter_policy
+                .validate()
+                .map_err(AppError::InvalidInput)?;
             match self
                 .add_virtual_model(AddVirtualModelInput {
                     name: name.to_string(),
@@ -1403,6 +1418,7 @@ impl App {
                         .map(ToString::to_string),
                     strategy,
                     constraints,
+                    parameter_policy,
                 })
                 .await
             {
@@ -1514,6 +1530,11 @@ impl App {
                     AppError::InvalidInput(format!("invalid budget for API key '{name}': {err}"))
                 })?
                 .unwrap_or_default();
+            let parameter_policy =
+                parse_policy_value::<ParameterPolicy>(&entry, "parameter_policy")?;
+            parameter_policy
+                .validate()
+                .map_err(AppError::InvalidInput)?;
             let expires_at = entry
                 .get("expires_at")
                 .cloned()
@@ -1547,6 +1568,7 @@ impl App {
                     .and_then(Value::as_u64)
                     .map(|value| value as u32),
                 budget,
+                parameter_policy,
                 expires_at,
                 enabled: entry
                     .get("enabled")
@@ -1587,6 +1609,10 @@ impl App {
             .constraints
             .validate()
             .map_err(AppError::InvalidInput)?;
+        input
+            .parameter_policy
+            .validate()
+            .map_err(AppError::InvalidInput)?;
         let ts = now();
         let virtual_model = VirtualModel {
             id: name.clone(),
@@ -1595,6 +1621,7 @@ impl App {
             strategy: input.strategy,
             enabled: true,
             constraints: input.constraints,
+            parameter_policy: input.parameter_policy,
             metadata: Value::Object(Default::default()),
             created_at: ts,
             updated_at: ts,
@@ -1641,6 +1668,12 @@ impl App {
         if let Some(constraints) = input.constraints {
             constraints.validate().map_err(AppError::InvalidInput)?;
             virtual_model.constraints = constraints;
+        }
+        if let Some(parameter_policy) = input.parameter_policy {
+            parameter_policy
+                .validate()
+                .map_err(AppError::InvalidInput)?;
+            virtual_model.parameter_policy = parameter_policy;
         }
         if !self.store.update_virtual_model(&virtual_model).await? {
             return Err(AppError::NotFound(format!(
@@ -1945,6 +1978,7 @@ pub struct CreateKeyInput {
     pub tpm_limit: Option<u64>,
     pub concurrency_limit: Option<u32>,
     pub budget: Budget,
+    pub parameter_policy: ParameterPolicy,
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub scopes: Option<Vec<String>>,
 }
@@ -1973,6 +2007,7 @@ pub struct AddVirtualModelInput {
     pub description: Option<String>,
     pub strategy: RoutingStrategy,
     pub constraints: RoutingConstraints,
+    pub parameter_policy: ParameterPolicy,
 }
 
 pub struct UpdateVirtualModelInput {
@@ -1982,6 +2017,7 @@ pub struct UpdateVirtualModelInput {
     pub strategy: Option<RoutingStrategy>,
     pub enabled: Option<bool>,
     pub constraints: Option<RoutingConstraints>,
+    pub parameter_policy: Option<ParameterPolicy>,
 }
 
 pub struct AddRouteTargetInput {
@@ -2268,6 +2304,7 @@ mod tests {
                 tpm_limit: None,
                 concurrency_limit: None,
                 budget: Budget::default(),
+                parameter_policy: ParameterPolicy::default(),
                 expires_at: None,
                 scopes: None,
             })
@@ -2588,6 +2625,7 @@ mod tests {
                 description: None,
                 strategy: RoutingStrategy::Failover,
                 constraints: RoutingConstraints::default(),
+                parameter_policy: ParameterPolicy::default(),
             })
             .await
             .expect("add virtual");
@@ -2606,6 +2644,7 @@ mod tests {
                     provider_allow: Some(vec!["anthropic-main".to_string()]),
                     provider_deny: vec![],
                 }),
+                parameter_policy: None,
             })
             .await
             .expect("update virtual constraints");
@@ -2618,6 +2657,7 @@ mod tests {
                 description: None,
                 strategy: RoutingStrategy::Failover,
                 constraints: RoutingConstraints::default(),
+                parameter_policy: ParameterPolicy::default(),
             })
             .await;
         assert!(matches!(duplicate, Err(AppError::AlreadyExists(_))));
@@ -2629,6 +2669,7 @@ mod tests {
                 description: None,
                 strategy: RoutingStrategy::Failover,
                 constraints: RoutingConstraints::default(),
+                parameter_policy: ParameterPolicy::default(),
             })
             .await;
         assert!(matches!(invalid, Err(AppError::InvalidInput(_))));

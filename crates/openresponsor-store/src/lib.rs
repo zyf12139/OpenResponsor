@@ -581,10 +581,11 @@ impl Store {
     pub async fn insert_virtual_model(&self, model: &VirtualModel) -> Result<(), StoreError> {
         let metadata_json = serde_json::to_string(&model.metadata)?;
         let constraints_json = serde_json::to_string(&model.constraints)?;
+        let parameter_policy_json = serde_json::to_string(&model.parameter_policy)?;
         sqlx::query(
             "INSERT INTO virtual_models
-             (id, display_name, description, strategy, enabled, constraints_json, metadata_json, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             (id, display_name, description, strategy, enabled, constraints_json, parameter_policy_json, metadata_json, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&model.id)
         .bind(&model.display_name)
@@ -592,6 +593,7 @@ impl Store {
         .bind(model.strategy.as_str())
         .bind(model.enabled)
         .bind(constraints_json)
+        .bind(parameter_policy_json)
         .bind(metadata_json)
         .bind(model.created_at)
         .bind(model.updated_at)
@@ -602,7 +604,7 @@ impl Store {
 
     pub async fn list_virtual_models(&self) -> Result<Vec<VirtualModel>, StoreError> {
         let rows = sqlx::query_as::<_, VirtualModelRow>(
-            "SELECT id, display_name, description, strategy, enabled, constraints_json, metadata_json, created_at, updated_at
+            "SELECT id, display_name, description, strategy, enabled, constraints_json, parameter_policy_json, metadata_json, created_at, updated_at
              FROM virtual_models ORDER BY id",
         )
         .fetch_all(&self.pool)
@@ -612,7 +614,7 @@ impl Store {
 
     pub async fn get_virtual_model(&self, id: &str) -> Result<Option<VirtualModel>, StoreError> {
         let row = sqlx::query_as::<_, VirtualModelRow>(
-            "SELECT id, display_name, description, strategy, enabled, constraints_json, metadata_json, created_at, updated_at
+            "SELECT id, display_name, description, strategy, enabled, constraints_json, parameter_policy_json, metadata_json, created_at, updated_at
              FROM virtual_models WHERE id = ?",
         )
         .bind(id)
@@ -632,9 +634,10 @@ impl Store {
     pub async fn update_virtual_model(&self, model: &VirtualModel) -> Result<bool, StoreError> {
         let metadata_json = serde_json::to_string(&model.metadata)?;
         let constraints_json = serde_json::to_string(&model.constraints)?;
+        let parameter_policy_json = serde_json::to_string(&model.parameter_policy)?;
         let result = sqlx::query(
             "UPDATE virtual_models
-             SET display_name = ?, description = ?, strategy = ?, enabled = ?, constraints_json = ?, metadata_json = ?, updated_at = ?
+             SET display_name = ?, description = ?, strategy = ?, enabled = ?, constraints_json = ?, parameter_policy_json = ?, metadata_json = ?, updated_at = ?
              WHERE id = ?",
         )
         .bind(&model.display_name)
@@ -642,6 +645,7 @@ impl Store {
         .bind(model.strategy.as_str())
         .bind(model.enabled)
         .bind(constraints_json)
+        .bind(parameter_policy_json)
         .bind(metadata_json)
         .bind(now())
         .bind(&model.id)
@@ -789,10 +793,11 @@ impl Store {
             .map(serde_json::to_string)
             .transpose()?;
         let budget_json = serde_json::to_string(&key.budget)?;
+        let parameter_policy_json = serde_json::to_string(&key.parameter_policy)?;
         sqlx::query(
             "INSERT INTO api_keys
-             (id, name, key_prefix, key_hash, scopes_json, allowed_models_json, rpm_limit, tpm_limit, concurrency_limit, budget_json, expires_at, enabled, last_used_at, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             (id, name, key_prefix, key_hash, scopes_json, allowed_models_json, rpm_limit, tpm_limit, concurrency_limit, budget_json, parameter_policy_json, expires_at, enabled, last_used_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&key.id)
         .bind(&key.name)
@@ -804,6 +809,7 @@ impl Store {
         .bind(key.tpm_limit.map(|v| v as i64))
         .bind(key.concurrency_limit.map(|v| v as i64))
         .bind(budget_json)
+        .bind(parameter_policy_json)
         .bind(key.expires_at)
         .bind(key.enabled)
         .bind(key.last_used_at)
@@ -816,7 +822,7 @@ impl Store {
 
     pub async fn find_api_key_by_hash(&self, hash: &str) -> Result<Option<ApiKey>, StoreError> {
         let row = sqlx::query_as::<_, ApiKeyRow>(
-            "SELECT id, name, key_prefix, key_hash, scopes_json, allowed_models_json, rpm_limit, tpm_limit, concurrency_limit, budget_json, expires_at, enabled, last_used_at, created_at, updated_at
+            "SELECT id, name, key_prefix, key_hash, scopes_json, allowed_models_json, rpm_limit, tpm_limit, concurrency_limit, budget_json, parameter_policy_json, expires_at, enabled, last_used_at, created_at, updated_at
              FROM api_keys WHERE key_hash = ?",
         )
         .bind(hash)
@@ -827,7 +833,7 @@ impl Store {
 
     pub async fn get_api_key(&self, id: &str) -> Result<Option<ApiKey>, StoreError> {
         let row = sqlx::query_as::<_, ApiKeyRow>(
-            "SELECT id, name, key_prefix, key_hash, scopes_json, allowed_models_json, rpm_limit, tpm_limit, concurrency_limit, budget_json, expires_at, enabled, last_used_at, created_at, updated_at
+            "SELECT id, name, key_prefix, key_hash, scopes_json, allowed_models_json, rpm_limit, tpm_limit, concurrency_limit, budget_json, parameter_policy_json, expires_at, enabled, last_used_at, created_at, updated_at
              FROM api_keys WHERE id = ?",
         )
         .bind(id)
@@ -838,7 +844,7 @@ impl Store {
 
     pub async fn list_api_keys(&self) -> Result<Vec<ApiKey>, StoreError> {
         let rows = sqlx::query_as::<_, ApiKeyRow>(
-            "SELECT id, name, key_prefix, key_hash, scopes_json, allowed_models_json, rpm_limit, tpm_limit, concurrency_limit, budget_json, expires_at, enabled, last_used_at, created_at, updated_at
+            "SELECT id, name, key_prefix, key_hash, scopes_json, allowed_models_json, rpm_limit, tpm_limit, concurrency_limit, budget_json, parameter_policy_json, expires_at, enabled, last_used_at, created_at, updated_at
              FROM api_keys ORDER BY created_at",
         )
         .fetch_all(&self.pool)
@@ -855,8 +861,9 @@ impl Store {
             .map(serde_json::to_string)
             .transpose()?;
         let budget_json = serde_json::to_string(&key.budget)?;
+        let parameter_policy_json = serde_json::to_string(&key.parameter_policy)?;
         let result = sqlx::query(
-            "UPDATE api_keys SET name = ?, scopes_json = ?, allowed_models_json = ?, rpm_limit = ?, tpm_limit = ?, concurrency_limit = ?, budget_json = ?, expires_at = ?, enabled = ?, updated_at = ? WHERE id = ?",
+            "UPDATE api_keys SET name = ?, scopes_json = ?, allowed_models_json = ?, rpm_limit = ?, tpm_limit = ?, concurrency_limit = ?, budget_json = ?, parameter_policy_json = ?, expires_at = ?, enabled = ?, updated_at = ? WHERE id = ?",
         )
         .bind(&key.name)
         .bind(scopes_json)
@@ -865,6 +872,7 @@ impl Store {
         .bind(key.tpm_limit.map(|v| v as i64))
         .bind(key.concurrency_limit.map(|v| v as i64))
         .bind(budget_json)
+        .bind(parameter_policy_json)
         .bind(key.expires_at)
         .bind(key.enabled)
         .bind(now())
@@ -1479,6 +1487,7 @@ struct VirtualModelRow {
     strategy: String,
     enabled: bool,
     constraints_json: String,
+    parameter_policy_json: String,
     metadata_json: String,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
@@ -1502,6 +1511,11 @@ impl TryFrom<VirtualModelRow> for VirtualModel {
         } else {
             serde_json::from_str(&row.constraints_json)?
         };
+        let parameter_policy = if row.parameter_policy_json.trim().is_empty() {
+            ParameterPolicy::default()
+        } else {
+            serde_json::from_str(&row.parameter_policy_json)?
+        };
         Ok(Self {
             id: row.id,
             display_name: row.display_name,
@@ -1509,6 +1523,7 @@ impl TryFrom<VirtualModelRow> for VirtualModel {
             strategy,
             enabled: row.enabled,
             constraints,
+            parameter_policy,
             metadata,
             created_at: row.created_at,
             updated_at: row.updated_at,
@@ -1570,6 +1585,7 @@ struct ApiKeyRow {
     tpm_limit: Option<i64>,
     concurrency_limit: Option<i64>,
     budget_json: String,
+    parameter_policy_json: String,
     expires_at: Option<DateTime<Utc>>,
     enabled: bool,
     last_used_at: Option<DateTime<Utc>>,
@@ -1597,6 +1613,11 @@ impl TryFrom<ApiKeyRow> for ApiKey {
         } else {
             serde_json::from_str(&row.budget_json)?
         };
+        let parameter_policy = if row.parameter_policy_json.trim().is_empty() {
+            ParameterPolicy::default()
+        } else {
+            serde_json::from_str(&row.parameter_policy_json)?
+        };
         Ok(Self {
             id: row.id,
             name: row.name,
@@ -1608,6 +1629,7 @@ impl TryFrom<ApiKeyRow> for ApiKey {
             tpm_limit: row.tpm_limit.map(|v| v as u64),
             concurrency_limit: row.concurrency_limit.map(|v| v as u32),
             budget,
+            parameter_policy,
             expires_at: row.expires_at,
             enabled: row.enabled,
             last_used_at: row.last_used_at,
@@ -1800,6 +1822,7 @@ mod tests {
             tpm_limit: None,
             concurrency_limit: Some(4),
             budget: Budget::default(),
+            parameter_policy: ParameterPolicy::default(),
             expires_at: None,
             enabled: true,
             last_used_at: None,
@@ -2046,6 +2069,13 @@ mod tests {
             daily_cost_micros: Some(500),
             monthly_cost_micros: Some(5_000),
         };
+        key.parameter_policy = ParameterPolicy {
+            max_tokens: Some(256),
+            temperature_min: Some(0.1),
+            temperature_max: Some(0.9),
+            top_p_min: Some(0.2),
+            top_p_max: Some(0.8),
+        };
         key.enabled = false;
         assert!(store.update_api_key(&key).await.expect("update key"));
         let loaded = store
@@ -2058,6 +2088,7 @@ mod tests {
         assert_eq!(loaded.tpm_limit, Some(1_000));
         assert_eq!(loaded.budget.daily_cost_micros, Some(500));
         assert_eq!(loaded.budget.monthly_cost_micros, Some(5_000));
+        assert_eq!(loaded.parameter_policy, key.parameter_policy);
         assert!(!loaded.enabled);
 
         let current = now();
@@ -2299,6 +2330,7 @@ mod tests {
             strategy,
             enabled: true,
             constraints: RoutingConstraints::default(),
+            parameter_policy: ParameterPolicy::default(),
             metadata: json!({}),
             created_at: ts,
             updated_at: ts,
@@ -2341,6 +2373,7 @@ mod tests {
             provider_allow: Some(vec!["mock".to_string()]),
             provider_deny: vec!["blocked".to_string()],
         };
+        virtual_model.parameter_policy.max_tokens = Some(512);
         store
             .insert_virtual_model(&virtual_model)
             .await
@@ -2353,6 +2386,7 @@ mod tests {
         assert_eq!(loaded.strategy, RoutingStrategy::Weighted);
         assert!(loaded.enabled);
         assert_eq!(loaded.constraints, virtual_model.constraints);
+        assert_eq!(loaded.parameter_policy, virtual_model.parameter_policy);
         assert_eq!(store.list_virtual_models().await.expect("list").len(), 1);
 
         let mut low = sample_target("coding", "openai-main/gpt-4.1", 5, 1);

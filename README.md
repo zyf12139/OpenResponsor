@@ -353,6 +353,7 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 - 能力过滤：请求要求流式/工具调用/视觉时，不具备对应能力的目标会被跳过；没有候选则返回 `capability_not_supported`。
 - 路由约束：虚拟模型和单个目标都可以设置 `min_context_window`、`provider_allow`、`provider_deny`。候选会先按这些约束过滤，再执行优先级、权重、轮询和熔断排序；`provider_deny` 优先拒绝目标，全部不满足时返回 `routing_constraints_no_match`。旧数据库中没有约束的对象保持原有行为。
 - 管理 UI 的 Virtual models 页面提供这些字段的创建、编辑和显示；Admin API、CLI `--json` 输出以及控制面 `export`/`import` 都保留同样的约束对象。
+- 参数策略：虚拟模型和客户端 API Key 可设置 `max_tokens`、`temperature_min`/`temperature_max`、`top_p_min`/`top_p_max`。请求中的 `max_tokens`、`max_completion_tokens`、`max_output_tokens`、`temperature` 和 `top_p` 超出策略时会在路由前返回 `parameter_policy_violation`，不会静默改写请求；空策略保持旧行为。策略也会随控制面导出/导入并在 UI 中显示。
 
 ## CLI 参考
 
@@ -372,15 +373,15 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 | `model list [--provider]` | 查看模型目录 |
 | `model add --provider --upstream-id [--context-window] [--input-price/--output-price/--cached-input-price]` | 手动添加模型与价格（货币单位/百万 Token） |
 | `model update --id [--enabled] [--tools] [--vision] [--streaming] [--context-window] [--max-output-tokens] [--input-price/--output-price/--cached-input-price]` | 更新模型能力、价格、上下文与启用状态（标记为 `manual`） |
-| `virtual-model add --name [--display-name] [--description] [--strategy failover\|weighted\|round_robin] [--min-context-window] [--provider-allow a,b] [--provider-deny a,b]` | 创建虚拟模型与路由约束 |
-| `virtual-model update <name> [--display-name] [--description] [--strategy] [--enabled] [--min-context-window] [--provider-allow a,b] [--provider-deny a,b]` | 更新虚拟模型与路由约束 |
+| `virtual-model add --name [--display-name] [--description] [--strategy failover\|weighted\|round_robin] [--min-context-window] [--provider-allow a,b] [--provider-deny a,b] [--max-tokens] [--temperature-min/max] [--top-p-min/max]` | 创建虚拟模型、路由约束和参数策略 |
+| `virtual-model update <name> [--display-name] [--description] [--strategy] [--enabled] [--min-context-window] [--provider-allow a,b] [--provider-deny a,b] [--max-tokens] [--temperature-min/max] [--top-p-min/max]` | 更新虚拟模型、路由约束和参数策略 |
 | `virtual-model list` / `virtual-model remove <name>` | 列出 / 删除虚拟模型（级联目标） |
 | `virtual-model target-add --virtual <name> --model <canonical> [--priority] [--weight] [--min-context-window] [--provider-allow a,b] [--provider-deny a,b]` | 添加路由目标与约束 |
 | `virtual-model targets --virtual <name>` | 查看目标列表（含 target id） |
 | `virtual-model target-remove --virtual <name> --model <canonical>` | 移除路由目标 |
 | `virtual-model target-update --id <target-id> [--priority] [--weight] [--enabled] [--min-context-window] [--provider-allow a,b] [--provider-deny a,b]` | 更新目标优先级/权重/启用状态与约束 |
-| `key create --name [--allowed-models a,b] [--rpm-limit] [--tpm-limit] [--concurrency-limit] [--daily-budget] [--monthly-budget] [--expires-at] [--scopes]` | 创建客户端 API Key（明文只显示一次；预算单位为货币单位，默认按 USD 展示） |
-| `key list` / `key update <id>` / `key revoke <id-or-prefix>` | 列出 / 更新 / 吊销 API Key；`key update` 支持 `none` 清除数值限额 |
+| `key create --name [--allowed-models a,b] [--rpm-limit] [--tpm-limit] [--concurrency-limit] [--daily-budget] [--monthly-budget] [--expires-at] [--scopes] [--max-tokens] [--temperature-min/max] [--top-p-min/max]` | 创建客户端 API Key（明文只显示一次；预算单位为货币单位，默认按 USD 展示） |
+| `key list` / `key update <id>` / `key revoke <id-or-prefix>` | 列出 / 更新 / 吊销 API Key；`key update` 支持 `none` 清除数值限额和参数策略边界 |
 | `usage summary` / `usage breakdown` | 汇总或按模型、API Key 分组显示请求数、Token 与成本 |
 | `logs [--limit] [--api-key-id] [--model] [--status] [--since]` | 查询请求日志 |
 | `audit [--limit] [--offset]` | 查询管理面审计日志 |

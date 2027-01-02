@@ -100,6 +100,32 @@
     return parts.length ? parts.join(" · ") : "No routing constraints";
   }
 
+  function readParameterPolicy(form) {
+    return {
+      max_tokens: optionalNumber(form.elements.max_tokens?.value, true),
+      temperature_min: optionalNumber(form.elements.temperature_min?.value),
+      temperature_max: optionalNumber(form.elements.temperature_max?.value),
+      top_p_min: optionalNumber(form.elements.top_p_min?.value),
+      top_p_max: optionalNumber(form.elements.top_p_max?.value),
+    };
+  }
+
+  function parameterPolicySummary(policy = {}) {
+    const parts = [];
+    if (policy.max_tokens) parts.push(`max ${formatNumber(policy.max_tokens)} tokens`);
+    if (policy.temperature_min !== null && policy.temperature_min !== undefined) {
+      parts.push(`temp ${policy.temperature_min}..${policy.temperature_max ?? "2"}`);
+    } else if (policy.temperature_max !== null && policy.temperature_max !== undefined) {
+      parts.push(`temp 0..${policy.temperature_max}`);
+    }
+    if (policy.top_p_min !== null && policy.top_p_min !== undefined) {
+      parts.push(`top-p ${policy.top_p_min}..${policy.top_p_max ?? "1"}`);
+    } else if (policy.top_p_max !== null && policy.top_p_max !== undefined) {
+      parts.push(`top-p 0..${policy.top_p_max}`);
+    }
+    return parts.length ? parts.join(" · ") : "No parameter policy";
+  }
+
   function setMessage(id, message = "", type = "") {
     const element = $(`#${id}`);
     if (!element) return;
@@ -298,7 +324,7 @@
     state.virtualModels = response.data || [];
     $("#virtual-models-table").innerHTML = state.virtualModels.length ? state.virtualModels.map((model) => `
       <tr>
-        <td><strong>${escapeHtml(model.display_name || model.id)}</strong><div class="muted">${escapeHtml(model.description || model.id)}</div><small class="muted">${escapeHtml(routingConstraintsSummary(model.constraints))}</small></td>
+        <td><strong>${escapeHtml(model.display_name || model.id)}</strong><div class="muted">${escapeHtml(model.description || model.id)}</div><small class="muted">${escapeHtml(routingConstraintsSummary(model.constraints))}</small><small class="muted">${escapeHtml(parameterPolicySummary(model.parameter_policy))}</small></td>
         <td>${escapeHtml(model.strategy)}</td>
         <td><span class="badge ${model.enabled ? "success" : "danger"}">${model.enabled ? "Enabled" : "Disabled"}</span></td>
         <td><div class="target-list">${(model.targets || []).length ? model.targets.map((target) => `<div class="target"><span><code>${escapeHtml(target.model_id)}</code><small>priority ${escapeHtml(target.priority)} · weight ${escapeHtml(target.weight)}</small><small>${escapeHtml(routingConstraintsSummary(target.constraints))}</small></span><span class="target-actions"><button class="inline-button neutral" type="button" data-target-action="edit" data-virtual-name="${escapeHtml(model.id)}" data-target-id="${escapeHtml(target.id)}">Edit</button><button class="inline-button" type="button" data-target-action="delete" data-virtual-name="${escapeHtml(model.id)}" data-model-id="${escapeHtml(target.model_id)}">Delete</button></span></div>`).join("") : '<span class="muted">No route targets.</span>'}</div></td>
@@ -315,7 +341,7 @@
     state.keys = response.data || [];
     $("#keys-table").innerHTML = state.keys.length ? state.keys.map((key) => `
       <tr>
-        <td><strong>${escapeHtml(key.name)}</strong><div class="muted">${escapeHtml(key.id)}</div></td>
+        <td><strong>${escapeHtml(key.name)}</strong><div class="muted">${escapeHtml(key.id)}</div><small class="muted">${escapeHtml(parameterPolicySummary(key.parameter_policy))}</small></td>
         <td><code>${escapeHtml(key.key_prefix)}</code></td>
         <td>${escapeHtml((key.scopes || []).join(", ") || "—")}</td>
         <td>${escapeHtml((key.allowed_models || []).join(", ") || "All models")}</td>
@@ -1477,6 +1503,7 @@
     if (displayName) body.display_name = displayName;
     if (description) body.description = description;
     body.constraints = readRoutingConstraints(event.currentTarget);
+    body.parameter_policy = readParameterPolicy(event.currentTarget);
     try {
       await api("/api/v1/virtual-models", { method: "POST", body: JSON.stringify(body) });
       event.currentTarget.reset();
@@ -1497,6 +1524,7 @@
     const allowedModels = splitList(form.get("allowed_models"));
     if (scopes.length) body.scopes = scopes;
     if (allowedModels.length) body.allowed_models = allowedModels;
+    body.parameter_policy = readParameterPolicy(event.currentTarget);
     try {
       const response = await api("/api/v1/keys", { method: "POST", body: JSON.stringify(body) });
       const reveal = $("#new-key-secret");
@@ -1660,6 +1688,7 @@
 
   function openVirtualModal(model) {
     const constraints = model.constraints || {};
+    const policy = model.parameter_policy || {};
     openModal(
       `Edit ${model.id}`,
       `<div class="modal-grid">
@@ -1670,6 +1699,9 @@
         <label><span>Minimum context window</span><input name="min_context_window" type="number" min="1" value="${escapeHtml(constraints.min_context_window || "")}" /></label>
         <label><span>Provider allow list</span><input name="provider_allow" value="${escapeHtml((constraints.provider_allow || []).join(", "))}" placeholder="openai-main,anthropic-main" /></label>
         <label><span>Provider deny list</span><input name="provider_deny" value="${escapeHtml((constraints.provider_deny || []).join(", "))}" placeholder="local-legacy" /></label>
+        <label><span>Max output tokens</span><input name="max_tokens" type="number" min="1" value="${escapeHtml(policy.max_tokens ?? "")}" /></label>
+        <label><span>Temperature range</span><input name="temperature_min" type="number" min="0" max="2" step="0.01" value="${escapeHtml(policy.temperature_min ?? "")}" /><input name="temperature_max" type="number" min="0" max="2" step="0.01" value="${escapeHtml(policy.temperature_max ?? "")}" /></label>
+        <label><span>Top-p range</span><input name="top_p_min" type="number" min="0" max="1" step="0.01" value="${escapeHtml(policy.top_p_min ?? "")}" /><input name="top_p_max" type="number" min="0" max="1" step="0.01" value="${escapeHtml(policy.top_p_max ?? "")}" /></label>
       </div>`,
       async (form) => {
         const body = {
@@ -1678,6 +1710,7 @@
           strategy: form.elements.strategy.value,
           enabled: form.elements.enabled.value === "true",
           constraints: readRoutingConstraints(form),
+          parameter_policy: readParameterPolicy(form),
         };
         await api(`/api/v1/virtual-models/${encodeURIComponent(model.id)}`, { method: "PATCH", body: JSON.stringify(body) });
         closeModal();
@@ -1752,6 +1785,7 @@
   }
 
   function openKeyModal(key) {
+    const policy = key.parameter_policy || {};
     openModal(
       `Edit ${key.name}`,
       `<div class="modal-grid">
@@ -1765,6 +1799,9 @@
         <label><span>Expires at</span><input name="expires_at" type="datetime-local" value="${escapeHtml(toDateTimeInput(key.expires_at))}" /></label>
         <label><span>Daily budget (micros)</span><input name="daily_budget" type="number" min="0" value="${escapeHtml(key.budget?.daily_cost_micros ?? "")}" /></label>
         <label><span>Monthly budget (micros)</span><input name="monthly_budget" type="number" min="0" value="${escapeHtml(key.budget?.monthly_cost_micros ?? "")}" /></label>
+        <label><span>Max output tokens</span><input name="max_tokens" type="number" min="1" value="${escapeHtml(policy.max_tokens ?? "")}" /></label>
+        <label><span>Temperature range</span><input name="temperature_min" type="number" min="0" max="2" step="0.01" value="${escapeHtml(policy.temperature_min ?? "")}" /><input name="temperature_max" type="number" min="0" max="2" step="0.01" value="${escapeHtml(policy.temperature_max ?? "")}" /></label>
+        <label><span>Top-p range</span><input name="top_p_min" type="number" min="0" max="1" step="0.01" value="${escapeHtml(policy.top_p_min ?? "")}" /><input name="top_p_max" type="number" min="0" max="1" step="0.01" value="${escapeHtml(policy.top_p_max ?? "")}" /></label>
       </div>`,
       async (form) => {
         const body = {
@@ -1780,6 +1817,7 @@
           },
           expires_at: form.elements.expires_at.value ? new Date(form.elements.expires_at.value).toISOString() : null,
           enabled: form.elements.enabled.value === "true",
+          parameter_policy: readParameterPolicy(form),
         };
         await api(`/api/v1/keys/${encodeURIComponent(key.id)}`, { method: "PATCH", body: JSON.stringify(body) });
         closeModal();
