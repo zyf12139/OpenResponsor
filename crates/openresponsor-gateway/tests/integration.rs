@@ -4046,14 +4046,16 @@ async fn responses_api_maps_reasoning_and_function_call_metadata() {
                 "type": "function",
                 "name": "lookup",
                 "parameters": {"type": "object", "properties": {"key": {"type": "string"}}}
-            }]
+            }],
+            "store": true
         }))
         .send()
         .await
         .expect("responses reasoning request");
     assert_eq!(response.status(), 200);
     let body: Value = response.json().await.expect("responses reasoning json");
-    assert_eq!(body["status"], "completed");
+    assert_eq!(body["status"], "incomplete");
+    assert_eq!(body["incomplete_details"]["reason"], "tool_calls");
     assert_eq!(body["output_text"], "");
     assert_eq!(body["reasoning_summary"], "The lookup tool is needed.");
     assert_eq!(body["reasoning"]["effort"], "high");
@@ -4062,6 +4064,7 @@ async fn responses_api_maps_reasoning_and_function_call_metadata() {
     assert_eq!(body["output"][1]["call_id"], "call_lookup");
     assert_eq!(body["output"][1]["name"], "lookup");
     assert_eq!(body["output"][1]["arguments"], "{\"key\":\"x\"}");
+    let response_id = body["id"].as_str().expect("tool response id").to_string();
 
     let request = harness
         .mock
@@ -4072,6 +4075,50 @@ async fn responses_api_maps_reasoning_and_function_call_metadata() {
     assert_eq!(request.body["reasoning"]["effort"], "high");
     assert_eq!(request.body["reasoning_effort"], "high");
     assert_eq!(request.body["reasoning_summary"], "concise");
+
+    harness.mock.clear_chat_semantics();
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "previous_response_id": response_id,
+            "input": [{
+                "type": "function_call_output",
+                "call_id": "call_lookup",
+                "output": {"value": "found"}
+            }]
+        }))
+        .send()
+        .await
+        .expect("responses tool continuation request");
+    assert_eq!(response.status(), 200);
+    let continuation: Value = response
+        .json()
+        .await
+        .expect("responses tool continuation json");
+    assert_eq!(continuation["status"], "completed");
+    assert_eq!(continuation["output_text"], "Hello from mock");
+
+    let continuation_request = harness
+        .mock
+        .requests()
+        .into_iter()
+        .rfind(|request| request.path == "/v1/chat/completions")
+        .expect("tool continuation upstream request");
+    assert_eq!(
+        continuation_request.body["messages"][1]["role"],
+        "assistant"
+    );
+    assert_eq!(
+        continuation_request.body["messages"][1]["tool_calls"][0]["id"],
+        "call_lookup"
+    );
+    assert_eq!(continuation_request.body["messages"][2]["role"], "tool");
+    assert_eq!(
+        continuation_request.body["messages"][2]["tool_call_id"],
+        "call_lookup"
+    );
 
     harness.shutdown().await;
 }
@@ -4130,6 +4177,8 @@ async fn responses_api_streams_reasoning_and_function_call_events_in_order() {
     assert!(stream.contains("\"reasoning\":{\"effort\":\"low\",\"summary\":\"auto\"}"));
     assert!(stream.contains("\"call_id\":\"call_stream\""));
     assert!(stream.contains("\"arguments\":\"{\\\"key\\\":\\\"y\\\"}\""));
+    assert!(stream.contains("\"status\":\"incomplete\""));
+    assert!(stream.contains("\"incomplete_details\":{\"reason\":\"tool_calls\"}"));
 
     harness.shutdown().await;
 }

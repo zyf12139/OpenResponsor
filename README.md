@@ -172,7 +172,7 @@ Azure 复用现有 OpenAI-compatible chat、embeddings、images 和 audio 端点
 
 ### 使用 OpenAI Responses API
 
-Responses 请求会复用现有 API Key、模型路由、配额、用量和凭据轮换。当前支持字符串或消息数组形式的 `input`、`instructions`、函数 `tools`、`tool_choice`、`parallel_tool_calls`、`max_output_tokens`、`temperature`、`top_p`、`metadata`、`user`、`reasoning`/`reasoning_summary`、`function_call`/`function_call_output`、`input_image`/`image_url` 图像内容和基本流式输出。图像 URL 支持 `https://` 或 `image/png`、`image/jpeg`、`image/webp`、`image/gif` 的 base64 data URL，`detail` 可为 `low`、`high` 或 `auto`；单个 data URL 限制为 8 MiB。响应会提供稳定的 `id`、`created_at`、`status`、`incomplete_details`、`output_text`、reasoning output item，以及 function call 的非流式和 SSE 事件 envelope：
+Responses 请求会复用现有 API Key、模型路由、配额、用量和凭据轮换。当前支持字符串或消息数组形式的 `input`、`instructions`、函数 `tools`、`tool_choice`、`parallel_tool_calls`、`max_output_tokens`、`temperature`、`top_p`、`metadata`、`user`、`reasoning`/`reasoning_summary`、`function_call`/`function_call_output`、`input_image`/`image_url` 图像内容和基本流式输出。图像 URL 支持 `https://` 或 `image/png`、`image/jpeg`、`image/webp`、`image/gif` 的 base64 data URL，`detail` 可为 `low`、`high` 或 `auto`；单个 data URL 限制为 8 MiB。响应会提供稳定的 `id`、`created_at`、`status`、`incomplete_details`、`output_text`、reasoning output item，以及 function call 的非流式和 SSE 事件 envelope。上游返回工具调用时，函数调用项会在参数完成后结束，Responses 顶层状态为 `incomplete` 且 `incomplete_details.reason` 为 `tool_calls`；客户端可提交 `function_call_output` 并通过 `previous_response_id` 继续对话：
 
 ```bash
 curl http://127.0.0.1:8787/v1/responses \
@@ -640,7 +640,7 @@ enabled = true
 尚未实现（M5 后续切片及 M6+）：
 
 - 桌面端
-- Responses 更完整的工具事件语义
+- Responses 更完整的工具事件语义（如服务端工具执行和专用 `required_action` envelope）
 - 更完整的 Azure 专属能力发现与资源级 deployment 管理
 - 更复杂的路由条件（按请求参数/上下文窗口选择目标）与参数级策略
 

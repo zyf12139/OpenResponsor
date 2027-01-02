@@ -892,7 +892,15 @@ pub fn chat_response_to_responses_with_request(
                     "status": "completed",
                 }));
             }
+            if !tool_calls.is_empty() {
+                status = "incomplete";
+                incomplete_details = json!({"reason": "tool_calls"});
+            }
             match choice.get("finish_reason").and_then(Value::as_str) {
+                Some("tool_calls") => {
+                    status = "incomplete";
+                    incomplete_details = json!({"reason": "tool_calls"});
+                }
                 Some("length") => {
                     status = "incomplete";
                     incomplete_details = json!({"reason": "max_output_tokens"});
@@ -1802,7 +1810,8 @@ mod tests {
         );
         assert_eq!(response["id"], "resp_chatcmpl-tool");
         assert_eq!(response["created_at"], 42);
-        assert_eq!(response["status"], "completed");
+        assert_eq!(response["status"], "incomplete");
+        assert_eq!(response["incomplete_details"]["reason"], "tool_calls");
         assert_eq!(response["output_text"], "");
         assert_eq!(response["reasoning_summary"], "I should call the tool.");
         assert_eq!(response["output"][0]["type"], "reasoning");
@@ -1877,6 +1886,8 @@ mod tests {
         assert!(arguments < arguments_done);
         assert!(arguments_done < completed);
         assert!(output.contains("\"reasoning\":{\"effort\":\"low\",\"summary\":\"auto\"}"));
+        assert!(output.contains("\"status\":\"incomplete\""));
+        assert!(output.contains("\"incomplete_details\":{\"reason\":\"tool_calls\"}"));
     }
 
     #[test]
