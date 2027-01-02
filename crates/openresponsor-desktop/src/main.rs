@@ -1,13 +1,16 @@
 use std::collections::{BTreeMap, HashMap};
+use std::fs;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
+use directories::ProjectDirs;
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone, Parser)]
@@ -21,11 +24,11 @@ struct Cli {
     #[arg(long, value_name = "DIR")]
     data_dir: Option<PathBuf>,
     /// Initial server address without a scheme.
-    #[arg(long, default_value = "127.0.0.1")]
-    host: String,
+    #[arg(long)]
+    host: Option<String>,
     /// Initial server port.
-    #[arg(long, default_value_t = 8787)]
-    port: u16,
+    #[arg(long)]
+    port: Option<u16>,
     /// Path to the OpenResponsor server binary. Defaults to a sibling binary or PATH lookup.
     #[arg(long, env = "OPENRESPONSOR_SERVER_BIN", value_name = "FILE")]
     server_bin: Option<PathBuf>,
@@ -34,9 +37,59 @@ struct Cli {
 #[derive(Debug, Clone)]
 struct ServiceSnapshot {
     health: String,
+    ready: String,
     admin_status: String,
     details: String,
     health_ok: bool,
+    ready_ok: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum Language {
+    #[default]
+    Chinese,
+    English,
+}
+
+impl Language {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Chinese => "中文",
+            Self::English => "English",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct DesktopSettings {
+    language: Language,
+    scale_percent: u16,
+    data_dir: String,
+    host: String,
+    port: String,
+    listen_host: String,
+    api_base_url: String,
+    server_bin: String,
+    allow_remote: bool,
+    sidebar_collapsed: bool,
+}
+
+impl Default for DesktopSettings {
+    fn default() -> Self {
+        Self {
+            language: Language::default(),
+            scale_percent: 100,
+            data_dir: String::new(),
+            host: "127.0.0.1".to_string(),
+            port: "8787".to_string(),
+            listen_host: "0.0.0.0".to_string(),
+            api_base_url: String::new(),
+            server_bin: String::new(),
+            allow_remote: false,
+            sidebar_collapsed: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,27 +114,27 @@ impl AppSection {
         Self::Settings,
     ];
 
-    fn label(self) -> &'static str {
+    fn label(self, language: Language) -> &'static str {
         match self {
-            Self::Overview => "Overview",
-            Self::Providers => "Providers",
-            Self::Models => "Models",
-            Self::Routing => "Routing",
-            Self::ApiKeys => "API Keys",
-            Self::Playground => "Playground",
-            Self::Settings => "Settings",
+            Self::Overview => translate(language, "Overview"),
+            Self::Providers => translate(language, "Providers"),
+            Self::Models => translate(language, "Models"),
+            Self::Routing => translate(language, "Routing"),
+            Self::ApiKeys => translate(language, "API Keys"),
+            Self::Playground => translate(language, "Playground"),
+            Self::Settings => translate(language, "Settings"),
         }
     }
 
-    fn eyebrow(self) -> &'static str {
+    fn eyebrow(self, language: Language) -> &'static str {
         match self {
-            Self::Overview => "Workspace overview",
-            Self::Providers => "Upstream workspace",
-            Self::Models => "Model resources",
-            Self::Routing => "Routing orchestration",
-            Self::ApiKeys => "Client access",
-            Self::Playground => "Request laboratory",
-            Self::Settings => "Gateway configuration",
+            Self::Overview => translate(language, "Workspace overview"),
+            Self::Providers => translate(language, "Upstream workspace"),
+            Self::Models => translate(language, "Model resources"),
+            Self::Routing => translate(language, "Routing orchestration"),
+            Self::ApiKeys => translate(language, "Client access"),
+            Self::Playground => translate(language, "Request laboratory"),
+            Self::Settings => translate(language, "Gateway configuration"),
         }
     }
 }
@@ -114,12 +167,16 @@ struct ManagementState {
     virtual_models: Option<Value>,
     keys: Option<Value>,
     status: Option<Value>,
+    logs: Option<Value>,
+    usage: Option<Value>,
     provider_name: String,
     provider_kind: String,
     provider_base_url: String,
     provider_secret: String,
     provider_filter: String,
+    provider_kind_filter: String,
     provider_group_by_kind: bool,
+    provider_sort: String,
     model_search: String,
     model_provider_filter: String,
     key_name: String,
@@ -143,6 +200,7 @@ struct ManagementState {
     routing_validation: Vec<String>,
     routing_dirty: bool,
     provider_health: HashMap<String, String>,
+    provider_activity: HashMap<String, String>,
 }
 
 impl Default for ManagementState {
@@ -154,12 +212,16 @@ impl Default for ManagementState {
             virtual_models: None,
             keys: None,
             status: None,
+            logs: None,
+            usage: None,
             provider_name: String::new(),
             provider_kind: "openai_compatible".to_string(),
             provider_base_url: "https://api.openai.com/v1".to_string(),
             provider_secret: String::new(),
             provider_filter: String::new(),
+            provider_kind_filter: String::new(),
             provider_group_by_kind: false,
+            provider_sort: "name".to_string(),
             model_search: String::new(),
             model_provider_filter: String::new(),
             key_name: "desktop-client".to_string(),
@@ -183,6 +245,7 @@ impl Default for ManagementState {
             routing_validation: Vec::new(),
             routing_dirty: false,
             provider_health: HashMap::new(),
+            provider_activity: HashMap::new(),
         }
     }
 }
@@ -216,7 +279,7 @@ impl PlaygroundProtocol {
 
 #[derive(Debug, Clone)]
 enum ApiOperation {
-    LoadOverview,
+    LoadDashboard,
     LoadProviders,
     LoadModels,
     LoadVirtualModels,
@@ -247,9 +310,15 @@ enum ApiAuth {
 }
 
 struct DesktopApp {
+    settings: DesktopSettings,
+    saved_settings: DesktopSettings,
+    settings_path: PathBuf,
     data_dir: String,
     host: String,
     port: String,
+    listen_host: String,
+    api_base_url: String,
+    allow_remote: bool,
     admin_token: String,
     server_bin: String,
     child: Option<Child>,
@@ -264,23 +333,42 @@ struct DesktopApp {
     management: ManagementState,
     playground: PlaygroundState,
     message: String,
+    last_dashboard_refresh: Option<Instant>,
+    dashboard_refresh_seconds: u64,
+    dashboard_paused: bool,
 }
 
 impl DesktopApp {
     fn new(cli: Cli) -> Self {
+        let (settings_path, mut settings, settings_error) = load_desktop_settings();
+        if let Some(data_dir) = cli.data_dir {
+            settings.data_dir = data_dir.to_string_lossy().into_owned();
+        } else if settings.data_dir.is_empty() {
+            settings.data_dir = default_data_dir().to_string_lossy().into_owned();
+        }
+        if let Some(host) = cli.host {
+            settings.host = host;
+        }
+        if let Some(port) = cli.port {
+            settings.port = port.to_string();
+        }
+        if let Some(server_bin) = cli.server_bin {
+            settings.server_bin = server_bin.to_string_lossy().into_owned();
+        }
+        let message = settings_error
+            .unwrap_or_else(|| "Connect to a gateway or start a local serve process.".to_string());
+        let sidebar_collapsed = settings.sidebar_collapsed;
+        let saved_settings = settings.clone();
         Self {
-            data_dir: cli
-                .data_dir
-                .unwrap_or_else(default_data_dir)
-                .to_string_lossy()
-                .into_owned(),
-            host: cli.host,
-            port: cli.port.to_string(),
+            settings_path,
+            data_dir: settings.data_dir.clone(),
+            host: settings.host.clone(),
+            port: settings.port.clone(),
+            listen_host: settings.listen_host.clone(),
+            api_base_url: settings.api_base_url.clone(),
+            allow_remote: settings.allow_remote,
             admin_token: String::new(),
-            server_bin: cli
-                .server_bin
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            server_bin: settings.server_bin.clone(),
             child: None,
             status_rx: None,
             snapshot: None,
@@ -288,15 +376,23 @@ impl DesktopApp {
             api_busy: false,
             api_rx: None,
             section: AppSection::Overview,
-            sidebar_collapsed: false,
+            sidebar_collapsed,
             show_connection: false,
             management: ManagementState::default(),
             playground: PlaygroundState::default(),
-            message: "Connect to a gateway or start a local serve process.".to_string(),
+            message,
+            settings,
+            saved_settings,
+            last_dashboard_refresh: None,
+            dashboard_refresh_seconds: 10,
+            dashboard_paused: false,
         }
     }
 
     fn service_url(&self) -> Result<String> {
+        if !self.api_base_url.trim().is_empty() {
+            return validate_api_base_url(&self.api_base_url);
+        }
         let host = validate_host(&self.host)?;
         let port = parse_port(&self.port)?;
         let host = if host.contains(':') && !host.starts_with('[') {
@@ -307,8 +403,71 @@ impl DesktopApp {
         Ok(format!("http://{host}:{port}"))
     }
 
+    fn current_settings(&self) -> DesktopSettings {
+        DesktopSettings {
+            language: self.settings.language,
+            scale_percent: self.settings.scale_percent,
+            data_dir: self.data_dir.clone(),
+            host: self.host.clone(),
+            port: self.port.clone(),
+            listen_host: self.listen_host.clone(),
+            api_base_url: self.api_base_url.clone(),
+            server_bin: self.server_bin.clone(),
+            allow_remote: self.allow_remote,
+            sidebar_collapsed: self.sidebar_collapsed,
+        }
+    }
+
+    fn write_settings(&mut self, settings: DesktopSettings, announce: bool) {
+        let result = (|| -> Result<()> {
+            if let Some(parent) = self.settings_path.parent() {
+                fs::create_dir_all(parent).context("failed to create desktop settings folder")?;
+            }
+            let bytes = serde_json::to_vec_pretty(&settings)
+                .context("failed to encode desktop settings")?;
+            let temporary_path = self.settings_path.with_extension("json.tmp");
+            fs::write(&temporary_path, bytes).context("failed to write desktop settings")?;
+            fs::rename(&temporary_path, &self.settings_path)
+                .context("failed to save desktop settings")?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.settings = settings.clone();
+                self.saved_settings = settings;
+                if announce {
+                    self.message = format!(
+                        "{} {}.",
+                        self.tr("Settings saved to"),
+                        self.settings_path.display()
+                    );
+                }
+            }
+            Err(error) => self.message = error.to_string(),
+        }
+    }
+
+    fn save_settings(&mut self) {
+        self.write_settings(self.current_settings(), true);
+    }
+
+    fn persist_settings_if_changed(&mut self) {
+        let current = self.current_settings();
+        if current != self.saved_settings {
+            self.write_settings(current, false);
+        }
+    }
+
+    fn tr(&self, english: &'static str) -> &'static str {
+        translate(self.settings.language, english)
+    }
+
     fn listen_address(&self) -> Result<String> {
-        let host = validate_host(&self.host)?;
+        let host = if self.allow_remote {
+            validate_host(&self.listen_host)?
+        } else {
+            "127.0.0.1"
+        };
         let port = parse_port(&self.port)?;
         let host = if host.contains(':') && !host.starts_with('[') {
             format!("[{host}]")
@@ -378,6 +537,7 @@ impl DesktopApp {
         let result = Command::new(&command)
             .args(["--data-dir", data_dir, "serve"])
             .env("OPENRESPONSOR_LISTEN", listen)
+            .env("OPENRESPONSOR_ALLOW_REMOTE", self.allow_remote.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -423,6 +583,62 @@ impl DesktopApp {
                 let runtime = tokio::runtime::Runtime::new()
                     .context("failed to create the status-check runtime")?;
                 runtime.block_on(async move { fetch_status(&base_url, &token).await })
+            })()
+            .map_err(|error| error.to_string());
+            let _ = tx.send(result);
+        });
+    }
+
+    fn refresh_dashboard(&mut self) {
+        if self.api_busy {
+            return;
+        }
+        if self.admin_token.trim().is_empty() {
+            self.message = self
+                .tr("Enter an admin token in Settings or Connection, then refresh.")
+                .to_string();
+            return;
+        }
+        self.refresh_status();
+        let base_url = match self.service_url() {
+            Ok(value) => value,
+            Err(error) => {
+                self.message = error.to_string();
+                return;
+            }
+        };
+        let token = self.admin_token.clone();
+        let (tx, rx) = mpsc::channel();
+        self.api_rx = Some(rx);
+        self.api_busy = true;
+        self.last_dashboard_refresh = Some(Instant::now());
+        thread::spawn(move || {
+            let result = (|| -> Result<ApiResult> {
+                let runtime = tokio::runtime::Runtime::new()
+                    .context("failed to create the dashboard refresh runtime")?;
+                runtime.block_on(async move {
+                    let mut value = serde_json::Map::new();
+                    for (key, path) in [
+                        ("overview", "/api/v1/overview"),
+                        ("providers", "/api/v1/providers"),
+                        ("models", "/api/v1/models"),
+                        ("virtual_models", "/api/v1/virtual-models"),
+                        ("usage", "/api/v1/usage"),
+                        ("logs", "/api/v1/logs?limit=10"),
+                        ("status", "/api/v1/status"),
+                    ] {
+                        value.insert(
+                            key.to_string(),
+                            fetch_json(&base_url, "GET", path, None, &token, ApiAuth::Admin)
+                                .await
+                                .with_context(|| format!("failed to load dashboard {key}"))?,
+                        );
+                    }
+                    Ok(ApiResult {
+                        operation: ApiOperation::LoadDashboard,
+                        value: Value::Object(value),
+                    })
+                })
             })()
             .map_err(|error| error.to_string());
             let _ = tx.send(result);
@@ -545,7 +761,18 @@ impl DesktopApp {
 
     fn apply_api_result(&mut self, result: ApiResult) {
         match result.operation {
-            ApiOperation::LoadOverview => self.management.overview = Some(result.value),
+            ApiOperation::LoadDashboard => {
+                self.management.overview = result.value.get("overview").cloned();
+                self.management.providers = result.value.get("providers").cloned();
+                self.management.models = result.value.get("models").cloned();
+                self.management.virtual_models = result.value.get("virtual_models").cloned();
+                self.management.usage = result.value.get("usage").cloned();
+                self.management.logs = result.value.get("logs").cloned();
+                self.management.status = result.value.get("status").cloned();
+                self.ensure_selected_virtual_model();
+                self.message = self.tr("Dashboard refreshed.").to_string();
+                self.refresh_status();
+            }
             ApiOperation::LoadProviders => self.management.providers = Some(result.value),
             ApiOperation::LoadModels => self.management.models = Some(result.value),
             ApiOperation::LoadVirtualModels => {
@@ -565,6 +792,18 @@ impl DesktopApp {
                         .provider_health
                         .insert(name.clone(), state.to_string());
                 }
+                self.management.provider_activity.insert(
+                    name.clone(),
+                    format!(
+                        "{} · {}",
+                        action,
+                        result
+                            .value
+                            .get("checked_at")
+                            .and_then(Value::as_str)
+                            .unwrap_or("just now")
+                    ),
+                );
                 self.management.providers = None;
                 self.message = format!("Provider {name} {action} completed.");
             }
@@ -734,25 +973,31 @@ impl DesktopApp {
         ui.horizontal(|ui| {
             if ui
                 .button(if self.sidebar_collapsed { "»" } else { "«" })
-                .on_hover_text("Collapse navigation")
+                .on_hover_text(self.tr("Collapse navigation"))
                 .clicked()
             {
                 self.sidebar_collapsed = !self.sidebar_collapsed;
+                self.save_settings();
             }
             if !self.sidebar_collapsed {
-                ui.strong("Workspace");
+                ui.strong(self.tr("Workspace"));
             }
         });
         ui.separator();
         for section in AppSection::ALL {
             let label = if self.sidebar_collapsed {
-                section.label().chars().next().unwrap_or('?').to_string()
+                section
+                    .label(self.settings.language)
+                    .chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_string()
             } else {
-                section.label().to_string()
+                section.label(self.settings.language).to_string()
             };
             if ui
                 .selectable_label(self.section == section, label)
-                .on_hover_text(section.label())
+                .on_hover_text(section.label(self.settings.language))
                 .clicked()
             {
                 self.section = section;
@@ -763,7 +1008,7 @@ impl DesktopApp {
         }
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
             if !self.sidebar_collapsed {
-                ui.small("Local first control plane");
+                ui.small(self.tr("Local first control plane"));
                 ui.small("OpenResponsor");
             }
         });
@@ -773,18 +1018,18 @@ impl DesktopApp {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(
-                    egui::RichText::new(self.section.eyebrow())
+                    egui::RichText::new(self.section.eyebrow(self.settings.language))
                         .small()
                         .color(egui::Color32::from_rgb(110, 120, 140)),
                 );
-                ui.heading(self.section.label());
+                ui.heading(self.section.label(self.settings.language));
             });
             ui.separator();
             let health_text = self
                 .snapshot
                 .as_ref()
                 .map(|snapshot| format!("● {}", snapshot.health))
-                .unwrap_or_else(|| "○ Offline".to_string());
+                .unwrap_or_else(|| format!("○ {}", self.tr("Offline")));
             let health_color = self
                 .snapshot
                 .as_ref()
@@ -797,29 +1042,30 @@ impl DesktopApp {
                 });
             ui.colored_label(health_color, health_text);
             ui.label(format!(
-                "{} · admin {}",
+                "{} · {} {}",
                 if self.child.is_some() {
-                    "Local serve running"
+                    self.tr("Local serve running")
                 } else {
-                    "Connected service"
+                    self.tr("Connected service")
                 },
+                self.tr("admin"),
                 self.snapshot
                     .as_ref()
                     .map(|snapshot| snapshot.admin_status.as_str())
                     .unwrap_or("not checked")
             ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Connection").clicked() {
+                if ui.button(self.tr("Connection")).clicked() {
                     self.show_connection = !self.show_connection;
                 }
-                if ui.button("Refresh status").clicked() {
+                if ui.button(self.tr("Refresh status")).clicked() {
                     self.refresh_status();
                 }
                 if self.child.is_some() {
-                    if ui.button("Stop serve").clicked() {
+                    if ui.button(self.tr("Stop serve")).clicked() {
                         self.stop_server();
                     }
-                } else if ui.button("Start serve").clicked() {
+                } else if ui.button(self.tr("Start serve")).clicked() {
                     self.start_server();
                 }
             });
@@ -829,55 +1075,61 @@ impl DesktopApp {
     fn draw_connection_panel(&mut self, ui: &mut egui::Ui) {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.strong("Connection workspace");
-                ui.small("Credentials remain in memory");
+                ui.strong(self.tr("Connection workspace"));
+                ui.small(self.tr("Credentials remain in memory"));
             });
             egui::Grid::new("connection-grid")
                 .num_columns(4)
                 .spacing([10.0, 6.0])
                 .show(ui, |ui| {
-                    ui.label("Data directory");
+                    ui.label(self.tr("Data directory"));
                     ui.text_edit_singleline(&mut self.data_dir);
-                    ui.label("Server");
+                    ui.label(self.tr("Server"));
                     ui.text_edit_singleline(&mut self.server_bin);
                     ui.end_row();
-                    ui.label("Address");
+                    ui.label(self.tr("Address"));
                     ui.text_edit_singleline(&mut self.host);
-                    ui.label("Port");
+                    ui.label(self.tr("Port"));
                     ui.text_edit_singleline(&mut self.port);
                     ui.end_row();
-                    ui.label("Admin token");
+                    ui.label(self.tr("Admin token"));
                     ui.add_sized(
                         [260.0, 22.0],
                         egui::TextEdit::singleline(&mut self.admin_token).password(true),
                     );
-                    ui.label("Gateway");
+                    ui.label(self.tr("Gateway"));
                     ui.monospace(self.service_url().unwrap_or_else(|_| "invalid".to_string()));
                     ui.end_row();
                 });
             ui.horizontal(|ui| {
-                if ui.button("Initialize data dir").clicked() {
+                if ui.button(self.tr("Initialize data dir")).clicked() {
                     self.initialize_data_dir();
                 }
-                if ui.button("Open Web UI helper").clicked() {
+                if ui.button(self.tr("Open Web UI helper")).clicked() {
                     self.open_url("/");
                 }
-                ui.small("The browser helper is optional; Management and Playground run here.");
+                ui.small(
+                    self.tr("The browser helper is optional; Management and Playground run here."),
+                );
             });
         });
     }
 
     fn draw_inspector(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Inspector");
-        ui.label("Selected resource");
+        ui.heading(self.tr("Inspector"));
+        ui.label(self.tr("Selected resource"));
         ui.separator();
         match self.management.inspector.clone() {
             InspectorSelection::None => {
-                ui.label("Select a provider, model, virtual model, or route node to inspect it.");
+                ui.label(
+                    self.tr(
+                        "Select a provider, model, virtual model, or route node to inspect it.",
+                    ),
+                );
                 if self.section == AppSection::Routing {
-                    ui.small(
+                    ui.small(self.tr(
                         "Drag a model from the palette onto the canvas to add a route target.",
-                    );
+                    ));
                 }
             }
             InspectorSelection::NewProvider => self.draw_new_provider_inspector(ui),
@@ -893,9 +1145,9 @@ impl DesktopApp {
     }
 
     fn draw_new_provider_inspector(&mut self, ui: &mut egui::Ui) {
-        ui.label("Create a provider connection");
+        ui.label(self.tr("Create a provider connection"));
         ui.text_edit_singleline(&mut self.management.provider_name)
-            .on_hover_text("Stable provider identifier");
+            .on_hover_text(self.tr("Stable provider identifier"));
         ui.text_edit_singleline(&mut self.management.provider_base_url);
         egui::ComboBox::from_id_salt("new-provider-kind")
             .selected_text(&self.management.provider_kind)
@@ -905,7 +1157,7 @@ impl DesktopApp {
                 }
             });
         ui.add(egui::TextEdit::singleline(&mut self.management.provider_secret).password(true));
-        if ui.button("Create provider").clicked() {
+        if ui.button(self.tr("Create provider")).clicked() {
             let name = self.management.provider_name.trim().to_string();
             let base_url = self.management.provider_base_url.trim().to_string();
             if name.is_empty() || base_url.is_empty() {
@@ -935,7 +1187,7 @@ impl DesktopApp {
     }
 
     fn draw_new_virtual_inspector(&mut self, ui: &mut egui::Ui) {
-        ui.label("Create a virtual model");
+        ui.label(self.tr("Create a virtual model"));
         ui.text_edit_singleline(&mut self.management.virtual_name);
         egui::ComboBox::from_id_salt("new-virtual-strategy")
             .selected_text(&self.management.virtual_strategy)
@@ -948,8 +1200,8 @@ impl DesktopApp {
                     );
                 }
             });
-        ui.small("Targets can be added from the Routing palette after creation.");
-        if ui.button("Create virtual model").clicked() {
+        ui.small(self.tr("Targets can be added from the Routing palette after creation."));
+        if ui.button(self.tr("Create virtual model")).clicked() {
             let name = self.management.virtual_name.trim().to_string();
             if name.is_empty() {
                 self.message = "Virtual model name is required.".to_string();
@@ -969,31 +1221,34 @@ impl DesktopApp {
 
     fn draw_provider_inspector(&mut self, ui: &mut egui::Ui, name: &str) {
         let Some(provider) = self.find_provider(name) else {
-            ui.label("Provider is no longer present. Refresh the provider list.");
+            ui.label(self.tr("Provider is no longer present. Refresh the provider list."));
             return;
         };
         ui.heading(name);
         ui.label(format!(
-            "{} · {} models · {} credentials",
+            "{} · {} {} · {} {}",
             string_field(&provider, "kind"),
             self.provider_model_count(name),
-            Self::provider_credential_count(&provider)
+            self.tr("models"),
+            Self::provider_credential_count(&provider),
+            self.tr("credentials")
         ));
         ui.text_edit_singleline(&mut self.management.provider_edit_display);
         ui.text_edit_singleline(&mut self.management.provider_edit_base_url);
-        ui.checkbox(&mut self.management.provider_edit_enabled, "Enabled");
+        let enabled_label = self.tr("Enabled");
+        ui.checkbox(&mut self.management.provider_edit_enabled, enabled_label);
         let health = self
             .management
             .provider_health
             .get(name)
             .cloned()
-            .unwrap_or_else(|| "Not tested".to_string());
+            .unwrap_or_else(|| self.tr("Not tested").to_string());
         ui.colored_label(
             status_color(health == "Healthy"),
-            format!("Health: {health}"),
+            format!("{}: {health}", self.tr("Health")),
         );
         ui.horizontal(|ui| {
-            if ui.button("Save changes").clicked() {
+            if ui.button(self.tr("Save changes")).clicked() {
                 self.launch_admin_action(
                     ApiOperation::ProviderAction {
                         name: name.to_string(),
@@ -1008,7 +1263,7 @@ impl DesktopApp {
                     })),
                 );
             }
-            if ui.button("Test").clicked() {
+            if ui.button(self.tr("Test")).clicked() {
                 self.launch_admin_action(
                     ApiOperation::ProviderAction {
                         name: name.to_string(),
@@ -1019,7 +1274,7 @@ impl DesktopApp {
                     None,
                 );
             }
-            if ui.button("Sync").clicked() {
+            if ui.button(self.tr("Sync")).clicked() {
                 self.launch_admin_action(
                     ApiOperation::ProviderAction {
                         name: name.to_string(),
@@ -1032,10 +1287,10 @@ impl DesktopApp {
             }
         });
         ui.separator();
-        ui.label("Redacted provider settings");
+        ui.label(self.tr("Redacted provider settings"));
         render_json(
             ui,
-            "Configuration",
+            self.tr("Configuration"),
             &json!({
                 "auth_type": provider.get("auth_type"),
                 "api_version": provider.get("api_version"),
@@ -1047,7 +1302,7 @@ impl DesktopApp {
 
     fn draw_model_inspector(&mut self, ui: &mut egui::Ui, model_id: &str) {
         let Some(model) = self.find_model(model_id) else {
-            ui.label("Model is no longer present. Refresh the model list.");
+            ui.label(self.tr("Model is no longer present. Refresh the model list."));
             return;
         };
         ui.heading(model_id);
@@ -1059,22 +1314,24 @@ impl DesktopApp {
         ui.colored_label(
             status_color(bool_field(&model, "enabled")),
             if bool_field(&model, "enabled") {
-                "Enabled"
+                self.tr("Enabled")
             } else {
-                "Disabled"
+                self.tr("Disabled")
             },
         );
         ui.label(format!(
-            "Context window: {}",
+            "{}: {}",
+            self.tr("Context window"),
             format_optional(model.get("context_window"))
         ));
         ui.label(format!(
-            "Max output: {}",
+            "{}: {}",
+            self.tr("Max output"),
             format_optional(model.get("max_output_tokens"))
         ));
         render_json(
             ui,
-            "Capabilities and pricing",
+            self.tr("Capabilities and pricing"),
             &json!({
                 "capabilities": model.get("capabilities"),
                 "pricing": model.get("pricing"),
@@ -1083,9 +1340,9 @@ impl DesktopApp {
         );
         if ui
             .button(if bool_field(&model, "enabled") {
-                "Disable model"
+                self.tr("Disable model")
             } else {
-                "Enable model"
+                self.tr("Enable model")
             })
             .clicked()
         {
@@ -1100,7 +1357,7 @@ impl DesktopApp {
 
     fn draw_virtual_inspector(&mut self, ui: &mut egui::Ui, name: &str) {
         let Some(model) = self.find_virtual_model(name) else {
-            ui.label("Virtual model is no longer present. Refresh routing.");
+            ui.label(self.tr("Virtual model is no longer present. Refresh routing."));
             return;
         };
         ui.heading(name);
@@ -1117,13 +1374,14 @@ impl DesktopApp {
                     );
                 }
             });
-        ui.checkbox(&mut self.management.virtual_edit_enabled, "Enabled");
+        let enabled_label = self.tr("Enabled");
+        ui.checkbox(&mut self.management.virtual_edit_enabled, enabled_label);
         let targets = model
             .get("targets")
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
-        ui.label(format!("{targets} route target(s)"));
-        if ui.button("Save virtual model").clicked() {
+        ui.label(format!("{targets} {}", self.tr("route target(s)")));
+        if ui.button(self.tr("Save virtual model")).clicked() {
             self.launch_admin_action(
                 ApiOperation::RoutingAction(format!("{name} settings")),
                 "PATCH",
@@ -1138,9 +1396,9 @@ impl DesktopApp {
         }
         if self.section == AppSection::Routing {
             ui.separator();
-            ui.label("Routing validation");
+            ui.label(self.tr("Routing validation"));
             if self.management.routing_validation.is_empty() {
-                ui.colored_label(status_color(true), "No conflicts detected.");
+                ui.colored_label(status_color(true), self.tr("No conflicts detected."));
             } else {
                 for error in &self.management.routing_validation {
                     ui.colored_label(status_color(false), format!("• {error}"));
@@ -1156,12 +1414,12 @@ impl DesktopApp {
         target_id: &str,
     ) {
         let Some(target) = self.find_route_target(virtual_name, target_id) else {
-            ui.label("Route target is no longer present. Refresh routing.");
+            ui.label(self.tr("Route target is no longer present. Refresh routing."));
             return;
         };
-        ui.heading("Route target");
+        ui.heading(self.tr("Route target"));
         ui.strong(string_field(&target, "model_id"));
-        ui.label(format!("Virtual model: {virtual_name}"));
+        ui.label(format!("{}: {virtual_name}", self.tr("Virtual model")));
         ui.add(
             egui::TextEdit::singleline(&mut self.management.route_edit_priority)
                 .hint_text("Priority"),
@@ -1169,20 +1427,21 @@ impl DesktopApp {
         ui.add(
             egui::TextEdit::singleline(&mut self.management.route_edit_weight).hint_text("Weight"),
         );
-        ui.checkbox(&mut self.management.route_edit_enabled, "Enabled");
-        ui.label("Conditions");
+        let enabled_label = self.tr("Enabled");
+        ui.checkbox(&mut self.management.route_edit_enabled, enabled_label);
+        ui.label(self.tr("Conditions"));
         render_json(
             ui,
-            "Condition schema",
+            self.tr("Condition schema"),
             target.get("conditions").unwrap_or(&Value::Null),
         );
         render_json(
             ui,
-            "Static constraints",
+            self.tr("Static constraints"),
             target.get("constraints").unwrap_or(&Value::Null),
         );
         ui.horizontal(|ui| {
-            if ui.button("Save target").clicked() {
+            if ui.button(self.tr("Save target")).clicked() {
                 let priority = self.management.route_edit_priority.trim().parse::<i32>();
                 let weight = self.management.route_edit_weight.trim().parse::<u32>();
                 match (priority, weight) {
@@ -1211,7 +1470,7 @@ impl DesktopApp {
                     }
                 }
             }
-            if ui.button("Delete target").clicked() {
+            if ui.button(self.tr("Delete target")).clicked() {
                 self.launch_admin_action(
                     ApiOperation::RoutingAction(format!("{virtual_name} target delete")),
                     "DELETE",
@@ -1243,19 +1502,37 @@ impl DesktopApp {
 
     fn draw_overview(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label("Workspace health, routing inventory and recent control-plane activity.");
+            ui.label(
+                self.tr("Workspace health, routing inventory and recent control-plane activity."),
+            );
+            let pause_label = self.tr("Pause refresh");
+            ui.checkbox(&mut self.dashboard_paused, pause_label);
+            egui::ComboBox::from_id_salt("dashboard-refresh-rate")
+                .selected_text(format!("{}s", self.dashboard_refresh_seconds))
+                .show_ui(ui, |ui| {
+                    for seconds in [5_u64, 10, 30, 60] {
+                        ui.selectable_value(
+                            &mut self.dashboard_refresh_seconds,
+                            seconds,
+                            format!("{seconds}s"),
+                        );
+                    }
+                });
             if ui
-                .add_enabled(!self.api_busy, egui::Button::new("Load overview"))
+                .add_enabled(
+                    !self.api_busy,
+                    egui::Button::new(self.tr("Refresh dashboard")),
+                )
                 .clicked()
             {
-                self.launch_admin_get(ApiOperation::LoadOverview, "/api/v1/overview");
+                self.refresh_dashboard();
             }
         });
-        let Some(value) = self.management.overview.as_ref() else {
+        let Some(value) = self.management.overview.clone() else {
             draw_empty_state(
                 ui,
-                "No overview loaded",
-                "Use Load overview after entering an admin token.",
+                self.tr("Waiting for dashboard data"),
+                self.tr("Enter an admin token in Settings or Connection, then refresh."),
             );
             return;
         };
@@ -1268,7 +1545,12 @@ impl DesktopApp {
             {
                 stat_card(
                     column,
-                    key.replace('_', " ").as_str(),
+                    match key {
+                        "providers" => self.tr("Providers"),
+                        "models" => self.tr("Models"),
+                        "virtual_models" => self.tr("Virtual models"),
+                        _ => self.tr("API keys"),
+                    },
                     counts
                         .and_then(|items| items.get(key))
                         .map(format_value)
@@ -1278,17 +1560,136 @@ impl DesktopApp {
             }
         });
         ui.add_space(12.0);
-        ui.columns(2, |columns| {
+        ui.columns(3, |columns| {
             egui::Frame::group(columns[0].style()).show(&mut columns[0], |ui| {
-                ui.strong("Usage summary");
-                render_json(ui, "Totals", value.get("usage").unwrap_or(&Value::Null));
+                ui.strong(self.tr("Usage summary"));
+                let summary = self
+                    .management
+                    .usage
+                    .as_ref()
+                    .and_then(|usage| usage.get("summary"))
+                    .cloned()
+                    .unwrap_or_else(|| value.get("usage").cloned().unwrap_or(Value::Null));
+                for (label, field) in [
+                    (self.tr("Requests"), "requests"),
+                    (self.tr("Input tokens"), "input_tokens"),
+                    (self.tr("Output tokens"), "output_tokens"),
+                    (self.tr("Cost (micros)"), "cost_micros"),
+                ] {
+                    metric_pill(ui, label, format_optional(summary.get(field)));
+                }
             });
             egui::Frame::group(columns[1].style()).show(&mut columns[1], |ui| {
-                ui.strong("Suggested workflow");
-                ui.label("1. Configure Providers");
-                ui.label("2. Review Models");
-                ui.label("3. Drag models into Routing");
-                ui.label("4. Validate and save a virtual model");
+                ui.strong(self.tr("Provider health"));
+                let providers = self
+                    .management
+                    .providers
+                    .as_ref()
+                    .map(|data| data_array(data).to_vec())
+                    .unwrap_or_default();
+                if providers.is_empty() {
+                    ui.label(self.tr("No providers loaded"));
+                }
+                for provider in providers.iter().take(6) {
+                    let name = string_field(provider, "name");
+                    let state = self
+                        .management
+                        .provider_health
+                        .get(&name)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            if bool_field(provider, "enabled") {
+                                self.tr("Configured").to_string()
+                            } else {
+                                self.tr("Disabled").to_string()
+                            }
+                        });
+                    ui.horizontal(|ui| {
+                        ui.label(name);
+                        ui.colored_label(
+                            status_color(state == "Healthy" || state == "Configured"),
+                            state,
+                        );
+                    });
+                }
+            });
+            egui::Frame::group(columns[2].style()).show(&mut columns[2], |ui| {
+                ui.strong(self.tr("Gateway readiness"));
+                if let Some(snapshot) = self.snapshot.as_ref() {
+                    ui.colored_label(
+                        status_color(snapshot.health_ok),
+                        format!("Health: {}", snapshot.health),
+                    );
+                    ui.colored_label(
+                        status_color(snapshot.ready_ok),
+                        format!("Ready: {}", snapshot.ready),
+                    );
+                    ui.label(format!("Admin: {}", snapshot.admin_status));
+                } else {
+                    ui.label(self.tr("Status has not been checked."));
+                }
+            });
+        });
+        ui.add_space(12.0);
+        ui.columns(2, |columns| {
+            egui::Frame::group(columns[0].style()).show(&mut columns[0], |ui| {
+                ui.strong(self.tr("Routing targets"));
+                let virtual_models = self
+                    .management
+                    .virtual_models
+                    .as_ref()
+                    .map(|data| data_array(data).to_vec())
+                    .unwrap_or_default();
+                for virtual_model in virtual_models.iter().take(8) {
+                    let name = string_field(virtual_model, "id");
+                    let targets = virtual_model
+                        .get("targets")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.strong(name);
+                        ui.label(format!("{} {}", targets.len(), self.tr("targets")));
+                    });
+                    for target in targets.iter().take(4) {
+                        ui.label(format!(
+                            "  {} · p{} · {}",
+                            string_field(target, "model_id"),
+                            string_field_or(target, "priority", "?"),
+                            if bool_field(target, "enabled") {
+                                self.tr("enabled")
+                            } else {
+                                self.tr("disabled")
+                            },
+                        ));
+                    }
+                }
+                if virtual_models.is_empty() {
+                    ui.label(self.tr("No virtual models loaded"));
+                }
+            });
+            egui::Frame::group(columns[1].style()).show(&mut columns[1], |ui| {
+                ui.strong(self.tr("Recent requests"));
+                let logs = self
+                    .management
+                    .logs
+                    .as_ref()
+                    .map(|data| data_array(data).to_vec())
+                    .unwrap_or_default();
+                for log in logs.iter().take(8) {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(
+                            status_color(int_field(log, "status", 500) < 400),
+                            format!("{}", int_field(log, "status", 0)),
+                        );
+                        ui.label(string_field(log, "model"));
+                        ui.label(format!("{} ms", int_field(log, "latency_ms", 0)));
+                        ui.small(string_field(log, "created_at"));
+                    });
+                }
+                if logs.is_empty() {
+                    ui.label(self.tr("No recent requests"));
+                }
             });
         });
     }
@@ -1301,23 +1702,87 @@ impl DesktopApp {
             .map(|value| data_array(value).to_vec())
             .unwrap_or_default();
         ui.horizontal(|ui| {
-            ui.label("Upstream connections");
+            ui.label(self.tr("Upstream connections"));
             ui.text_edit_singleline(&mut self.management.provider_filter)
-                .on_hover_text("Filter provider cards");
-            if ui.button("Add provider").clicked() {
+                .on_hover_text(self.tr("Filter provider cards"));
+            let kinds = self
+                .management
+                .providers
+                .as_ref()
+                .map(|value| {
+                    data_array(value)
+                        .iter()
+                        .map(|provider| string_field(provider, "kind"))
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            egui::ComboBox::from_id_salt("provider-kind-filter")
+                .selected_text(if self.management.provider_kind_filter.is_empty() {
+                    self.tr("All kinds")
+                } else {
+                    &self.management.provider_kind_filter
+                })
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(
+                            self.management.provider_kind_filter.is_empty(),
+                            self.tr("All kinds"),
+                        )
+                        .clicked()
+                    {
+                        self.management.provider_kind_filter.clear();
+                    }
+                    for kind in kinds {
+                        ui.selectable_value(
+                            &mut self.management.provider_kind_filter,
+                            kind.clone(),
+                            kind,
+                        );
+                    }
+                });
+            egui::ComboBox::from_id_salt("provider-sort")
+                .selected_text(match self.management.provider_sort.as_str() {
+                    "kind" => self.tr("Sort: kind"),
+                    "health" => self.tr("Sort: health"),
+                    _ => self.tr("Sort: name"),
+                })
+                .show_ui(ui, |ui| {
+                    let sort_name = self.tr("Sort: name");
+                    let sort_kind = self.tr("Sort: kind");
+                    let sort_health = self.tr("Sort: health");
+                    ui.selectable_value(
+                        &mut self.management.provider_sort,
+                        "name".to_string(),
+                        sort_name,
+                    );
+                    ui.selectable_value(
+                        &mut self.management.provider_sort,
+                        "kind".to_string(),
+                        sort_kind,
+                    );
+                    ui.selectable_value(
+                        &mut self.management.provider_sort,
+                        "health".to_string(),
+                        sort_health,
+                    );
+                });
+            if ui.button(self.tr("Add provider")).clicked() {
                 self.management.inspector = InspectorSelection::NewProvider;
             }
-            if ui.button("Refresh").clicked() {
+            if ui.button(self.tr("Refresh")).clicked() {
                 self.launch_admin_get(ApiOperation::LoadProviders, "/api/v1/providers");
                 self.launch_admin_get(ApiOperation::LoadModels, "/api/v1/models");
             }
-            ui.checkbox(&mut self.management.provider_group_by_kind, "Group by kind");
+            let group_label = self.tr("Group by kind");
+            ui.checkbox(&mut self.management.provider_group_by_kind, group_label);
         });
         if rows.is_empty() {
             draw_empty_state(
                 ui,
-                "No providers loaded",
-                "Refresh after connecting to the Admin API.",
+                self.tr("No providers loaded"),
+                self.tr("Refresh after connecting to the Admin API."),
             );
             return;
         }
@@ -1332,6 +1797,10 @@ impl DesktopApp {
                     || string_field(provider, "kind")
                         .to_lowercase()
                         .contains(&filter)
+            })
+            .filter(|provider| {
+                self.management.provider_kind_filter.is_empty()
+                    || string_field(provider, "kind") == self.management.provider_kind_filter
             })
             .collect::<Vec<_>>();
         if self.management.provider_group_by_kind {
@@ -1350,7 +1819,23 @@ impl DesktopApp {
                 }
             }
         } else {
-            visible.sort_by_key(|provider| string_field(provider, "name"));
+            visible.sort_by_key(|provider| match self.management.provider_sort.as_str() {
+                "kind" => format!(
+                    "{}:{}",
+                    string_field(provider, "kind"),
+                    string_field(provider, "name")
+                ),
+                "health" => format!(
+                    "{}:{}",
+                    self.management
+                        .provider_health
+                        .get(&string_field(provider, "name"))
+                        .cloned()
+                        .unwrap_or_default(),
+                    string_field(provider, "name")
+                ),
+                _ => string_field(provider, "name"),
+            });
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for provider in visible {
                     self.draw_provider_card(ui, provider);
@@ -1370,6 +1855,7 @@ impl DesktopApp {
             .unwrap_or_else(|| "Not tested".to_string());
         let model_count = self.provider_model_count(&name);
         let credential_count = Self::provider_credential_count(&provider);
+        let recent_activity = self.management.provider_activity.get(&name).cloned();
         let card = egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let response = ui.selectable_label(
@@ -1385,23 +1871,31 @@ impl DesktopApp {
                 ui.label(string_field(&provider, "kind"));
                 ui.colored_label(
                     status_color(enabled),
-                    if enabled { "Enabled" } else { "Disabled" },
+                    if enabled {
+                        self.tr("Enabled")
+                    } else {
+                        self.tr("Disabled")
+                    },
                 );
                 ui.colored_label(
                     status_color(health == "Healthy"),
-                    format!("Health: {health}"),
+                    format!("{}: {health}", self.tr("Health")),
                 );
             });
             ui.label(string_field(&provider, "base_url"));
             ui.horizontal_wrapped(|ui| {
-                metric_pill(ui, "Models", model_count.to_string());
-                metric_pill(ui, "Credentials", credential_count.to_string());
-                metric_pill(ui, "Auth", string_field(&provider, "auth_type"));
-                if ui.button("Inspect").clicked() {
+                metric_pill(ui, self.tr("Models"), model_count.to_string());
+                metric_pill(ui, self.tr("Credentials"), credential_count.to_string());
+                metric_pill(ui, self.tr("Auth"), string_field(&provider, "auth_type"));
+                if ui.button(self.tr("Inspect")).clicked() {
                     self.select_provider(name.clone());
                 }
                 if ui
-                    .button(if enabled { "Disable" } else { "Enable" })
+                    .button(if enabled {
+                        self.tr("Disable")
+                    } else {
+                        self.tr("Enable")
+                    })
                     .clicked()
                 {
                     self.launch_admin_action(
@@ -1414,7 +1908,7 @@ impl DesktopApp {
                         Some(json!({ "enabled": !enabled })),
                     );
                 }
-                if ui.button("Test").clicked() {
+                if ui.button(self.tr("Test")).clicked() {
                     self.launch_admin_action(
                         ApiOperation::ProviderAction {
                             name: name.clone(),
@@ -1425,7 +1919,7 @@ impl DesktopApp {
                         None,
                     );
                 }
-                if ui.button("Sync").clicked() {
+                if ui.button(self.tr("Sync")).clicked() {
                     self.launch_admin_action(
                         ApiOperation::ProviderAction {
                             name: name.clone(),
@@ -1436,6 +1930,52 @@ impl DesktopApp {
                         None,
                     );
                 }
+            });
+            ui.collapsing(self.tr("Connection and model details"), |ui| {
+                ui.label(format!("Base URL: {}", string_field(&provider, "base_url")));
+                ui.label(format!(
+                    "Provider kind: {}",
+                    string_field(&provider, "kind")
+                ));
+                ui.label(format!(
+                    "{}: {}",
+                    self.tr("Last test / sync"),
+                    recent_activity
+                        .as_deref()
+                        .unwrap_or(self.tr("No recent operation"))
+                ));
+                let models = self
+                    .management
+                    .models
+                    .as_ref()
+                    .map(|value| {
+                        data_array(value)
+                            .iter()
+                            .filter(|model| provider_name(&string_field(model, "id")) == name)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                ui.label(format!("{} ({})", self.tr("Models"), models.len()));
+                for model in models {
+                    ui.horizontal(|ui| {
+                        ui.monospace(string_field(&model, "id"));
+                        ui.label(format!(
+                            "ctx {}",
+                            format_optional(model.get("context_window"))
+                        ));
+                        ui.label(if bool_field(&model, "enabled") {
+                            self.tr("Active")
+                        } else {
+                            self.tr("Disabled")
+                        });
+                    });
+                }
+                render_json(
+                    ui,
+                    self.tr("Credential metadata (redacted)"),
+                    provider.get("credentials").unwrap_or(&Value::Null),
+                );
             });
         });
         let _ = card;
@@ -1449,13 +1989,13 @@ impl DesktopApp {
             .map(|value| data_array(value).to_vec())
             .unwrap_or_default();
         ui.horizontal(|ui| {
-            ui.label("Model resources");
+            ui.label(self.tr("Model resources"));
             ui.text_edit_singleline(&mut self.management.model_search);
-            ui.label("Provider");
+            ui.label(self.tr("Provider"));
             let providers = self.provider_names();
             egui::ComboBox::from_id_salt("model-provider-filter")
                 .selected_text(if self.management.model_provider_filter.is_empty() {
-                    "All providers".to_string()
+                    self.tr("All providers").to_string()
                 } else {
                     self.management.model_provider_filter.clone()
                 })
@@ -1463,7 +2003,7 @@ impl DesktopApp {
                     if ui
                         .selectable_label(
                             self.management.model_provider_filter.is_empty(),
-                            "All providers",
+                            self.tr("All providers"),
                         )
                         .clicked()
                     {
@@ -1481,15 +2021,15 @@ impl DesktopApp {
                         }
                     }
                 });
-            if ui.button("Refresh").clicked() {
+            if ui.button(self.tr("Refresh")).clicked() {
                 self.launch_admin_get(ApiOperation::LoadModels, "/api/v1/models");
             }
         });
         if rows.is_empty() {
             draw_empty_state(
                 ui,
-                "No model resources loaded",
-                "Refresh after syncing a provider.",
+                self.tr("No model resources loaded"),
+                self.tr("Refresh after syncing a provider."),
             );
             return;
         }
@@ -1554,19 +2094,27 @@ impl DesktopApp {
                 ui.monospace(&id);
                 ui.colored_label(
                     status_color(enabled),
-                    if enabled { "Active" } else { "Disabled" },
+                    if enabled {
+                        self.tr("Active")
+                    } else {
+                        self.tr("Disabled")
+                    },
                 );
             });
             ui.horizontal_wrapped(|ui| {
-                metric_pill(ui, "Context", format_optional(model.get("context_window")));
-                metric_pill(ui, "Source", string_field(&model, "source"));
+                metric_pill(
+                    ui,
+                    self.tr("Context"),
+                    format_optional(model.get("context_window")),
+                );
+                metric_pill(ui, self.tr("Source"), string_field(&model, "source"));
                 for capability in capabilities.iter().take(6) {
                     capability_pill(ui, capability);
                 }
-                if ui.button("Inspect").clicked() {
+                if ui.button(self.tr("Inspect")).clicked() {
                     self.select_model(id.clone());
                 }
-                if ui.button("Add to routing").clicked() {
+                if ui.button(self.tr("Add to routing")).clicked() {
                     self.section = AppSection::Routing;
                     self.management.inspector = InspectorSelection::None;
                     self.message = format!("Drag {id} onto the selected routing canvas.");
@@ -1596,7 +2144,7 @@ impl DesktopApp {
             .map(|value| data_array(value).to_vec())
             .unwrap_or_default();
         ui.horizontal(|ui| {
-            ui.label("Virtual model");
+            ui.label(self.tr("Virtual model"));
             let selected = if self.management.selected_virtual_model.is_empty() {
                 "Choose a virtual model".to_string()
             } else {
@@ -1615,26 +2163,26 @@ impl DesktopApp {
                         }
                     }
                 });
-            if ui.button("New virtual model").clicked() {
+            if ui.button(self.tr("New virtual model")).clicked() {
                 self.management.inspector = InspectorSelection::NewVirtualModel;
             }
-            if ui.button("Refresh").clicked() {
+            if ui.button(self.tr("Refresh")).clicked() {
                 self.launch_admin_get(ApiOperation::LoadVirtualModels, "/api/v1/virtual-models");
                 self.launch_admin_get(ApiOperation::LoadModels, "/api/v1/models");
             }
-            if ui.button("Validate").clicked() {
+            if ui.button(self.tr("Validate")).clicked() {
                 self.validate_selected_routing();
             }
             if ui
                 .add_enabled(
                     !self.api_busy && self.management.routing_dirty,
-                    egui::Button::new("Save routing order"),
+                    egui::Button::new(self.tr("Save routing order")),
                 )
                 .clicked()
             {
                 self.save_routing_order();
             }
-            if ui.button("Cancel layout").clicked() {
+            if ui.button(self.tr("Cancel layout")).clicked() {
                 self.management.routing_positions.clear();
                 self.management.routing_priority_drafts.clear();
                 self.management.routing_validation.clear();
@@ -1645,8 +2193,8 @@ impl DesktopApp {
         if self.management.selected_virtual_model.is_empty() {
             draw_empty_state(
                 ui,
-                "No virtual model selected",
-                "Create or refresh a virtual model, then select it to open the canvas.",
+                self.tr("No virtual model selected"),
+                self.tr("Create or refresh a virtual model, then select it to open the canvas."),
             );
             return;
         }
@@ -1657,8 +2205,8 @@ impl DesktopApp {
         else {
             draw_empty_state(
                 ui,
-                "Virtual model not found",
-                "Refresh the routing workspace.",
+                self.tr("Virtual model not found"),
+                self.tr("Refresh the routing workspace."),
             );
             return;
         };
@@ -1682,7 +2230,7 @@ impl DesktopApp {
             ui.separator();
             ui.colored_label(
                 status_color(false),
-                "Routing requires attention before saving:",
+                self.tr("Routing requires attention before saving:"),
             );
             for error in &self.management.routing_validation {
                 ui.label(format!("• {error}"));
@@ -1692,8 +2240,8 @@ impl DesktopApp {
 
     fn draw_route_palette(&mut self, ui: &mut egui::Ui) {
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.heading("Model palette");
-            ui.small("Drag a model card onto the canvas to add it as a target.");
+            ui.heading(self.tr("Model palette"));
+            ui.small(self.tr("Drag a model card onto the canvas to add it as a target."));
             let search = self.management.model_search.to_lowercase();
             let provider_filter = self.management.model_provider_filter.clone();
             let models = self
@@ -1747,7 +2295,7 @@ impl DesktopApp {
                     string_field(virtual_model, "id"),
                     string_field(virtual_model, "strategy")
                 ));
-                ui.small("Drag nodes to change their visual order. Save the selected node in the Inspector to persist priority/weight.");
+                ui.small(self.tr("Drag nodes to change their visual order. Save the selected node in the Inspector to persist priority/weight."));
                 let desired = egui::vec2(canvas_width, 520.0);
                 let (canvas_rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
                 let painter = ui.painter_at(canvas_rect);
@@ -2042,21 +2590,21 @@ impl DesktopApp {
 
     fn draw_api_keys(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label("Client credentials");
-            if ui.button("Create API key").clicked() {
+            ui.label(self.tr("Client credentials"));
+            if ui.button(self.tr("Create API key")).clicked() {
                 self.management.inspector = InspectorSelection::None;
                 self.message =
                     "Use the API key editor below to create a scoped client key.".to_string();
             }
-            if ui.button("Refresh").clicked() {
+            if ui.button(self.tr("Refresh")).clicked() {
                 self.launch_admin_get(ApiOperation::LoadKeys, "/api/v1/keys");
             }
         });
         ui.collapsing("Create client key", |ui| {
             ui.horizontal(|ui| {
-                ui.label("Name");
+                ui.label(self.tr("Name"));
                 ui.text_edit_singleline(&mut self.management.key_name);
-                if ui.button("Create").clicked() {
+                if ui.button(self.tr("Create")).clicked() {
                     let name = self.management.key_name.trim().to_string();
                     if name.is_empty() {
                         self.message = "API key name is required.".to_string();
@@ -2096,7 +2644,7 @@ impl DesktopApp {
                             status_color(enabled),
                             if enabled { "Active" } else { "Revoked" },
                         );
-                        if enabled && ui.button("Revoke").clicked() {
+                        if enabled && ui.button(self.tr("Revoke")).clicked() {
                             self.launch_admin_action(
                                 ApiOperation::KeyAction(id.clone()),
                                 "POST",
@@ -2116,10 +2664,92 @@ impl DesktopApp {
     }
 
     fn draw_settings(&mut self, ui: &mut egui::Ui) {
+        ui.heading(self.tr("Preferences"));
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(self.tr("Language"));
+                egui::ComboBox::from_id_salt("desktop-language")
+                    .selected_text(self.settings.language.label())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.settings.language,
+                            Language::Chinese,
+                            Language::Chinese.label(),
+                        );
+                        ui.selectable_value(
+                            &mut self.settings.language,
+                            Language::English,
+                            Language::English.label(),
+                        );
+                    });
+                ui.label(self.tr("UI scale"));
+                egui::ComboBox::from_id_salt("desktop-scale")
+                    .selected_text(format!("{}%", self.settings.scale_percent))
+                    .show_ui(ui, |ui| {
+                        for scale in [80_u16, 90, 100, 110, 125, 150] {
+                            ui.selectable_value(
+                                &mut self.settings.scale_percent,
+                                scale,
+                                format!("{scale}%"),
+                            );
+                        }
+                    });
+                if ui.button(self.tr("Save preferences")).clicked() {
+                    self.save_settings();
+                }
+            });
+        });
+        ui.add_space(10.0);
+        ui.heading(self.tr("Local API connection"));
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            egui::Grid::new("local-api-settings")
+                .num_columns(2)
+                .spacing([12.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label(self.tr("API base URL"));
+                    ui.text_edit_singleline(&mut self.api_base_url);
+                    ui.end_row();
+                    ui.label(self.tr("Listen host"));
+                    ui.text_edit_singleline(&mut self.listen_host);
+                    ui.end_row();
+                    ui.label(self.tr("Listen port"));
+                    ui.text_edit_singleline(&mut self.port);
+                    ui.end_row();
+                    ui.label(self.tr("Data directory"));
+                    ui.text_edit_singleline(&mut self.data_dir);
+                    ui.end_row();
+                    ui.label(self.tr("Admin token (memory only)"));
+                    ui.add(egui::TextEdit::singleline(&mut self.admin_token).password(true));
+                    ui.end_row();
+                });
+            let remote_label = self.tr("Allow remote connections when starting local serve");
+            ui.checkbox(&mut self.allow_remote, remote_label);
+            ui.label(self.tr("Remote binding exposes the gateway on your network; use a firewall and protect the admin token."));
+            let base = self.service_url().unwrap_or_else(|_| self.tr("Invalid API base URL").to_string());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Health: {base}/healthz"));
+                ui.label(format!("Ready: {base}/readyz"));
+                ui.label(format!("Status: {base}/api/v1/status"));
+            });
+            ui.horizontal(|ui| {
+                if ui.button(self.tr("Check connection")).clicked() {
+                    self.refresh_status();
+                    self.launch_admin_get(ApiOperation::LoadStatus, "/api/v1/status");
+                }
+                if ui.button(self.tr("Save connection settings")).clicked() {
+                    self.save_settings();
+                }
+                if ui.button(self.tr("Initialize data directory")).clicked() {
+                    self.initialize_data_dir();
+                }
+            });
+        });
+        ui.add_space(10.0);
+        ui.heading(self.tr("Runtime and security"));
         ui.horizontal(|ui| {
-            ui.label("Runtime and security");
-            if ui.button("Refresh status").clicked() {
+            if ui.button(self.tr("Refresh status")).clicked() {
                 self.launch_admin_get(ApiOperation::LoadStatus, "/api/v1/status");
+                self.refresh_status();
             }
         });
         if let Some(value) = self.management.status.as_ref() {
@@ -2127,23 +2757,23 @@ impl DesktopApp {
         } else {
             draw_empty_state(
                 ui,
-                "No status loaded",
-                "Refresh status to inspect runtime configuration.",
+                self.tr("No status loaded"),
+                self.tr("Refresh status to inspect runtime configuration."),
             );
         }
         ui.separator();
-        ui.small("Admin tokens, client keys, and provider secrets are held in process memory by this desktop window.");
+        ui.small(self.tr("Admin tokens, client keys, and provider secrets are held in process memory by this desktop window."));
     }
 
     fn draw_playground(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label("Send a client request without leaving the workspace.");
+            ui.label(self.tr("Send a client request without leaving the workspace."));
             ui.colored_label(
                 status_color(!self.playground.api_key.trim().is_empty()),
                 if self.playground.api_key.trim().is_empty() {
-                    "Client key missing"
+                    self.tr("Client key missing")
                 } else {
-                    "Client key loaded"
+                    self.tr("Client key loaded")
                 },
             );
         });
@@ -2152,10 +2782,10 @@ impl DesktopApp {
                 .num_columns(2)
                 .spacing([12.0, 8.0])
                 .show(ui, |ui| {
-                    ui.label("Client API key");
+                    ui.label(self.tr("Client API key"));
                     ui.add(egui::TextEdit::singleline(&mut self.playground.api_key).password(true));
                     ui.end_row();
-                    ui.label("Protocol");
+                    ui.label(self.tr("Protocol"));
                     egui::ComboBox::from_id_salt("playground-protocol")
                         .selected_text(self.playground.protocol.label())
                         .show_ui(ui, |ui| {
@@ -2171,13 +2801,13 @@ impl DesktopApp {
                             );
                         });
                     ui.end_row();
-                    ui.label("Model");
+                    ui.label(self.tr("Model"));
                     ui.text_edit_singleline(&mut self.playground.model);
                     ui.end_row();
-                    ui.label("System / instructions");
+                    ui.label(self.tr("System / instructions"));
                     ui.text_edit_multiline(&mut self.playground.system);
                     ui.end_row();
-                    ui.label("Prompt");
+                    ui.label(self.tr("Prompt"));
                     ui.text_edit_multiline(&mut self.playground.prompt);
                     ui.end_row();
                 });
@@ -2185,7 +2815,7 @@ impl DesktopApp {
                 if ui
                     .add_enabled(
                         !self.api_busy && !self.playground.api_key.trim().is_empty(),
-                        egui::Button::new("Load models"),
+                        egui::Button::new(self.tr("Load models")),
                     )
                     .clicked()
                 {
@@ -2197,7 +2827,7 @@ impl DesktopApp {
                             && !self.playground.api_key.trim().is_empty()
                             && !self.playground.model.trim().is_empty()
                             && !self.playground.prompt.trim().is_empty(),
-                        egui::Button::new("Send request"),
+                        egui::Button::new(self.tr("Send request")),
                     )
                     .clicked()
                 {
@@ -2275,8 +2905,23 @@ impl DesktopApp {
 
 impl eframe::App for DesktopApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        let zoom = f32::from(self.settings.scale_percent.clamp(80, 150)) / 100.0;
+        if (context.zoom_factor() - zoom).abs() > f32::EPSILON {
+            context.set_zoom_factor(zoom);
+        }
         self.poll_status();
         self.poll_api();
+        self.persist_settings_if_changed();
+        if self.section == AppSection::Overview
+            && !self.dashboard_paused
+            && !self.api_busy
+            && !self.admin_token.trim().is_empty()
+            && self
+                .last_dashboard_refresh
+                .is_none_or(|last| last.elapsed().as_secs() >= self.dashboard_refresh_seconds)
+        {
+            self.refresh_dashboard();
+        }
         context.request_repaint_after(Duration::from_millis(200));
 
         egui::TopBottomPanel::top("workspace-topbar")
@@ -2345,6 +2990,13 @@ async fn fetch_status(base_url: &str, token: &str) -> Result<ServiceSnapshot> {
         .context("health request failed")?;
     let health_status = health_response.status();
     let health_ok = health_status.is_success();
+    let ready_response = client
+        .get(format!("{base_url}/readyz"))
+        .send()
+        .await
+        .context("readiness request failed")?;
+    let ready_status = ready_response.status();
+    let ready_ok = ready_status.is_success();
     let admin_status = if token.trim().is_empty() {
         "not checked: enter an admin token".to_string()
     } else {
@@ -2358,9 +3010,14 @@ async fn fetch_status(base_url: &str, token: &str) -> Result<ServiceSnapshot> {
     };
     Ok(ServiceSnapshot {
         health: health_status.to_string(),
+        ready: ready_status.to_string(),
         admin_status: admin_status.clone(),
-        details: format!("Health {}; admin status {}.", health_status, admin_status),
+        details: format!(
+            "Health {}; ready {}; admin status {}.",
+            health_status, ready_status, admin_status
+        ),
         health_ok,
+        ready_ok,
     })
 }
 
@@ -2469,6 +3126,223 @@ fn data_array(value: &Value) -> &[Value] {
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[])
+}
+
+fn translate(language: Language, english: &'static str) -> &'static str {
+    if language == Language::English {
+        return english;
+    }
+    match english {
+        "Overview" => "总览",
+        "Providers" => "提供商",
+        "Models" => "模型",
+        "Routing" => "路由",
+        "API Keys" => "API 密钥",
+        "Playground" => "试用区",
+        "Settings" => "设置",
+        "Workspace overview" => "工作区总览",
+        "Upstream workspace" => "上游服务",
+        "Model resources" => "模型资源",
+        "Routing orchestration" => "路由编排",
+        "Client access" => "客户端访问",
+        "Request laboratory" => "请求实验室",
+        "Gateway configuration" => "网关配置",
+        "Workspace" => "工作区",
+        "models" => "个模型",
+        "credentials" => "个凭据",
+        "Enabled" => "已启用",
+        "Health" => "健康状态",
+        "Not tested" => "尚未测试",
+        "Save changes" => "保存更改",
+        "Test" => "测试",
+        "Sync" => "同步",
+        "Redacted provider settings" => "提供商设置（敏感字段已隐藏）",
+        "Configuration" => "配置",
+        "Context window" => "上下文窗口",
+        "Max output" => "最大输出",
+        "Capabilities and pricing" => "能力和价格",
+        "Disable model" => "停用模型",
+        "Enable model" => "启用模型",
+        "route target(s)" => "个路由目标",
+        "No conflicts detected." => "未发现冲突。",
+        "Route target" => "路由目标",
+        "Virtual model" => "虚拟模型",
+        "Conditions" => "条件",
+        "Condition schema" => "条件结构",
+        "Static constraints" => "静态约束",
+        "Save target" => "保存目标",
+        "Delete target" => "删除目标",
+        "Upstream connections" => "上游连接",
+        "Filter provider cards" => "筛选提供商卡片",
+        "Add provider" => "添加提供商",
+        "Refresh" => "刷新",
+        "Group by kind" => "按类型分组",
+        "Refresh after connecting to the Admin API." => "连接管理 API 后刷新。",
+        "Credentials" => "凭据",
+        "Auth" => "认证方式",
+        "Inspect" => "查看",
+        "Disable" => "停用",
+        "Enable" => "启用",
+        "All providers" => "所有提供商",
+        "Provider" => "提供商",
+        "Context" => "上下文",
+        "Source" => "来源",
+        "Add to routing" => "添加到路由",
+        "No model resources loaded" => "尚未加载模型资源",
+        "Refresh after syncing a provider." => "同步提供商后刷新。",
+        "New virtual model" => "新建虚拟模型",
+        "Validate" => "验证",
+        "Save routing order" => "保存路由顺序",
+        "Cancel layout" => "取消布局更改",
+        "No virtual model selected" => "未选择虚拟模型",
+        "Create or refresh a virtual model, then select it to open the canvas." => "创建或刷新虚拟模型，然后选择它打开编排画布。",
+        "Virtual model not found" => "未找到虚拟模型",
+        "Refresh the routing workspace." => "请刷新路由工作区。",
+        "Routing requires attention before saving:" => "保存前需要处理以下路由问题：",
+        "Model palette" => "模型面板",
+        "Drag a model card onto the canvas to add it as a target." => "将模型卡片拖到画布以添加为路由目标。",
+        "Drag nodes to change their visual order. Save the selected node in the Inspector to persist priority/weight." => "拖动节点调整顺序。请在检查器中保存节点以持久化优先级和权重。",
+        "Client credentials" => "客户端凭据",
+        "Create API key" => "创建 API 密钥",
+        "Name" => "名称",
+        "Create" => "创建",
+        "Revoke" => "撤销",
+        "Send a client request without leaving the workspace." => "无需离开工作区即可发送客户端请求。",
+        "Client key missing" => "缺少客户端密钥",
+        "Client key loaded" => "已载入客户端密钥",
+        "Client API key" => "客户端 API 密钥",
+        "Protocol" => "协议",
+        "System / instructions" => "系统提示 / 指令",
+        "Prompt" => "提示词",
+        "Load models" => "加载模型",
+        "Send request" => "发送请求",
+        "Select a provider, model, virtual model, or route node to inspect it." => "选择提供商、模型、虚拟模型或路由节点以查看详情。",
+        "Drag a model from the palette onto the canvas to add a route target." => "从模型面板拖动模型到画布以添加路由目标。",
+        "Create a provider connection" => "创建提供商连接",
+        "Stable provider identifier" => "稳定的提供商标识",
+        "Create provider" => "创建提供商",
+        "Create a virtual model" => "创建虚拟模型",
+        "Targets can be added from the Routing palette after creation." => "创建后可从路由模型面板添加目标。",
+        "Create virtual model" => "创建虚拟模型",
+        "Provider is no longer present. Refresh the provider list." => "提供商已不存在，请刷新列表。",
+        "Model is no longer present. Refresh the model list." => "模型已不存在，请刷新列表。",
+        "Virtual model is no longer present. Refresh routing." => "虚拟模型已不存在，请刷新路由。",
+        "Route target is no longer present. Refresh routing." => "路由目标已不存在，请刷新路由。",
+        "Scale" => "缩放",
+        "Gateway address" => "网关地址",
+        "Credentials remain in memory" => "凭据仅保存在内存",
+        "Initialize data dir" => "初始化数据目录",
+        "Initialize data directory" => "初始化数据目录",
+        "Open Web UI helper" => "打开网页管理界面",
+        "The browser helper is optional; Management and Playground run here." => "浏览器辅助入口为可选项；管理和试用功能均在此窗口运行。",
+        "Inspector" => "检查器",
+        "Selected resource" => "当前资源",
+        "Settings saved to" => "设置已保存至",
+        "Dashboard refreshed." => "仪表盘已刷新。",
+        "Workspace health, routing inventory and recent control-plane activity." => "工作区健康状态、路由资源和近期控制面活动。",
+        "Pause refresh" => "暂停刷新",
+        "Refresh dashboard" => "刷新仪表盘",
+        "Waiting for dashboard data" => "等待仪表盘数据",
+        "Enter an admin token in Settings or Connection, then refresh." => "请在设置或连接面板输入管理员令牌，然后刷新。",
+        "Virtual models" => "虚拟模型",
+        "API keys" => "API 密钥",
+        "Usage summary" => "用量概览",
+        "Requests" => "请求数",
+        "Input tokens" => "输入 Token",
+        "Output tokens" => "输出 Token",
+        "Cost (micros)" => "成本（微单位）",
+        "Provider health" => "提供商健康状态",
+        "No providers loaded" => "尚未加载提供商",
+        "Configured" => "已配置",
+        "Disabled" => "已禁用",
+        "Gateway readiness" => "网关就绪状态",
+        "Status has not been checked." => "尚未检查状态。",
+        "Routing targets" => "路由目标",
+        "targets" => "个目标",
+        "enabled" => "已启用",
+        "disabled" => "已禁用",
+        "No virtual models loaded" => "尚未加载虚拟模型",
+        "Recent requests" => "近期请求",
+        "No recent requests" => "没有近期请求",
+        "All kinds" => "所有类型",
+        "Sort: kind" => "排序：类型",
+        "Sort: health" => "排序：健康状态",
+        "Sort: name" => "排序：名称",
+        "Connection and model details" => "连接和模型详情",
+        "Last test / sync" => "最近测试 / 同步",
+        "No recent operation" => "暂无操作记录",
+        "Active" => "运行中",
+        "Credential metadata (redacted)" => "凭据元数据（已隐藏）",
+        "Preferences" => "偏好设置",
+        "Language" => "语言",
+        "UI scale" => "界面缩放",
+        "Save preferences" => "保存偏好",
+        "Local API connection" => "本地 API 连接",
+        "API base URL" => "API 基础 URL",
+        "Listen host" => "监听主机",
+        "Listen port" => "监听端口",
+        "Admin token (memory only)" => "管理员令牌（仅内存）",
+        "Allow remote connections when starting local serve" => "启动本地服务时允许远程连接",
+        "Remote binding exposes the gateway on your network; use a firewall and protect the admin token." => "远程监听会将网关暴露到网络；请配置防火墙并保护管理员令牌。",
+        "Invalid API base URL" => "API 基础 URL 无效",
+        "Check connection" => "检查连接",
+        "Save connection settings" => "保存连接设置",
+        "Runtime and security" => "运行状态和安全",
+        "No status loaded" => "尚未加载状态",
+        "Refresh status to inspect runtime configuration." => "刷新状态以检查运行时配置。",
+        "Admin tokens, client keys, and provider secrets are held in process memory by this desktop window." => "管理员令牌、客户端密钥和提供商密钥仅保存在此桌面窗口的进程内存中。",
+        _ => english,
+    }
+}
+
+fn load_desktop_settings() -> (PathBuf, DesktopSettings, Option<String>) {
+    let path = ProjectDirs::from("com", "OpenResponsor", "OpenResponsor")
+        .map(|directories| directories.config_dir().join("desktop.json"))
+        .unwrap_or_else(|| PathBuf::from(".openresponsor-desktop").join("desktop.json"));
+    match fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<DesktopSettings>(&bytes) {
+            Ok(mut settings) => {
+                settings.scale_percent = settings.scale_percent.clamp(80, 150);
+                (path, settings, None)
+            }
+            Err(error) => (
+                path,
+                DesktopSettings::default(),
+                Some(format!("Desktop settings could not be read: {error}")),
+            ),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            (path, DesktopSettings::default(), None)
+        }
+        Err(error) => (
+            path,
+            DesktopSettings::default(),
+            Some(format!("Desktop settings could not be loaded: {error}")),
+        ),
+    }
+}
+
+fn validate_api_base_url(value: &str) -> Result<String> {
+    let value = value.trim().trim_end_matches('/');
+    let valid_scheme = value.starts_with("http://") || value.starts_with("https://");
+    if !valid_scheme
+        || value.chars().any(char::is_whitespace)
+        || value.contains('?')
+        || value.contains('#')
+    {
+        bail!("API base URL must be an http(s) URL without query or fragment");
+    }
+    let authority = value
+        .split_once("://")
+        .map(|(_, remainder)| remainder)
+        .unwrap_or_default()
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        bail!("API base URL must include a host and must not contain user credentials");
+    }
+    Ok(value.to_string())
 }
 
 fn string_field(value: &Value, field: &str) -> String {
@@ -2675,7 +3549,10 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_server_binary, encode_path, validate_host, validate_route_graph};
+    use super::{
+        default_server_binary, encode_path, translate, validate_api_base_url, validate_host,
+        validate_route_graph, DesktopSettings, Language,
+    };
     use serde_json::json;
     use std::collections::HashMap;
 
@@ -2712,5 +3589,34 @@ mod tests {
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.starts_with("openresponsor")));
+    }
+
+    #[test]
+    fn chinese_is_the_default_and_translates_core_labels() {
+        assert_eq!(Language::default(), Language::Chinese);
+        assert_eq!(translate(Language::Chinese, "Overview"), "总览");
+        assert_eq!(translate(Language::English, "Overview"), "Overview");
+    }
+
+    #[test]
+    fn settings_defaults_are_non_sensitive_and_have_scale() {
+        let settings = DesktopSettings::default();
+        assert_eq!(settings.scale_percent, 100);
+        assert!(!settings.allow_remote);
+        let encoded = serde_json::to_string(&settings).expect("settings json");
+        assert!(!encoded.contains("token"));
+        assert!(!encoded.contains("secret"));
+        assert!(!encoded.contains("api_key"));
+    }
+
+    #[test]
+    fn validates_api_base_urls_without_credentials_or_fragments() {
+        assert_eq!(
+            validate_api_base_url("http://127.0.0.1:8787/").expect("url"),
+            "http://127.0.0.1:8787"
+        );
+        assert!(validate_api_base_url("https://example.test/api?token=x").is_err());
+        assert!(validate_api_base_url("https://user@example.test").is_err());
+        assert!(validate_api_base_url("gateway.example.test").is_err());
     }
 }

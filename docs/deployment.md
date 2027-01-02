@@ -121,6 +121,12 @@ capability labels. Routing provides an egui drag and drop canvas: drag a model
 from the palette onto a selected virtual model, move route nodes, inspect
 priority/weight/conditions/constraints, validate duplicate or empty routes, and
 save route order through the Admin API. The desktop edits no SQLite directly.
+The Overview page refreshes health/readiness, Admin status, provider health,
+route targets, usage totals, and recent request logs through existing Admin API
+endpoints. It supports pause and 5/10/30/60 second refresh intervals. Settings
+supports Chinese and English (Chinese by default), 80/90/100/110/125/150%
+interface scaling, an explicit API base URL, local listen host/port, remote
+binding warnings, and visible `/healthz`, `/readyz`, and status URLs.
 
 ```text
 cargo build --locked --release --bin openresponsor --bin openresponsor-desktop
@@ -133,6 +139,10 @@ server binary path. `Initialize data dir` runs the local `openresponsor init`
 command and holds a newly generated admin token in memory. `Start local serve`
 and `Stop local serve` manage only the process started by this window; the
 window can also refresh health/status for an already running gateway.
+The Settings page can save the API base URL and local listen configuration.
+The desktop persists only language, scale, connection metadata and layout
+preferences in the operating system user configuration directory. Admin tokens,
+client keys, and provider secrets are never included in that file.
 
 For a Windows 11 x64 artifact directory at the repository root:
 
