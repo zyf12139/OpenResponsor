@@ -117,9 +117,9 @@ to bounded data URLs, and sends them with the prompt through Chat Completions or
 Responses. Vision support depends on the selected model. The browser helper is
 optional and does not form the main desktop path.
 
-The desktop management workspace uses a project management layout: a two-level
-collapsible left navigation, a top workspace bar with connection and local serve
-status, a central work area, and centered closable editor modals. Providers are
+The desktop management workspace uses a project management layout: a compact
+top status bar, an adjustable three-level collapsible left navigation, a central
+work area, and centered closable editor modals. Providers are
 shown as cards with health, model and credential counts, filtering, grouping,
 enable/disable, testing and sync actions. Models are grouped by provider with
 search and capability labels. Routing provides an egui drag and drop canvas:
@@ -182,18 +182,28 @@ Routing palette cards keep the canonical model ID and existing drag payload
 while displaying provider, protocol, and capability context.
 
 Settings includes **Prefer graphic mode**, saved with the other desktop
-preferences. Enabled mode uses color-coded vendor wordmarks, locally painted
-gear/display/network/refresh/add/edit/delete/test/sync/expand icons, and
+preferences. Enabled mode uses color-coded vendor logos, locally painted
+gear/display/network/refresh/add/edit/delete/test/sync/expand/filter icons, and
 protocol/capability badges with tooltips. Action labels stay visible,
-especially for ambiguous or impactful operations. The left navigation has two
-collapsible groups: **Workspace** (Overview, Model Testing, Routing) and
-**Resource management** (Providers, Models, API Keys). Settings is opened by a
-fixed gear button at the bottom right. Provider, model, virtual model, and
-route target forms open in a centered modal with an X/close button, Cancel, and
-Escape handling, so no right inspector panel can cover the main workspace.
-Disabled mode keeps the more text-forward layout. The language control retains
-Chinese and English choices; the existing 80/90/100/110/125/150% scale presets
-and Chinese font fallback are unchanged.
+especially for ambiguous or impactful operations. The left navigation has three
+levels: broad categories such as **Workbench**, **Model resources**, **Routing
+orchestration**, **Access control**, **Observability and operations**, and
+**System settings**; function groups such as Overview, Model Testing, Providers
+and connections, Model catalog, Route rules, Logs and usage, and Gateway
+connection; and actionable shortcuts such as connection test, provider/model
+sync, route validation, filtering, and preferences. Each level can expand or
+collapse, the current item is highlighted, and the sidebar divider can be
+dragged between 180 and 360 pixels. The width is persisted with other layout
+preferences. The top bar is intentionally compact and retains only the current
+workspace, health/admin status, and minimal connection/refresh/serve controls.
+Hover and keyboard focus apply visible background, border, and icon emphasis to
+navigation rows, icon buttons, cards, and the bottom-right Settings control.
+Settings is opened by a fixed gear button at the bottom right. Provider, model,
+virtual model, and route target forms open in a centered modal with an X/close
+button, Cancel, and Escape handling, so no right inspector panel can cover the
+main workspace. Disabled mode keeps the more text-forward layout. The language
+control retains Chinese and English choices; the existing 80/90/100/110/125/150%
+scale presets and Chinese font fallback are unchanged.
 
 The Model Testing view exposes a `Connection test · minimal tokens` mode and a
 `Text and image chat` mode. The first uses `max_tokens: 1` for Chat Completions
