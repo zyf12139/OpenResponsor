@@ -191,16 +191,21 @@ especially for ambiguous or impactful operations. The left navigation has three 
 as Overview, Model Testing, Providers and connections, Model catalog, Route
 rules, Logs and usage, and Gateway connection; and actionable shortcuts such as
 connection test, provider/model sync, route validation, filtering, and
-preferences. Each column has its own scroll area, the current item is
-highlighted, and both dividers can be dragged to resize adjacent columns. The
-widths are persisted with other layout preferences. The top bar is intentionally compact and retains only the current
+preferences. Each column has its own scroll area and collapse button; a
+collapsed column remains as a vertical icon strip with tooltips. The highlighted
+dividers can be dragged to resize adjacent columns, and the applied widths are
+persisted with other layout preferences. The layout caps navigation width and
+automatically collapses columns when the window is narrow, preserving a
+minimum-sized central operation area. The top bar is intentionally compact and retains only the current
 workspace, health/admin status, and minimal connection/refresh/serve controls.
 Hover and keyboard focus apply visible background, border, and icon emphasis to
 navigation rows, icon buttons, cards, and the bottom-right Settings control.
 Settings is opened by a fixed gear button at the bottom right. Provider, model,
 virtual model, route target, and connection forms replace the central workspace
 content with a back/cancel path; no right inspector or popup covers the main
-workspace. Disabled mode keeps the more text-forward layout. The language
+workspace. Disabled mode keeps the more text-forward layout. Navigation columns
+only select a workspace or action; provider/model cards, testing, routing, API
+key forms, and settings render in the remaining central area. The language
 control retains Chinese and English choices; the existing 80/90/100/110/125/150%
 scale presets and Chinese font fallback are unchanged.
 
