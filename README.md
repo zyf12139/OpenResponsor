@@ -6,7 +6,7 @@ A local-first, cross-platform model API gateway and centralized model manager wr
 
 > 当前版本：`0.1.0`。版本唯一来源是根 `Cargo.toml` 的 `[workspace.package] version`；CLI `--version`/`about`、`/api/v1/status` 和 Settings 页面都读取同一版本。
 >
-> 当前进度：M0 工程底座 + M1 OpenAI-compatible 代理闭环 + M2 多提供商/多协议与虚拟模型路由 + M3 配额、管理 API 与可观测性 + M4 内嵌管理 Web UI 管理闭环 + M5 Responses、Gemini Provider、Azure OpenAI、Embeddings、Images、Audio Transcriptions、Audio Speech、Images edit/variations 与 Playground 第一切片 + M6 输入边界、日志脱敏、取消回归、保留清理、发布和升级校验 + M7 纯 Rust 桌面控制窗口。
+> 当前进度：M0 工程底座 + M1 OpenAI-compatible 代理闭环 + M2 多提供商/多协议与虚拟模型路由 + M3 配额、管理 API 与可观测性 + M4 内嵌管理 Web UI 管理闭环 + M5 Responses、Gemini Provider、Azure OpenAI、Embeddings、Images、Audio Transcriptions、Audio Speech、Images edit/variations 与 Web Playground 第一切片 + M6 输入边界、日志脱敏、取消回归、保留清理、发布和升级校验 + M7 纯 Rust 桌面控制窗口。
 > 更完整的协议语义与云端控制面能力等后续范围见会话规划 `plan.md` 与下文「当前范围」。
 
 ## 特性（M0–M7）
@@ -40,6 +40,7 @@ A local-first, cross-platform model API gateway and centralized model manager wr
 - **Gemini 适配**：原生 `generateContent`/`streamGenerateContent`、文本/多轮消息、system instruction、函数声明、usage metadata 和上游错误映射；模型同步读取 Gemini `models` API 并保存为 `<provider>/<model>` 规范 ID
 - **内嵌管理 Web UI（M4 管理闭环）**：仪表盘、首次向导、Provider 测试/同步/启停、凭据添加/删除与优先级/启停/过期编辑、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 限额/预算/过期编辑与吊销、用量/日志/审计、控制面导出/导入、观测数据清理、运行配置摘要；静态资源直接嵌入 Rust 二进制
 - **内嵌 Playground（M5 第一切片）**：当前 tab 的客户端 API Key、`/v1/models` 模型选择、Chat Completions/Responses/Anthropic Messages 非流式与基本 SSE 流式请求、Images generations/edits/variations、Audio transcriptions/speech、工具定义与调用参数、请求预览、usage/耗时与鉴权/限流/unsupported 错误提示
+- **桌面模型测试工作区（Model Testing / Model Test）**：直接调用现有客户端 API；连接测试按 Chat/Responses 路由使用兼容的 `max_tokens` 或 `max_output_tokens` 并限制为 1 个输出 Token，展示成功/失败、HTTP 状态、错误、耗时和实际 usage；图文聊天可选择 PNG/JPEG/GIF/WebP 图片，读取为受大小限制的 data URL 后与文本一起发送，显示文件名、预览、模型回答和原始响应。视觉能力取决于所选模型，连接测试仍可能产生费用。
 - **统一桌面控制窗口（M7）**：纯 Rust `openresponsor-desktop` 在同一 eframe 窗口提供项目管理式布局：可折叠导航、顶部连接/服务状态、中央工作区和右侧 Inspector；Providers 卡片支持搜索、类型过滤、排序、分组、连接/模型详情和最近测试/同步状态，Models 按 Provider 分组，Routing 使用拖拽画布与节点连线，Dashboard 聚合健康、就绪、用量、请求日志和路由目标状态，Settings 支持中文/English、80–150% 缩放、API 基础 URL、监听地址和远程访问提示。语言、缩放和非敏感连接偏好持久化；admin/client token 只保存在进程内存。外部浏览器仅作为可选辅助入口
 - **可观测性**：管理 API 变更写入审计日志；`/metrics` 可选导出 Prometheus 指标；请求日志、用量与 Responses 状态支持查询和按保留天数清理；后台清理任务默认关闭，启用后不会清理审计日志
 
@@ -493,7 +494,7 @@ Copy-Item target\release\openresponsor.exe, target\release\openresponsor-desktop
 
 先运行 `openresponsor.exe --data-dir .\data init` 保存一次性 admin token，再启动
 `openresponsor-desktop.exe --data-dir .\data --server-bin .\openresponsor.exe`。
-桌面窗口的 Management 与 Playground 页签共享同一个连接配置；admin token 和客户端
+桌面窗口的 Management 与 Model Testing 页签共享同一个连接配置；admin token 和客户端
 API Key 只在进程内存中使用，不写入源码、日志或发布目录。Settings 可切换中文/English
 （默认中文）和 80/90/100/110/125/150% 常用缩放档位；缩放会立即作用于文字、控件和布局，
 并在重启后恢复。Windows 桌面端会优先加载系统中的 Microsoft YaHei、DengXian、SimSun
@@ -501,6 +502,10 @@ API Key 只在进程内存中使用，不写入源码、日志或发布目录。
 需要安装中文字体。仅语言、缩放、监听/API 地址、端口、数据目录、服务程序路径
 等非敏感偏好会保存到操作系统用户配置目录。Overview 会自动刷新 `/healthz`、`/readyz`、
 Admin status、Provider/route 状态、用量和最近请求，可暂停或选择 5/10/30/60 秒刷新间隔。
+Model Testing 提供 `Connection test · minimal tokens` 和 `Text and image chat` 两种模式：
+连接测试对 Chat 使用 `max_tokens: 1`、对 Responses 使用 `max_output_tokens: 1`，并显示
+HTTP 状态、错误、耗时和上游返回的 usage；图文聊天可选择 PNG/JPEG/GIF/WebP 文件，
+单图限制 5 MiB、请求 JSON 限制 8 MiB，桌面端会验证格式并显示预览后再发送 data URL。
 
 `upgrade-check` 会打开 SQLite 并执行内嵌 migrations，然后报告当前/最新 schema
 版本、待处理或异常 migration；请在替换二进制前先做完整目录备份。需要跨数据目录
@@ -661,7 +666,7 @@ enabled = true
 - 控制面 JSON 导出/导入与 Prometheus 指标端点
 - 本地注册工具元数据、按 API Key 隔离的 Responses 工具审批运行、管理员/受信任 callback output 提交、显式异步 continuation、状态查询/取消/过期与审计；不自动执行任意代码
 - 路由约束与参数级策略：最小上下文窗口、Provider allow/deny，以及虚拟模型/API Key 的 `max_tokens`、temperature/top-p 边界；违反策略时明确拒绝，不静默改写请求
-- 纯 Rust 统一桌面控制窗口：项目管理式导航、Provider 卡片/分组、按 Provider 的模型资源面板、可拖拽虚拟模型路由画布、节点 Inspector、路由校验与保存、Management 与 Playground 同窗、直接调用 Admin/客户端 API、本地 serve 启停、已运行服务连接、健康/status 检查；浏览器打开仅为辅助
+- 纯 Rust 统一桌面控制窗口：项目管理式导航、Provider 卡片/分组、按 Provider 的模型资源面板、可拖拽虚拟模型路由画布、节点 Inspector、路由校验与保存、Management 与 Model Testing 同窗、连接测试和图文聊天、直接调用 Admin/客户端 API、本地 serve 启停、已运行服务连接、健康/status 检查；浏览器打开仅为辅助
 - 内嵌管理 Web UI 静态壳、仪表盘、首次向导、Provider 测试/同步/启停、凭据添加/删除与控制项编辑、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 创建/编辑/吊销、用量/日志/审计、控制面导出/导入、观测数据清理、运行配置摘要与 admin token 连接状态提示
 - CLI、Mock 上游（OpenAI + Anthropic + Gemini 协议）、单元测试与端到端集成测试
 - M6 输入边界与凭据错误脱敏：请求 JSON 大小/嵌套深度限制、Admin 数值溢出拒绝、Provider 自定义敏感 header 脱敏、SSE 分块回归测试和客户端取消资源回收覆盖

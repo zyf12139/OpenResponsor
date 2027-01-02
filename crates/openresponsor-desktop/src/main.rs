@@ -11,9 +11,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use clap::Parser;
 use directories::ProjectDirs;
 use eframe::egui;
+use image::ImageFormat;
+use rfd::FileDialog;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -57,6 +60,7 @@ enum Language {
 
 const UI_SCALE_PRESETS: [u16; 6] = [80, 90, 100, 110, 125, 150];
 const CJK_FONT_NAME: &str = "openresponsor-system-cjk";
+const MODEL_TEST_IMAGE_BYTES_LIMIT: usize = 5 * 1024 * 1024;
 
 impl Language {
     fn label(self) -> &'static str {
@@ -142,7 +146,7 @@ impl AppSection {
             Self::Models => translate(language, "Models"),
             Self::Routing => translate(language, "Routing"),
             Self::ApiKeys => translate(language, "API Keys"),
-            Self::Playground => translate(language, "Playground"),
+            Self::Playground => translate(language, "Model Testing"),
             Self::Settings => translate(language, "Settings"),
         }
     }
@@ -154,8 +158,24 @@ impl AppSection {
             Self::Models => translate(language, "Model resources"),
             Self::Routing => translate(language, "Routing orchestration"),
             Self::ApiKeys => translate(language, "Client access"),
-            Self::Playground => translate(language, "Request laboratory"),
+            Self::Playground => translate(language, "Model connectivity and capability checks"),
             Self::Settings => translate(language, "Gateway configuration"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ModelTestingMode {
+    Connection,
+    #[default]
+    Chat,
+}
+
+impl ModelTestingMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Connection => "Connection test · minimal tokens",
+            Self::Chat => "Text and image chat",
         }
     }
 }
@@ -271,15 +291,285 @@ impl Default for ManagementState {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 struct PlaygroundState {
     api_key: String,
     model: String,
     system: String,
     prompt: String,
+    mode: ModelTestingMode,
     protocol: PlaygroundProtocol,
     models: Option<Value>,
+    images: Vec<SelectedImage>,
+    test_result: Option<ModelTestOutcome>,
+}
+
+struct SelectedImage {
+    name: String,
+    payload: ImagePayload,
+    preview: egui::TextureHandle,
+}
+
+#[derive(Debug, Clone)]
+struct ImagePayload {
+    mime_type: &'static str,
+    bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+struct ModelTestOutcome {
+    connection_test: bool,
+    status_code: Option<u16>,
+    elapsed_ms: u128,
     response: Option<Value>,
+    response_text: Option<String>,
+    answer: Option<String>,
+    error: Option<String>,
+}
+
+impl ModelTestOutcome {
+    fn succeeded(&self) -> bool {
+        self.status_code
+            .is_some_and(|status| (200..300).contains(&status))
+            && self.error.is_none()
+    }
+}
+
+struct ModelTestingRequest {
+    path: &'static str,
+    protocol: PlaygroundProtocol,
+    connection_test: bool,
+    body: Value,
+}
+
+const MODEL_TEST_REQUEST_BYTES_LIMIT: usize = 8 * 1024 * 1024;
+const MODEL_TEST_IMAGE_COUNT_LIMIT: usize = 4;
+
+fn validate_request_size(body: &Value) -> Result<()> {
+    let encoded = serde_json::to_vec(body).context("failed to encode model testing request")?;
+    if encoded.len() > MODEL_TEST_REQUEST_BYTES_LIMIT {
+        bail!(
+            "Model testing request exceeds the {} byte desktop limit.",
+            MODEL_TEST_REQUEST_BYTES_LIMIT
+        );
+    }
+    Ok(())
+}
+
+fn image_mime_type(bytes: &[u8]) -> Result<&'static str> {
+    let format = image::guess_format(bytes)
+        .context("Unsupported image file. Choose a PNG, JPEG, GIF, or WebP image.")?;
+    match format {
+        ImageFormat::Png => Ok("image/png"),
+        ImageFormat::Jpeg => Ok("image/jpeg"),
+        ImageFormat::Gif => Ok("image/gif"),
+        ImageFormat::WebP => Ok("image/webp"),
+        _ => bail!("Unsupported image format. Choose a PNG, JPEG, GIF, or WebP image."),
+    }
+}
+
+fn decode_image_preview(bytes: &[u8]) -> Result<egui::ColorImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .context("failed to identify image preview format")?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let thumbnail = reader
+        .decode()
+        .context("failed to decode image preview")?
+        .thumbnail(320, 240)
+        .to_rgba8();
+    Ok(egui::ColorImage::from_rgba_unmultiplied(
+        [thumbnail.width() as usize, thumbnail.height() as usize],
+        thumbnail.as_raw(),
+    ))
+}
+
+fn image_data_url(image: &ImagePayload) -> Result<String> {
+    if image.bytes.is_empty() {
+        bail!("Image file is empty.");
+    }
+    if image.bytes.len() > MODEL_TEST_IMAGE_BYTES_LIMIT {
+        bail!(
+            "Image exceeds the {} byte per-file limit.",
+            MODEL_TEST_IMAGE_BYTES_LIMIT
+        );
+    }
+    let detected_mime = image_mime_type(&image.bytes)?;
+    if detected_mime != image.mime_type {
+        bail!("Image content type does not match its detected format.");
+    }
+    let data_url = format!(
+        "data:{};base64,{}",
+        image.mime_type,
+        STANDARD.encode(&image.bytes)
+    );
+    if data_url.len() > openresponsor_protocol::MAX_RESPONSES_IMAGE_DATA_URL_BYTES {
+        bail!(
+            "Image data URL exceeds the {} byte API limit.",
+            openresponsor_protocol::MAX_RESPONSES_IMAGE_DATA_URL_BYTES
+        );
+    }
+    Ok(data_url)
+}
+
+fn model_answer(response: &Value, protocol: PlaygroundProtocol) -> Option<String> {
+    fn append_text(value: &Value, output: &mut String) {
+        match value {
+            Value::String(text) => output.push_str(text),
+            Value::Array(parts) => {
+                for part in parts {
+                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                        output.push_str(text);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut answer = String::new();
+    match protocol {
+        PlaygroundProtocol::Chat => {
+            if let Some(choices) = response.get("choices").and_then(Value::as_array) {
+                for choice in choices {
+                    if let Some(content) = choice.pointer("/message/content") {
+                        append_text(content, &mut answer);
+                    }
+                }
+            }
+        }
+        PlaygroundProtocol::Responses => {
+            if let Some(text) = response
+                .get("output_text")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+            {
+                answer.push_str(text);
+            } else if let Some(output) = response.get("output").and_then(Value::as_array) {
+                for item in output {
+                    if let Some(content) = item.get("content").and_then(Value::as_array) {
+                        for part in content {
+                            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                                answer.push_str(text);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (!answer.trim().is_empty()).then_some(answer)
+}
+
+fn build_connection_test_request(
+    protocol: PlaygroundProtocol,
+    model: &str,
+) -> Result<ModelTestingRequest> {
+    let model = model.trim();
+    if model.is_empty() {
+        bail!("Select a model before running the connection test.");
+    }
+    let request = match protocol {
+        PlaygroundProtocol::Chat => ModelTestingRequest {
+            path: "/v1/chat/completions",
+            protocol,
+            connection_test: true,
+            body: json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "Reply with OK."}],
+                "max_tokens": 1,
+            }),
+        },
+        PlaygroundProtocol::Responses => ModelTestingRequest {
+            path: "/v1/responses",
+            protocol,
+            connection_test: true,
+            body: json!({
+                "model": model,
+                "input": "Reply with OK.",
+                "max_output_tokens": 1,
+            }),
+        },
+    };
+    validate_request_size(&request.body)?;
+    Ok(request)
+}
+
+fn build_chat_request(
+    protocol: PlaygroundProtocol,
+    model: &str,
+    system: &str,
+    prompt: &str,
+    images: &[ImagePayload],
+) -> Result<ModelTestingRequest> {
+    let model = model.trim();
+    if model.is_empty() {
+        bail!("Select a model before sending a chat request.");
+    }
+    if prompt.trim().is_empty() {
+        bail!("Enter a message before sending a chat request.");
+    }
+    if images.len() > MODEL_TEST_IMAGE_COUNT_LIMIT {
+        bail!("Select no more than {MODEL_TEST_IMAGE_COUNT_LIMIT} images for one request.");
+    }
+
+    let request = match protocol {
+        PlaygroundProtocol::Chat => {
+            let mut messages = Vec::new();
+            if !system.trim().is_empty() {
+                messages.push(json!({"role": "system", "content": system}));
+            }
+            let content = if images.is_empty() {
+                json!(prompt)
+            } else {
+                let mut parts = vec![json!({"type": "text", "text": prompt})];
+                for image in images {
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": {"url": image_data_url(image)?},
+                    }));
+                }
+                Value::Array(parts)
+            };
+            messages.push(json!({"role": "user", "content": content}));
+            ModelTestingRequest {
+                path: "/v1/chat/completions",
+                protocol,
+                connection_test: false,
+                body: json!({"model": model, "messages": messages}),
+            }
+        }
+        PlaygroundProtocol::Responses => {
+            let input = if images.is_empty() {
+                json!(prompt)
+            } else {
+                let mut content = vec![json!({"type": "input_text", "text": prompt})];
+                for image in images {
+                    content.push(json!({
+                        "type": "input_image",
+                        "image_url": image_data_url(image)?,
+                    }));
+                }
+                json!([{"role": "user", "content": content}])
+            };
+            let mut body = json!({"model": model, "input": input});
+            if !system.trim().is_empty() {
+                body["instructions"] = json!(system);
+            }
+            ModelTestingRequest {
+                path: "/v1/responses",
+                protocol,
+                connection_test: false,
+                body,
+            }
+        }
+    };
+    validate_request_size(&request.body)?;
+    Ok(request)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -316,12 +606,14 @@ enum ApiOperation {
     CreateKey,
     PlaygroundModels,
     PlaygroundRequest,
+    ModelTestingConnectionTest,
 }
 
 #[derive(Debug)]
 struct ApiResult {
     operation: ApiOperation,
     value: Value,
+    model_test: Option<ModelTestOutcome>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -658,6 +950,7 @@ impl DesktopApp {
                     Ok(ApiResult {
                         operation: ApiOperation::LoadDashboard,
                         value: Value::Object(value),
+                        model_test: None,
                     })
                 })
             })()
@@ -700,7 +993,7 @@ impl DesktopApp {
             return;
         }
         if matches!(auth, ApiAuth::Client) && self.playground.api_key.trim().is_empty() {
-            self.message = "Client API key is required for Playground requests.".to_string();
+            self.message = "Client API key is required for model testing.".to_string();
             return;
         }
         let base_url = match self.service_url() {
@@ -726,7 +1019,58 @@ impl DesktopApp {
                 let value = runtime.block_on(async move {
                     fetch_json(&base_url, &method, &path, body, &token, auth).await
                 })?;
-                Ok(ApiResult { operation, value })
+                Ok(ApiResult {
+                    operation,
+                    value,
+                    model_test: None,
+                })
+            })()
+            .map_err(|error| error.to_string());
+            let _ = tx.send(result);
+        });
+    }
+
+    fn launch_model_test(&mut self, request: ModelTestingRequest, connection_test: bool) {
+        if self.api_busy {
+            return;
+        }
+        if self.playground.api_key.trim().is_empty() {
+            self.message = self
+                .tr("Client API key is required for model testing.")
+                .to_string();
+            return;
+        }
+        let base_url = match self.service_url() {
+            Ok(value) => value,
+            Err(error) => {
+                self.message = error.to_string();
+                return;
+            }
+        };
+        let token = self.playground.api_key.clone();
+        let operation = if connection_test {
+            ApiOperation::ModelTestingConnectionTest
+        } else {
+            ApiOperation::PlaygroundRequest
+        };
+        let (tx, rx) = mpsc::channel();
+        self.api_rx = Some(rx);
+        self.api_busy = true;
+        thread::spawn(move || {
+            let result = (|| -> Result<ApiResult> {
+                let runtime = tokio::runtime::Runtime::new()
+                    .context("failed to create the model testing runtime")?;
+                let outcome = runtime.block_on(fetch_model_test(
+                    &base_url,
+                    &request,
+                    &token,
+                    ApiAuth::Client,
+                ));
+                Ok(ApiResult {
+                    operation,
+                    value: outcome.response.clone().unwrap_or(Value::Null),
+                    model_test: Some(outcome),
+                })
             })()
             .map_err(|error| error.to_string());
             let _ = tx.send(result);
@@ -870,8 +1214,30 @@ impl DesktopApp {
             }
             ApiOperation::PlaygroundModels => self.playground.models = Some(result.value),
             ApiOperation::PlaygroundRequest => {
-                self.playground.response = Some(result.value);
-                self.message = "Playground request completed.".to_string();
+                self.playground.test_result = result.model_test;
+                self.message = if self
+                    .playground
+                    .test_result
+                    .as_ref()
+                    .is_some_and(ModelTestOutcome::succeeded)
+                {
+                    self.tr("Model testing chat request completed.").to_string()
+                } else {
+                    self.tr("Model testing chat request failed.").to_string()
+                };
+            }
+            ApiOperation::ModelTestingConnectionTest => {
+                self.playground.test_result = result.model_test;
+                self.message = if self
+                    .playground
+                    .test_result
+                    .as_ref()
+                    .is_some_and(ModelTestOutcome::succeeded)
+                {
+                    self.tr("Connection test succeeded.").to_string()
+                } else {
+                    self.tr("Connection test failed.").to_string()
+                };
             }
         }
     }
@@ -1130,7 +1496,9 @@ impl DesktopApp {
                     self.open_url("/");
                 }
                 ui.small(
-                    self.tr("The browser helper is optional; Management and Playground run here."),
+                    self.tr(
+                        "The browser helper is optional; Management and Model Testing run here.",
+                    ),
                 );
             });
         });
@@ -2601,6 +2969,7 @@ impl DesktopApp {
                     Ok(ApiResult {
                         operation: ApiOperation::SaveRoutingOrder(virtual_name),
                         value: Value::Null,
+                        model_test: None,
                     })
                 })
             })()
@@ -2796,9 +3165,81 @@ impl DesktopApp {
         ui.small(self.tr("Admin tokens, client keys, and provider secrets are held in process memory by this desktop window."));
     }
 
+    fn pick_model_testing_image(&mut self, context: &egui::Context) {
+        if self.playground.images.len() >= MODEL_TEST_IMAGE_COUNT_LIMIT {
+            self.message = format!(
+                "Select no more than {MODEL_TEST_IMAGE_COUNT_LIMIT} images for one request."
+            );
+            return;
+        }
+        let Some(path) = FileDialog::new()
+            .add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp"])
+            .pick_file()
+        else {
+            return;
+        };
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("image")
+            .to_string();
+        let result = (|| -> Result<SelectedImage> {
+            let metadata =
+                fs::metadata(&path).with_context(|| format!("failed to inspect {name}"))?;
+            if !metadata.is_file() {
+                bail!("Selected image is not a regular file.");
+            }
+            if metadata.len() > MODEL_TEST_IMAGE_BYTES_LIMIT as u64 {
+                bail!(
+                    "Image exceeds the {} byte per-file limit.",
+                    MODEL_TEST_IMAGE_BYTES_LIMIT
+                );
+            }
+            let bytes = fs::read(&path).with_context(|| format!("failed to read {name}"))?;
+            if bytes.len() > MODEL_TEST_IMAGE_BYTES_LIMIT {
+                bail!(
+                    "Image exceeds the {} byte per-file limit.",
+                    MODEL_TEST_IMAGE_BYTES_LIMIT
+                );
+            }
+            let mime_type = image_mime_type(&bytes)?;
+            let preview = decode_image_preview(&bytes)?;
+            let preview = context.load_texture(
+                format!(
+                    "model-testing-image-{}-{name}",
+                    self.playground.images.len()
+                ),
+                preview,
+                egui::TextureOptions::LINEAR,
+            );
+            Ok(SelectedImage {
+                name,
+                payload: ImagePayload { mime_type, bytes },
+                preview,
+            })
+        })();
+        match result {
+            Ok(image) => {
+                self.playground.images.push(image);
+                self.message = self.tr("Image added to the next model test.").to_string();
+            }
+            Err(error) => self.message = error.to_string(),
+        }
+    }
+
+    fn clear_model_testing_session(&mut self) {
+        self.playground.system.clear();
+        self.playground.prompt.clear();
+        self.playground.images.clear();
+        self.playground.test_result = None;
+        self.message = self.tr("Model testing session cleared.").to_string();
+    }
+
     fn draw_playground(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(self.tr("Send a client request without leaving the workspace."));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                self.tr("Test the selected model connection or basic text and image capability."),
+            );
             ui.colored_label(
                 status_color(!self.playground.api_key.trim().is_empty()),
                 if self.playground.api_key.trim().is_empty() {
@@ -2807,17 +3248,37 @@ impl DesktopApp {
                     self.tr("Client key loaded")
                 },
             );
+            ui.small(self.tr("Vision support depends on the selected model."));
         });
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            egui::Grid::new("playground-grid")
+            egui::Grid::new("model-testing-grid")
                 .num_columns(2)
                 .spacing([12.0, 8.0])
                 .show(ui, |ui| {
                     ui.label(self.tr("Client API key"));
                     ui.add(egui::TextEdit::singleline(&mut self.playground.api_key).password(true));
                     ui.end_row();
+                    ui.label(self.tr("Test mode"));
+                    let connection_mode_label =
+                        self.tr(ModelTestingMode::Connection.label()).to_string();
+                    let chat_mode_label = self.tr(ModelTestingMode::Chat.label()).to_string();
+                    egui::ComboBox::from_id_salt("model-testing-mode")
+                        .selected_text(self.tr(self.playground.mode.label()))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.playground.mode,
+                                ModelTestingMode::Connection,
+                                connection_mode_label,
+                            );
+                            ui.selectable_value(
+                                &mut self.playground.mode,
+                                ModelTestingMode::Chat,
+                                chat_mode_label,
+                            );
+                        });
+                    ui.end_row();
                     ui.label(self.tr("Protocol"));
-                    egui::ComboBox::from_id_salt("playground-protocol")
+                    egui::ComboBox::from_id_salt("model-testing-protocol")
                         .selected_text(self.playground.protocol.label())
                         .show_ui(ui, |ui| {
                             ui.selectable_value(
@@ -2833,16 +3294,52 @@ impl DesktopApp {
                         });
                     ui.end_row();
                     ui.label(self.tr("Model"));
-                    ui.text_edit_singleline(&mut self.playground.model);
+                    ui.horizontal(|ui| {
+                        let selected_model = if self.playground.model.trim().is_empty() {
+                            self.tr("Select a model").to_string()
+                        } else {
+                            self.playground.model.clone()
+                        };
+                        egui::ComboBox::from_id_salt("model-testing-model")
+                            .selected_text(selected_model)
+                            .show_ui(ui, |ui| {
+                                if let Some(value) = self.playground.models.as_ref() {
+                                    for model in data_array(value) {
+                                        let id = string_field(model, "id");
+                                        if !id.is_empty() {
+                                            ui.selectable_value(
+                                                &mut self.playground.model,
+                                                id.clone(),
+                                                id,
+                                            );
+                                        }
+                                    }
+                                }
+                            });
+                        ui.text_edit_singleline(&mut self.playground.model);
+                    });
                     ui.end_row();
-                    ui.label(self.tr("System / instructions"));
-                    ui.text_edit_multiline(&mut self.playground.system);
-                    ui.end_row();
-                    ui.label(self.tr("Prompt"));
-                    ui.text_edit_multiline(&mut self.playground.prompt);
-                    ui.end_row();
+                    if self.playground.mode == ModelTestingMode::Chat {
+                        ui.label(self.tr("System / instructions"));
+                        ui.text_edit_multiline(&mut self.playground.system);
+                        ui.end_row();
+                        ui.label(self.tr("Message"));
+                        ui.text_edit_multiline(&mut self.playground.prompt);
+                        ui.end_row();
+                    }
                 });
-            ui.horizontal(|ui| {
+            if self.playground.mode == ModelTestingMode::Connection {
+                ui.small(
+                    self.tr(
+                        "This request uses a one-token output limit and may still incur charges.",
+                    ),
+                );
+            } else {
+                ui.small(
+                    self.tr("Supported: PNG, JPEG, GIF, and WebP; 5 MiB per image; 8 MiB request."),
+                );
+            }
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(
                         !self.api_busy && !self.playground.api_key.trim().is_empty(),
@@ -2855,55 +3352,130 @@ impl DesktopApp {
                 if ui
                     .add_enabled(
                         !self.api_busy
+                            && self.playground.mode == ModelTestingMode::Connection
                             && !self.playground.api_key.trim().is_empty()
-                            && !self.playground.model.trim().is_empty()
-                            && !self.playground.prompt.trim().is_empty(),
-                        egui::Button::new(self.tr("Send request")),
+                            && !self.playground.model.trim().is_empty(),
+                        egui::Button::new(self.tr("Run connection test")),
                     )
                     .clicked()
                 {
-                    let body = match self.playground.protocol {
-                        PlaygroundProtocol::Chat => {
-                            let mut messages = Vec::new();
-                            if !self.playground.system.trim().is_empty() {
-                                messages.push(
-                                    json!({"role": "system", "content": self.playground.system}),
-                                );
+                    match build_connection_test_request(
+                        self.playground.protocol,
+                        &self.playground.model,
+                    ) {
+                        Ok(request) => self.launch_model_test(request, true),
+                        Err(error) => self.message = error.to_string(),
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        !self.api_busy
+                            && self.playground.mode == ModelTestingMode::Chat
+                            && !self.playground.api_key.trim().is_empty()
+                            && !self.playground.model.trim().is_empty()
+                            && !self.playground.prompt.trim().is_empty(),
+                        egui::Button::new(self.tr("Send text/image chat")),
+                    )
+                    .clicked()
+                {
+                    let images = self
+                        .playground
+                        .images
+                        .iter()
+                        .map(|image| image.payload.clone())
+                        .collect::<Vec<_>>();
+                    match build_chat_request(
+                        self.playground.protocol,
+                        &self.playground.model,
+                        &self.playground.system,
+                        &self.playground.prompt,
+                        &images,
+                    ) {
+                        Ok(request) => self.launch_model_test(request, false),
+                        Err(error) => self.message = error.to_string(),
+                    }
+                }
+                if self.playground.mode == ModelTestingMode::Chat
+                    && ui.button(self.tr("Add image")).clicked()
+                {
+                    self.pick_model_testing_image(ui.ctx());
+                }
+                if ui.button(self.tr("Clear session")).clicked() {
+                    self.clear_model_testing_session();
+                }
+            });
+            if self.playground.mode == ModelTestingMode::Chat && !self.playground.images.is_empty()
+            {
+                ui.separator();
+                ui.label(self.tr("Images in next request"));
+                let mut remove = None;
+                ui.horizontal_wrapped(|ui| {
+                    for (index, image) in self.playground.images.iter().enumerate() {
+                        ui.vertical(|ui| {
+                            ui.image((image.preview.id(), egui::vec2(120.0, 90.0)));
+                            ui.label(&image.name);
+                            if ui.button(self.tr("Remove")).clicked() {
+                                remove = Some(index);
                             }
-                            messages
-                                .push(json!({"role": "user", "content": self.playground.prompt}));
-                            json!({"model": self.playground.model.trim(), "messages": messages})
-                        }
-                        PlaygroundProtocol::Responses => {
-                            let mut body = json!({
-                                "model": self.playground.model.trim(),
-                                "input": self.playground.prompt,
-                            });
-                            if !self.playground.system.trim().is_empty() {
-                                body["instructions"] = json!(self.playground.system);
-                            }
-                            body
-                        }
-                    };
-                    let path = match self.playground.protocol {
-                        PlaygroundProtocol::Chat => "/v1/chat/completions",
-                        PlaygroundProtocol::Responses => "/v1/responses",
-                    };
-                    self.launch_api(
-                        ApiOperation::PlaygroundRequest,
-                        "POST",
-                        path,
-                        Some(body),
-                        ApiAuth::Client,
+                        });
+                    }
+                });
+                if let Some(index) = remove {
+                    self.playground.images.remove(index);
+                }
+            }
+        });
+        if let Some(value) = self.playground.models.as_ref() {
+            render_json(ui, self.tr("Client-visible models"), value);
+        }
+        if let Some(result) = self.playground.test_result.as_ref() {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                let ok = result.succeeded();
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        status_color(ok),
+                        if ok {
+                            self.tr("Request succeeded")
+                        } else {
+                            self.tr("Request failed")
+                        },
+                    );
+                    if let Some(status) = result.status_code {
+                        ui.label(format!("HTTP {status}"));
+                    } else {
+                        ui.label(self.tr("No HTTP response"));
+                    }
+                    ui.label(format!("{} ms", result.elapsed_ms));
+                });
+                if let Some(error) = result.error.as_deref() {
+                    ui.colored_label(status_color(false), error);
+                }
+                if let Some(response) = result.response.as_ref() {
+                    if let Some(usage) = response.get("usage") {
+                        render_json(ui, self.tr("Actual usage"), usage);
+                    } else if result.connection_test {
+                        ui.small(self.tr("The gateway did not return usage data."));
+                    }
+                    if let Some(answer) = result.answer.as_deref() {
+                        ui.label(self.tr("Model answer"));
+                        let mut answer = answer.to_string();
+                        ui.add(
+                            egui::TextEdit::multiline(&mut answer)
+                                .desired_rows(4)
+                                .interactive(false),
+                        );
+                    }
+                    render_json(ui, self.tr("Latest response"), response);
+                } else if let Some(text) = result.response_text.as_deref() {
+                    ui.label(self.tr("Raw response"));
+                    let mut text = text.to_string();
+                    ui.add(
+                        egui::TextEdit::multiline(&mut text)
+                            .desired_rows(4)
+                            .interactive(false),
                     );
                 }
             });
-        });
-        if let Some(value) = self.playground.models.as_ref() {
-            render_json(ui, "Client-visible models", value);
-        }
-        if let Some(value) = self.playground.response.as_ref() {
-            render_json(ui, "Latest response", value);
         }
     }
 
@@ -3100,6 +3672,96 @@ async fn fetch_json(
     Ok(value)
 }
 
+async fn fetch_model_test(
+    base_url: &str,
+    request: &ModelTestingRequest,
+    token: &str,
+    auth: ApiAuth,
+) -> ModelTestOutcome {
+    let started = Instant::now();
+    let request_result = async {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .context("failed to create the HTTP client")?;
+        let mut outgoing = client
+            .post(format!("{base_url}{}", request.path))
+            .header("Accept", "application/json")
+            .json(&request.body);
+        match auth {
+            ApiAuth::Admin => outgoing = outgoing.header("x-admin-token", token),
+            ApiAuth::Client => outgoing = outgoing.bearer_auth(token),
+        }
+        let response = outgoing.send().await.context("gateway request failed")?;
+        let status = response.status();
+        let bytes = response
+            .bytes()
+            .await
+            .context("failed to read gateway response")?;
+        Ok::<_, anyhow::Error>((status, bytes))
+    }
+    .await;
+    let elapsed_ms = started.elapsed().as_millis();
+    match request_result {
+        Ok((status, bytes)) => {
+            let response = serde_json::from_slice::<Value>(&bytes).ok();
+            let response_text = if bytes.is_empty() {
+                None
+            } else {
+                Some(String::from_utf8_lossy(&bytes).into_owned())
+            };
+            let error = if status.is_success() {
+                if response.is_none() {
+                    Some(format!(
+                        "HTTP {}: gateway returned an empty or non-JSON response",
+                        status.as_u16()
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                let detail = response
+                    .as_ref()
+                    .and_then(|value| value.get("error"))
+                    .and_then(|value| value.get("message"))
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        response_text
+                            .as_deref()
+                            .filter(|text| !text.trim().is_empty())
+                    })
+                    .unwrap_or_else(|| {
+                        status
+                            .canonical_reason()
+                            .unwrap_or("gateway request failed")
+                    });
+                Some(format!("HTTP {}: {detail}", status.as_u16()))
+            };
+            let answer = response
+                .as_ref()
+                .and_then(|value| model_answer(value, request.protocol));
+            ModelTestOutcome {
+                connection_test: request.connection_test,
+                status_code: Some(status.as_u16()),
+                elapsed_ms,
+                response,
+                response_text,
+                answer,
+                error,
+            }
+        }
+        Err(error) => ModelTestOutcome {
+            connection_test: request.connection_test,
+            status_code: None,
+            elapsed_ms,
+            response: None,
+            response_text: None,
+            answer: None,
+            error: Some(error.to_string()),
+        },
+    }
+}
+
 fn validate_route_graph(
     virtual_model: &Value,
     targets: &[Value],
@@ -3166,14 +3828,14 @@ fn translate(language: Language, english: &'static str) -> &'static str {
         "Models" => "模型",
         "Routing" => "路由",
         "API Keys" => "API 密钥",
-        "Playground" => "试用区",
+        "Model Testing" => "模型测试",
         "Settings" => "设置",
         "Workspace overview" => "工作区总览",
         "Upstream workspace" => "上游服务",
         "Model resources" => "模型资源",
         "Routing orchestration" => "路由编排",
         "Client access" => "客户端访问",
-        "Request laboratory" => "请求实验室",
+        "Model connectivity and capability checks" => "模型连通性与能力测试",
         "Gateway configuration" => "网关配置",
         "Workspace" => "工作区",
         "models" => "个模型",
@@ -3235,7 +3897,47 @@ fn translate(language: Language, english: &'static str) -> &'static str {
         "Name" => "名称",
         "Create" => "创建",
         "Revoke" => "撤销",
-        "Send a client request without leaving the workspace." => "无需离开工作区即可发送客户端请求。",
+        "Test the selected model connection or basic text and image capability." => {
+            "测试所选模型的连接或基础图文能力。"
+        }
+        "Connection test · minimal tokens" => "连接测试 · 最小 Token",
+        "Text and image chat" => "图文聊天",
+        "Test mode" => "测试模式",
+        "Message" => "消息",
+        "Supported: PNG, JPEG, GIF, and WebP; 5 MiB per image." => {
+            "支持 PNG、JPEG、GIF 和 WebP；每张图片最大 5 MiB。"
+        }
+        "Supported: PNG, JPEG, GIF, and WebP; 5 MiB per image; 8 MiB request." => {
+            "支持 PNG、JPEG、GIF 和 WebP；每张图片最大 5 MiB；请求最大 8 MiB。"
+        }
+        "Vision support depends on the selected model." => "视觉能力取决于所选模型。",
+        "Client API key is required for model testing." => "模型测试需要客户端 API 密钥。",
+        "Select a model before running the connection test." => "运行连接测试前请选择模型。",
+        "Select a model before sending a chat request." => "发送聊天请求前请选择模型。",
+        "Connection test succeeded." => "连接测试成功。",
+        "Connection test failed." => "连接测试失败。",
+        "Image added to the next model test." => "图片已加入下一次模型测试。",
+        "Select a model" => "选择模型",
+        "This request uses a one-token output limit and may still incur charges." => {
+            "此请求将输出限制为 1 个 Token，但仍可能产生费用。"
+        }
+        "Run connection test" => "运行连接测试",
+        "Send text/image chat" => "发送图文聊天",
+        "Add image" => "添加图片",
+        "Clear session" => "清空会话",
+        "Model testing session cleared." => "模型测试会话已清空。",
+        "Images in next request" => "下一次请求中的图片",
+        "Remove" => "移除",
+        "Request succeeded" => "请求成功",
+        "Request failed" => "请求失败",
+        "Model testing chat request completed." => "模型测试聊天请求已完成。",
+        "Model testing chat request failed." => "模型测试聊天请求失败。",
+        "No HTTP response" => "未收到 HTTP 响应",
+        "Actual usage" => "实际用量",
+        "The gateway did not return usage data." => "网关未返回 usage 用量数据。",
+        "Model answer" => "模型回答",
+        "Latest response" => "最近响应",
+        "Raw response" => "原始响应",
         "Client key missing" => "缺少客户端密钥",
         "Client key loaded" => "已载入客户端密钥",
         "Client API key" => "客户端 API 密钥",
@@ -3262,7 +3964,9 @@ fn translate(language: Language, english: &'static str) -> &'static str {
         "Initialize data dir" => "初始化数据目录",
         "Initialize data directory" => "初始化数据目录",
         "Open Web UI helper" => "打开网页管理界面",
-        "The browser helper is optional; Management and Playground run here." => "浏览器辅助入口为可选项；管理和试用功能均在此窗口运行。",
+        "The browser helper is optional; Management and Model Testing run here." => {
+            "浏览器辅助入口为可选项；管理和模型测试均在此窗口运行。"
+        }
         "Inspector" => "检查器",
         "Selected resource" => "当前资源",
         "Settings saved to" => "设置已保存至",
@@ -3692,11 +4396,13 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        default_server_binary, egui, encode_path, font_definitions_with_cjk_fallback,
-        has_supported_font_signature, normalize_scale_percent, system_cjk_font_candidates,
-        translate, validate_api_base_url, validate_host, validate_route_graph, DesktopSettings,
-        Language, UI_SCALE_PRESETS,
+        build_chat_request, build_connection_test_request, default_server_binary, egui,
+        encode_path, font_definitions_with_cjk_fallback, has_supported_font_signature,
+        image_data_url, normalize_scale_percent, system_cjk_font_candidates, translate,
+        validate_api_base_url, validate_host, validate_route_graph, DesktopSettings, ImagePayload,
+        Language, ModelTestingMode, PlaygroundProtocol, UI_SCALE_PRESETS,
     };
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
     use serde_json::json;
     use std::collections::HashMap;
 
@@ -3796,5 +4502,89 @@ mod tests {
         assert!(validate_api_base_url("https://example.test/api?token=x").is_err());
         assert!(validate_api_base_url("https://user@example.test").is_err());
         assert!(validate_api_base_url("gateway.example.test").is_err());
+    }
+
+    #[test]
+    fn connection_tests_use_protocol_specific_one_token_limits() {
+        let chat =
+            build_connection_test_request(PlaygroundProtocol::Chat, "virtual-fast").expect("chat");
+        assert_eq!(chat.path, "/v1/chat/completions");
+        assert_eq!(chat.body["max_tokens"], 1);
+        assert_eq!(chat.body["messages"][0]["content"], "Reply with OK.");
+
+        let responses =
+            build_connection_test_request(PlaygroundProtocol::Responses, "virtual-fast")
+                .expect("responses");
+        assert_eq!(responses.path, "/v1/responses");
+        assert_eq!(responses.body["max_output_tokens"], 1);
+        assert_eq!(responses.body["input"], "Reply with OK.");
+    }
+
+    #[test]
+    fn image_chat_builds_data_urls_and_enforces_image_limits() {
+        let png = b"\x89PNG\r\n\x1a\nmodel-testing";
+        let image = ImagePayload {
+            mime_type: "image/png",
+            bytes: png.to_vec(),
+        };
+        let data_url = image_data_url(&image).expect("data URL");
+        assert!(data_url.starts_with("data:image/png;base64,"));
+        assert_eq!(
+            STANDARD
+                .decode(data_url.trim_start_matches("data:image/png;base64,"))
+                .expect("base64"),
+            png
+        );
+
+        let request = build_chat_request(
+            PlaygroundProtocol::Chat,
+            "vision-model",
+            "",
+            "Describe this image.",
+            std::slice::from_ref(&image),
+        )
+        .expect("image request");
+        assert_eq!(
+            request.body["messages"][0]["content"][1]["type"],
+            "image_url"
+        );
+        assert!(
+            request.body["messages"][0]["content"][1]["image_url"]["url"]
+                .as_str()
+                .is_some_and(|url| url.starts_with("data:image/png;base64,"))
+        );
+
+        let responses_request = build_chat_request(
+            PlaygroundProtocol::Responses,
+            "vision-model",
+            "Keep it short.",
+            "Describe this image.",
+            std::slice::from_ref(&image),
+        )
+        .expect("Responses image request");
+        assert_eq!(responses_request.path, "/v1/responses");
+        assert_eq!(
+            responses_request.body["input"][0]["content"][1]["type"],
+            "input_image"
+        );
+        assert_eq!(responses_request.body["instructions"], "Keep it short.");
+
+        let oversized = ImagePayload {
+            mime_type: "image/png",
+            bytes: vec![0; super::MODEL_TEST_IMAGE_BYTES_LIMIT + 1],
+        };
+        assert!(image_data_url(&oversized).is_err());
+    }
+
+    #[test]
+    fn serialized_model_testing_requests_are_bounded() {
+        let body = json!({"prompt": "x".repeat(super::MODEL_TEST_REQUEST_BYTES_LIMIT)});
+        let error = super::validate_request_size(&body).expect_err("oversized request");
+        assert!(error.to_string().contains("desktop limit"));
+    }
+
+    #[test]
+    fn model_testing_mode_defaults_to_chat() {
+        assert_eq!(ModelTestingMode::default(), ModelTestingMode::Chat);
     }
 }

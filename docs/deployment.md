@@ -106,11 +106,16 @@ read or printed by these commands.
 The repository includes a native Rust `openresponsor-desktop` window. It is a
 local launcher and connection tool, not a second gateway implementation and not
 a cloud client. The same window contains a **Management** view and a
-**Playground** view. Management calls the existing `/api/v1/*` Admin API for
+**Model Testing** view (also called **Model Test** in short labels). Management calls the existing `/api/v1/*` Admin API for
 overview, providers, models, virtual models/routes, API keys, usage/logs, and
-runtime status. Playground calls the existing client endpoints for basic Chat
-Completions and Responses requests. The browser helper is optional and does not
-form the main desktop path.
+runtime status. Model Testing calls the existing client endpoints for model
+selection, connection tests, and text/image chat. Connection tests use a
+protocol-compatible one-token output limit, report HTTP status, errors, latency,
+and returned usage, and may still incur provider charges. Text/image chat accepts
+PNG, JPEG, GIF, and WebP files, validates their content and size, converts them
+to bounded data URLs, and sends them with the prompt through Chat Completions or
+Responses. Vision support depends on the selected model. The browser helper is
+optional and does not form the main desktop path.
 
 The desktop management workspace uses a project management layout: a collapsible
 left navigation, a top workspace bar with connection and local serve status, a
@@ -151,6 +156,12 @@ The Settings page can save the API base URL and local listen configuration.
 The desktop persists only language, scale, connection metadata and layout
 preferences in the operating system user configuration directory. Admin tokens,
 client keys, and provider secrets are never included in that file.
+The Model Testing view exposes a `Connection test · minimal tokens` mode and a
+`Text and image chat` mode. The first uses `max_tokens: 1` for Chat Completions
+or `max_output_tokens: 1` for Responses, while preserving non-2xx status and
+error details. The second accepts PNG, JPEG, GIF, and WebP images up to 5 MiB
+each, validates and previews them locally, and enforces an 8 MiB JSON request
+limit before sending a data URL. Provider charges may still apply.
 
 For a Windows 11 x64 artifact directory at the repository root:
 
@@ -164,7 +175,8 @@ OpenResponsor Windows x64
 1. Run openresponsor.exe --data-dir .\data init and save the one-time admin token.
 2. Run openresponsor-desktop.exe --data-dir .\data --server-bin .\openresponsor.exe.
 3. Enter the admin token in the Connection panel.
-4. Use Management for control-plane operations or Playground for Chat/Responses.
+4. Use Management for control-plane operations or Model Testing for connection
+   tests and Chat/Responses text/image requests.
 
 The desktop process keeps admin and client keys in memory only. It does not write
 tokens to logs or the artifact directory. The browser helper is optional.
