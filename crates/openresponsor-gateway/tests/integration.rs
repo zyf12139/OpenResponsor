@@ -4236,7 +4236,12 @@ async fn admin_management_actions_cover_provider_model_routing_and_keys() {
         .header("x-admin-token", admin)
         .json(&json!({
             "name": "managed-route",
-            "strategy": "failover"
+            "strategy": "failover",
+            "constraints": {
+                "min_context_window": 8192,
+                "provider_allow": ["managed-mock"],
+                "provider_deny": ["legacy-provider"]
+            }
         }))
         .send()
         .await
@@ -4264,6 +4269,11 @@ async fn admin_management_actions_cover_provider_model_routing_and_keys() {
         .expect("virtual model update response");
     assert_eq!(virtual_model["strategy"], "weighted");
     assert_eq!(virtual_model["enabled"], false);
+    assert_eq!(virtual_model["constraints"]["min_context_window"], 8192);
+    assert_eq!(
+        virtual_model["constraints"]["provider_allow"][0],
+        "managed-mock"
+    );
 
     let response = client
         .post(format!(
@@ -4274,7 +4284,11 @@ async fn admin_management_actions_cover_provider_model_routing_and_keys() {
         .json(&json!({
             "model": "managed-mock/manual-model",
             "priority": 1,
-            "weight": 2
+            "weight": 2,
+            "constraints": {
+                "min_context_window": 4096,
+                "provider_allow": ["managed-mock"]
+            }
         }))
         .send()
         .await
@@ -4282,6 +4296,7 @@ async fn admin_management_actions_cover_provider_model_routing_and_keys() {
     assert_eq!(response.status(), 201);
     let target: Value = response.json().await.expect("route target response");
     let target_id = target["id"].as_str().expect("route target id");
+    assert_eq!(target["constraints"]["min_context_window"], 4096);
 
     let response = client
         .patch(format!(
@@ -4292,7 +4307,11 @@ async fn admin_management_actions_cover_provider_model_routing_and_keys() {
         .json(&json!({
             "priority": 3,
             "weight": 4,
-            "enabled": false
+            "enabled": false,
+            "constraints": {
+                "min_context_window": 16384,
+                "provider_deny": ["legacy-provider"]
+            }
         }))
         .send()
         .await
@@ -4302,6 +4321,25 @@ async fn admin_management_actions_cover_provider_model_routing_and_keys() {
     assert_eq!(target["priority"], 3);
     assert_eq!(target["weight"], 4);
     assert_eq!(target["enabled"], false);
+    assert_eq!(target["constraints"]["min_context_window"], 16384);
+    assert_eq!(target["constraints"]["provider_deny"][0], "legacy-provider");
+
+    let response = client
+        .get(format!("{}/api/v1/export", harness.base_url))
+        .header("x-admin-token", "admin-secret")
+        .send()
+        .await
+        .expect("export");
+    assert_eq!(response.status(), 200);
+    let bundle: Value = response.json().await.expect("export json");
+    assert_eq!(
+        bundle["virtual_models"][0]["constraints"]["min_context_window"],
+        8192
+    );
+    assert_eq!(
+        bundle["route_targets"][0]["constraints"]["min_context_window"],
+        16384
+    );
 
     let response = client
         .delete(format!(
@@ -4313,6 +4351,45 @@ async fn admin_management_actions_cover_provider_model_routing_and_keys() {
         .await
         .expect("delete managed route target");
     assert_eq!(response.status(), 200);
+
+    let response = client
+        .delete(format!(
+            "{}/api/v1/virtual-models/managed-route",
+            harness.base_url
+        ))
+        .header("x-admin-token", admin)
+        .send()
+        .await
+        .expect("delete managed virtual model");
+    assert_eq!(response.status(), 200);
+
+    let response = client
+        .post(format!("{}/api/v1/import", harness.base_url))
+        .header("x-admin-token", admin)
+        .json(&bundle)
+        .send()
+        .await
+        .expect("import managed routing bundle");
+    assert_eq!(response.status(), 200);
+    let response = client
+        .get(format!("{}/api/v1/virtual-models", harness.base_url))
+        .header("x-admin-token", admin)
+        .send()
+        .await
+        .expect("list restored managed route");
+    assert_eq!(response.status(), 200);
+    let restored: Value = response.json().await.expect("restored managed routes");
+    let restored_route = restored["data"]
+        .as_array()
+        .expect("virtual model data")
+        .iter()
+        .find(|item| item["id"] == "managed-route")
+        .expect("restored managed route");
+    assert_eq!(restored_route["constraints"]["min_context_window"], 8192);
+    assert_eq!(
+        restored_route["targets"][0]["constraints"]["min_context_window"],
+        16384
+    );
 
     let response = client
         .post(format!("{}/api/v1/keys", harness.base_url))
@@ -4918,4 +4995,7 @@ fn release_artifacts_and_upgrade_docs_are_self_consistent() {
     assert!(index_html.contains("id=\"configuration-info\""));
     assert!(app_js.contains("status.version"));
     assert!(app_js.contains("schema.compatible"));
+    assert!(app_js.contains("min_context_window"));
+    assert!(app_js.contains("provider_allow"));
+    assert!(app_js.contains("provider_deny"));
 }

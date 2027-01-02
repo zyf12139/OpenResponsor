@@ -77,6 +77,29 @@
     return number;
   }
 
+  function readRoutingConstraints(form) {
+    const minContextWindow = optionalNumber(form.elements.min_context_window?.value, true);
+    const providerAllow = splitList(form.elements.provider_allow?.value);
+    const providerDeny = splitList(form.elements.provider_deny?.value);
+    return {
+      min_context_window: minContextWindow,
+      provider_allow: providerAllow.length ? providerAllow : null,
+      provider_deny: providerDeny,
+    };
+  }
+
+  function routingConstraintsSummary(constraints = {}) {
+    const parts = [];
+    if (constraints.min_context_window) parts.push(`min context ${formatNumber(constraints.min_context_window)}`);
+    if (Array.isArray(constraints.provider_allow) && constraints.provider_allow.length) {
+      parts.push(`allow ${constraints.provider_allow.join(", ")}`);
+    }
+    if (Array.isArray(constraints.provider_deny) && constraints.provider_deny.length) {
+      parts.push(`deny ${constraints.provider_deny.join(", ")}`);
+    }
+    return parts.length ? parts.join(" · ") : "No routing constraints";
+  }
+
   function setMessage(id, message = "", type = "") {
     const element = $(`#${id}`);
     if (!element) return;
@@ -275,10 +298,10 @@
     state.virtualModels = response.data || [];
     $("#virtual-models-table").innerHTML = state.virtualModels.length ? state.virtualModels.map((model) => `
       <tr>
-        <td><strong>${escapeHtml(model.display_name || model.id)}</strong><div class="muted">${escapeHtml(model.description || model.id)}</div></td>
+        <td><strong>${escapeHtml(model.display_name || model.id)}</strong><div class="muted">${escapeHtml(model.description || model.id)}</div><small class="muted">${escapeHtml(routingConstraintsSummary(model.constraints))}</small></td>
         <td>${escapeHtml(model.strategy)}</td>
         <td><span class="badge ${model.enabled ? "success" : "danger"}">${model.enabled ? "Enabled" : "Disabled"}</span></td>
-        <td><div class="target-list">${(model.targets || []).length ? model.targets.map((target) => `<div class="target"><span><code>${escapeHtml(target.model_id)}</code><small>priority ${escapeHtml(target.priority)} · weight ${escapeHtml(target.weight)}</small></span><span class="target-actions"><button class="inline-button neutral" type="button" data-target-action="edit" data-virtual-name="${escapeHtml(model.id)}" data-target-id="${escapeHtml(target.id)}">Edit</button><button class="inline-button" type="button" data-target-action="delete" data-virtual-name="${escapeHtml(model.id)}" data-model-id="${escapeHtml(target.model_id)}">Delete</button></span></div>`).join("") : '<span class="muted">No route targets.</span>'}</div></td>
+        <td><div class="target-list">${(model.targets || []).length ? model.targets.map((target) => `<div class="target"><span><code>${escapeHtml(target.model_id)}</code><small>priority ${escapeHtml(target.priority)} · weight ${escapeHtml(target.weight)}</small><small>${escapeHtml(routingConstraintsSummary(target.constraints))}</small></span><span class="target-actions"><button class="inline-button neutral" type="button" data-target-action="edit" data-virtual-name="${escapeHtml(model.id)}" data-target-id="${escapeHtml(target.id)}">Edit</button><button class="inline-button" type="button" data-target-action="delete" data-virtual-name="${escapeHtml(model.id)}" data-model-id="${escapeHtml(target.model_id)}">Delete</button></span></div>`).join("") : '<span class="muted">No route targets.</span>'}</div></td>
         <td><div class="action-list">
           <button class="inline-button neutral" type="button" data-virtual-action="edit" data-virtual-name="${escapeHtml(model.id)}">Edit</button>
           <button class="inline-button neutral" type="button" data-virtual-action="add-target" data-virtual-name="${escapeHtml(model.id)}">Add target</button>
@@ -1453,6 +1476,7 @@
     const description = String(form.get("description") || "").trim();
     if (displayName) body.display_name = displayName;
     if (description) body.description = description;
+    body.constraints = readRoutingConstraints(event.currentTarget);
     try {
       await api("/api/v1/virtual-models", { method: "POST", body: JSON.stringify(body) });
       event.currentTarget.reset();
@@ -1635,6 +1659,7 @@
   }
 
   function openVirtualModal(model) {
+    const constraints = model.constraints || {};
     openModal(
       `Edit ${model.id}`,
       `<div class="modal-grid">
@@ -1642,6 +1667,9 @@
         <label><span>Strategy</span><select name="strategy"><option value="failover" ${model.strategy === "failover" ? "selected" : ""}>Failover</option><option value="weighted" ${model.strategy === "weighted" ? "selected" : ""}>Weighted</option><option value="round_robin" ${model.strategy === "round_robin" ? "selected" : ""}>Round robin</option></select></label>
         <label class="wide"><span>Description</span><input name="description" value="${escapeHtml(model.description || "")}" /></label>
         <label><span>Status</span><select name="enabled"><option value="true" ${model.enabled ? "selected" : ""}>Enabled</option><option value="false" ${!model.enabled ? "selected" : ""}>Disabled</option></select></label>
+        <label><span>Minimum context window</span><input name="min_context_window" type="number" min="1" value="${escapeHtml(constraints.min_context_window || "")}" /></label>
+        <label><span>Provider allow list</span><input name="provider_allow" value="${escapeHtml((constraints.provider_allow || []).join(", "))}" placeholder="openai-main,anthropic-main" /></label>
+        <label><span>Provider deny list</span><input name="provider_deny" value="${escapeHtml((constraints.provider_deny || []).join(", "))}" placeholder="local-legacy" /></label>
       </div>`,
       async (form) => {
         const body = {
@@ -1649,6 +1677,7 @@
           description: String(form.elements.description.value).trim() || undefined,
           strategy: form.elements.strategy.value,
           enabled: form.elements.enabled.value === "true",
+          constraints: readRoutingConstraints(form),
         };
         await api(`/api/v1/virtual-models/${encodeURIComponent(model.id)}`, { method: "PATCH", body: JSON.stringify(body) });
         closeModal();
@@ -1663,12 +1692,13 @@
     const options = state.models.map((item) => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.id)}</option>`).join("");
     openModal(
       `Add route target to ${model.id}`,
-      `<div class="modal-grid"><label class="wide"><span>Canonical model</span><select name="model" required>${options || '<option value="">No models available</option>'}</select></label><label><span>Priority</span><input name="priority" type="number" value="1" /></label><label><span>Weight</span><input name="weight" type="number" min="1" value="1" /></label></div>`,
+      `<div class="modal-grid"><label class="wide"><span>Canonical model</span><select name="model" required>${options || '<option value="">No models available</option>'}</select></label><label><span>Priority</span><input name="priority" type="number" value="1" /></label><label><span>Weight</span><input name="weight" type="number" min="1" value="1" /></label><label><span>Minimum context window</span><input name="min_context_window" type="number" min="1" /></label><label><span>Provider allow list</span><input name="provider_allow" placeholder="openai-main" /></label><label><span>Provider deny list</span><input name="provider_deny" placeholder="legacy" /></label></div>`,
       async (form) => {
         const body = {
           model: form.elements.model.value,
           priority: optionalNumber(form.elements.priority.value, true) ?? 1,
           weight: optionalNumber(form.elements.weight.value, true) ?? 1,
+          constraints: readRoutingConstraints(form),
         };
         await api(`/api/v1/virtual-models/${encodeURIComponent(model.id)}/targets`, { method: "POST", body: JSON.stringify(body) });
         closeModal();
@@ -1680,14 +1710,16 @@
   }
 
   function openTargetEditModal(model, target) {
+    const constraints = target.constraints || {};
     openModal(
       `Edit route target ${target.model_id}`,
-      `<div class="modal-grid"><label><span>Priority</span><input name="priority" type="number" value="${escapeHtml(target.priority)}" /></label><label><span>Weight</span><input name="weight" type="number" min="1" value="${escapeHtml(target.weight)}" /></label><label><span>Status</span><select name="enabled"><option value="true" ${target.enabled ? "selected" : ""}>Enabled</option><option value="false" ${!target.enabled ? "selected" : ""}>Disabled</option></select></label></div>`,
+      `<div class="modal-grid"><label><span>Priority</span><input name="priority" type="number" value="${escapeHtml(target.priority)}" /></label><label><span>Weight</span><input name="weight" type="number" min="1" value="${escapeHtml(target.weight)}" /></label><label><span>Status</span><select name="enabled"><option value="true" ${target.enabled ? "selected" : ""}>Enabled</option><option value="false" ${!target.enabled ? "selected" : ""}>Disabled</option></select></label><label><span>Minimum context window</span><input name="min_context_window" type="number" min="1" value="${escapeHtml(constraints.min_context_window || "")}" /></label><label><span>Provider allow list</span><input name="provider_allow" value="${escapeHtml((constraints.provider_allow || []).join(", "))}" /></label><label><span>Provider deny list</span><input name="provider_deny" value="${escapeHtml((constraints.provider_deny || []).join(", "))}" /></label></div>`,
       async (form) => {
         const body = {
           priority: optionalNumber(form.elements.priority.value, true) ?? 1,
           weight: optionalNumber(form.elements.weight.value, true) ?? 1,
           enabled: form.elements.enabled.value === "true",
+          constraints: readRoutingConstraints(form),
         };
         await api(`/api/v1/route-targets/${encodeURIComponent(target.id)}`, { method: "PATCH", body: JSON.stringify(body) });
         closeModal();

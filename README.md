@@ -318,13 +318,21 @@ openresponsor --data-dir ./data model update \
 ```bash
 # 1. 创建虚拟模型（策略：failover | weighted | round_robin）
 openresponsor --data-dir ./data virtual-model add \
-  --name coding --display-name "Coding" --strategy failover
+  --name coding --display-name "Coding" --strategy failover \
+  --min-context-window 32768 --provider-allow claude,deepseek
 
 # 2. 添加目标：priority 越小越先尝试；weight 为同优先级/加权策略下的权重
 openresponsor --data-dir ./data virtual-model target-add \
   --virtual coding --model claude/claude-sonnet-4-5 --priority 1 --weight 3
 openresponsor --data-dir ./data virtual-model target-add \
-  --virtual coding --model deepseek/deepseek-chat --priority 2 --weight 1
+  --virtual coding --model deepseek/deepseek-chat --priority 2 --weight 1 \
+  --provider-deny legacy-provider
+
+# 3. 编辑已有虚拟模型或目标的路由约束
+openresponsor --data-dir ./data virtual-model update coding \
+  --min-context-window 65536 --provider-allow deepseek --provider-deny legacy-provider
+openresponsor --data-dir ./data virtual-model target-update \
+  --id <target-id> --min-context-window 32768 --provider-allow deepseek
 
 # 3. 查看目标
 openresponsor --data-dir ./data virtual-model targets --virtual coding
@@ -343,6 +351,8 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 - `round_robin`：每个请求按顺序轮转第一个目标，失败后尝试其余目标。
 - 目标连续失败 3 次后进入 30 秒熔断（排序时移到末尾），冷却后自动探测；成功即清零。
 - 能力过滤：请求要求流式/工具调用/视觉时，不具备对应能力的目标会被跳过；没有候选则返回 `capability_not_supported`。
+- 路由约束：虚拟模型和单个目标都可以设置 `min_context_window`、`provider_allow`、`provider_deny`。候选会先按这些约束过滤，再执行优先级、权重、轮询和熔断排序；`provider_deny` 优先拒绝目标，全部不满足时返回 `routing_constraints_no_match`。旧数据库中没有约束的对象保持原有行为。
+- 管理 UI 的 Virtual models 页面提供这些字段的创建、编辑和显示；Admin API、CLI `--json` 输出以及控制面 `export`/`import` 都保留同样的约束对象。
 
 ## CLI 参考
 
@@ -362,12 +372,13 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 | `model list [--provider]` | 查看模型目录 |
 | `model add --provider --upstream-id [--context-window] [--input-price/--output-price/--cached-input-price]` | 手动添加模型与价格（货币单位/百万 Token） |
 | `model update --id [--enabled] [--tools] [--vision] [--streaming] [--context-window] [--max-output-tokens] [--input-price/--output-price/--cached-input-price]` | 更新模型能力、价格、上下文与启用状态（标记为 `manual`） |
-| `virtual-model add --name [--display-name] [--description] [--strategy failover\|weighted\|round_robin]` | 创建虚拟模型 |
+| `virtual-model add --name [--display-name] [--description] [--strategy failover\|weighted\|round_robin] [--min-context-window] [--provider-allow a,b] [--provider-deny a,b]` | 创建虚拟模型与路由约束 |
+| `virtual-model update <name> [--display-name] [--description] [--strategy] [--enabled] [--min-context-window] [--provider-allow a,b] [--provider-deny a,b]` | 更新虚拟模型与路由约束 |
 | `virtual-model list` / `virtual-model remove <name>` | 列出 / 删除虚拟模型（级联目标） |
-| `virtual-model target-add --virtual <name> --model <canonical> [--priority] [--weight]` | 添加路由目标 |
+| `virtual-model target-add --virtual <name> --model <canonical> [--priority] [--weight] [--min-context-window] [--provider-allow a,b] [--provider-deny a,b]` | 添加路由目标与约束 |
 | `virtual-model targets --virtual <name>` | 查看目标列表（含 target id） |
 | `virtual-model target-remove --virtual <name> --model <canonical>` | 移除路由目标 |
-| `virtual-model target-update --id <target-id> [--priority] [--weight] [--enabled]` | 更新目标优先级/权重/启用状态 |
+| `virtual-model target-update --id <target-id> [--priority] [--weight] [--enabled] [--min-context-window] [--provider-allow a,b] [--provider-deny a,b]` | 更新目标优先级/权重/启用状态与约束 |
 | `key create --name [--allowed-models a,b] [--rpm-limit] [--tpm-limit] [--concurrency-limit] [--daily-budget] [--monthly-budget] [--expires-at] [--scopes]` | 创建客户端 API Key（明文只显示一次；预算单位为货币单位，默认按 USD 展示） |
 | `key list` / `key update <id>` / `key revoke <id-or-prefix>` | 列出 / 更新 / 吊销 API Key；`key update` 支持 `none` 清除数值限额 |
 | `usage summary` / `usage breakdown` | 汇总或按模型、API Key 分组显示请求数、Token 与成本 |

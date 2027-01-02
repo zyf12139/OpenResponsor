@@ -277,6 +277,9 @@
                 <label><span>Strategy</span><select name="strategy"><option value="failover">Failover</option><option value="weighted">Weighted</option><option value="round_robin">Round robin</option></select></label>
                 <label><span>Display name</span><input name="display_name" placeholder="Coding assistant" /></label>
                 <label><span>Description</span><input name="description" placeholder="Stable coding route" /></label>
+                <label><span>Minimum context window</span><input name="min_context_window" type="number" min="1" placeholder="Optional" /></label>
+                <label><span>Provider allow list</span><input name="provider_allow" placeholder="openai-main,anthropic-main" /></label>
+                <label><span>Provider deny list</span><input name="provider_deny" placeholder="legacy-provider" /></label>
                 <div class="wide form-actions"><button class="button primary" type="submit">Create virtual model</button><span class="form-message" id="virtual-model-message"></span></div>
               </form>
             </div>

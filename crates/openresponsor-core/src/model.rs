@@ -273,6 +273,9 @@ pub struct RoutingConstraints {
 
 impl RoutingConstraints {
     pub fn validate(&self) -> Result<(), String> {
+        if self.min_context_window == Some(0) {
+            return Err("min_context_window must be greater than 0".to_string());
+        }
         for provider in self
             .provider_allow
             .iter()
@@ -529,6 +532,12 @@ mod tests {
             ..RoutingConstraints::default()
         };
         assert!(invalid.validate().is_err());
+
+        let invalid_context = RoutingConstraints {
+            min_context_window: Some(0),
+            ..RoutingConstraints::default()
+        };
+        assert!(invalid_context.validate().is_err());
     }
 
     #[test]

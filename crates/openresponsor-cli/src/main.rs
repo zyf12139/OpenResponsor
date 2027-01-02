@@ -5,7 +5,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 use openresponsor_app::{
     default_auth_type, AddModelInput, AddProviderInput, AddRouteTargetInput, AddVirtualModelInput,
-    App, CreateKeyInput, SecretInput, UpdateModelInput,
+    App, CreateKeyInput, SecretInput, UpdateModelInput, UpdateVirtualModelInput,
 };
 use openresponsor_config::{LoadedConfig, LogFormat};
 use openresponsor_core::{
@@ -294,6 +294,34 @@ enum VirtualModelCommand {
         /// failover | weighted | round_robin
         #[arg(long, default_value = "failover")]
         strategy: String,
+        /// Minimum model context window required by every target
+        #[arg(long)]
+        min_context_window: Option<u32>,
+        /// Comma-separated provider names or ids allowed by this route
+        #[arg(long, value_delimiter = ',')]
+        provider_allow: Vec<String>,
+        /// Comma-separated provider names or ids denied by this route
+        #[arg(long, value_delimiter = ',')]
+        provider_deny: Vec<String>,
+    },
+    /// Update virtual model metadata, status, strategy, or routing constraints
+    Update {
+        name: String,
+        #[arg(long)]
+        display_name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        /// failover | weighted | round_robin
+        #[arg(long)]
+        strategy: Option<String>,
+        #[arg(long)]
+        enabled: Option<bool>,
+        #[arg(long)]
+        min_context_window: Option<u32>,
+        #[arg(long, value_delimiter = ',')]
+        provider_allow: Option<Vec<String>>,
+        #[arg(long, value_delimiter = ',')]
+        provider_deny: Option<Vec<String>>,
     },
     /// List virtual models
     List,
@@ -311,6 +339,12 @@ enum VirtualModelCommand {
         /// Relative selection weight (failover group or weighted strategy)
         #[arg(long, default_value_t = 1)]
         weight: u32,
+        #[arg(long)]
+        min_context_window: Option<u32>,
+        #[arg(long, value_delimiter = ',')]
+        provider_allow: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        provider_deny: Vec<String>,
     },
     /// List route targets of a virtual model
     Targets {
@@ -334,6 +368,12 @@ enum VirtualModelCommand {
         weight: Option<u32>,
         #[arg(long)]
         enabled: Option<bool>,
+        #[arg(long)]
+        min_context_window: Option<u32>,
+        #[arg(long, value_delimiter = ',')]
+        provider_allow: Option<Vec<String>>,
+        #[arg(long, value_delimiter = ',')]
+        provider_deny: Option<Vec<String>>,
     },
 }
 
@@ -1088,6 +1128,9 @@ async fn cmd_virtual_model(
             display_name,
             description,
             strategy,
+            min_context_window,
+            provider_allow,
+            provider_deny,
         } => {
             let strategy = strategy
                 .parse::<RoutingStrategy>()
@@ -1098,7 +1141,11 @@ async fn cmd_virtual_model(
                     display_name,
                     description,
                     strategy,
-                    constraints: RoutingConstraints::default(),
+                    constraints: RoutingConstraints {
+                        min_context_window,
+                        provider_allow: (!provider_allow.is_empty()).then_some(provider_allow),
+                        provider_deny,
+                    },
                 })
                 .await?;
             if json {
@@ -1107,6 +1154,54 @@ async fn cmd_virtual_model(
                 println!(
                     "Virtual model '{}' created (strategy {}, enabled {}).",
                     virtual_model.id, virtual_model.strategy, virtual_model.enabled
+                );
+            }
+        }
+        VirtualModelCommand::Update {
+            name,
+            display_name,
+            description,
+            strategy,
+            enabled,
+            min_context_window,
+            provider_allow,
+            provider_deny,
+        } => {
+            let strategy = strategy
+                .map(|value| {
+                    value
+                        .parse::<RoutingStrategy>()
+                        .map_err(|err| anyhow!("invalid strategy: {err}"))
+                })
+                .transpose()?;
+            let constraints = (min_context_window.is_some()
+                || provider_allow.is_some()
+                || provider_deny.is_some())
+            .then(|| RoutingConstraints {
+                min_context_window,
+                provider_allow,
+                provider_deny: provider_deny.unwrap_or_default(),
+            });
+            let virtual_model = app
+                .update_virtual_model(UpdateVirtualModelInput {
+                    name,
+                    display_name,
+                    description,
+                    strategy,
+                    enabled,
+                    constraints,
+                })
+                .await?;
+            if json {
+                print_json(&virtual_model)?;
+            } else {
+                println!(
+                    "Virtual model '{}' updated (strategy {}, enabled {}).",
+                    virtual_model.id, virtual_model.strategy, virtual_model.enabled
+                );
+                println!(
+                    "Constraints: {}",
+                    format_routing_constraints(&virtual_model.constraints)
                 );
             }
         }
@@ -1129,6 +1224,10 @@ async fn cmd_virtual_model(
                         model.enabled,
                         model.display_name.as_deref().unwrap_or("-")
                     );
+                    println!(
+                        "  constraints: {}",
+                        format_routing_constraints(&model.constraints)
+                    );
                 }
             }
         }
@@ -1145,6 +1244,9 @@ async fn cmd_virtual_model(
             model,
             priority,
             weight,
+            min_context_window,
+            provider_allow,
+            provider_deny,
         } => {
             let target = app
                 .add_route_target(AddRouteTargetInput {
@@ -1152,7 +1254,11 @@ async fn cmd_virtual_model(
                     model_id: model,
                     priority,
                     weight,
-                    constraints: RoutingConstraints::default(),
+                    constraints: RoutingConstraints {
+                        min_context_window,
+                        provider_allow: (!provider_allow.is_empty()).then_some(provider_allow),
+                        provider_deny,
+                    },
                 })
                 .await?;
             if json {
@@ -1194,9 +1300,20 @@ async fn cmd_virtual_model(
             priority,
             weight,
             enabled,
+            min_context_window,
+            provider_allow,
+            provider_deny,
         } => {
+            let constraints = (min_context_window.is_some()
+                || provider_allow.is_some()
+                || provider_deny.is_some())
+            .then(|| RoutingConstraints {
+                min_context_window,
+                provider_allow,
+                provider_deny: provider_deny.unwrap_or_default(),
+            });
             let target = app
-                .update_route_target(&id, priority, weight, enabled, None)
+                .update_route_target(&id, priority, weight, enabled, constraints)
                 .await?;
             if json {
                 print_json(&target)?;
@@ -1204,6 +1321,10 @@ async fn cmd_virtual_model(
                 println!(
                     "Route target '{}' updated (priority {}, weight {}, enabled {}).",
                     target.id, target.priority, target.weight, target.enabled
+                );
+                println!(
+                    "Constraints: {}",
+                    format_routing_constraints(&target.constraints)
                 );
             }
         }
@@ -1653,14 +1774,37 @@ fn print_models_table(models: &[Model]) {
 
 fn print_route_targets_table(targets: &[RouteTarget]) {
     println!(
-        "{:<38} {:<34} {:<9} {:<7} ENABLED",
-        "TARGET ID", "MODEL", "PRIORITY", "WEIGHT"
+        "{:<38} {:<34} {:<9} {:<7} {:<8} CONSTRAINTS",
+        "TARGET ID", "MODEL", "PRIORITY", "WEIGHT", "ENABLED"
     );
     for target in targets {
         println!(
-            "{:<38} {:<34} {:<9} {:<7} {}",
-            target.id, target.model_id, target.priority, target.weight, target.enabled
+            "{:<38} {:<34} {:<9} {:<7} {:<8} {}",
+            target.id,
+            target.model_id,
+            target.priority,
+            target.weight,
+            target.enabled,
+            format_routing_constraints(&target.constraints)
         );
+    }
+}
+
+fn format_routing_constraints(constraints: &RoutingConstraints) -> String {
+    let mut parts = Vec::new();
+    if let Some(value) = constraints.min_context_window {
+        parts.push(format!("min_context={value}"));
+    }
+    if let Some(values) = &constraints.provider_allow {
+        parts.push(format!("allow={}", values.join(",")));
+    }
+    if !constraints.provider_deny.is_empty() {
+        parts.push(format!("deny={}", constraints.provider_deny.join(",")));
+    }
+    if parts.is_empty() {
+        "none".to_string()
+    } else {
+        parts.join("; ")
     }
 }
 
