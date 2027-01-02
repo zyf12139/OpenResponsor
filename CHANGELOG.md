@@ -4,7 +4,7 @@ All notable changes are recorded here. The release version is sourced from the
 workspace `Cargo.toml` and is also reported by `openresponsor --version`,
 `openresponsor about`, `/api/v1/status`, and the Web UI Settings page.
 
-## [0.1.0] - 2027-01-02
+## [0.1.0] - 2027-01-03
 
 ### M0–M1: foundation and OpenAI-compatible gateway
 
@@ -50,6 +50,9 @@ workspace `Cargo.toml` and is also reported by `openresponsor --version`,
 - Added reproducible Docker and portable binary deployment artifacts, non-root
   container defaults, health checks, backup/restore guidance, version/about
   reporting, migration status, and `upgrade-check`.
+- Added the native Windows desktop management and model-testing application,
+  including its vertical navigation sidebar and portable Windows x64 release
+  bundle with SHA-256 checksums.
 
 ## Known limitations
 
@@ -62,4 +65,3 @@ workspace `Cargo.toml` and is also reported by `openresponsor --version`,
   persistence is limited to successful stored responses and same-key state.
 - Azure deployment discovery remains manual when a deployment name does not
   exactly match a built-in catalog entry.
-- No desktop application is included in this release.

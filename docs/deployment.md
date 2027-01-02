@@ -1,7 +1,8 @@
 # OpenResponsor deployment
 
-This document covers the single binary, Docker, and service-template deployment
-paths. It does not install a system service or contact an external service.
+This document covers the gateway binary, Windows desktop window, Docker, and
+service-template deployment paths. It does not install a system service or
+contact an external service.
 
 ## Data and secrets
 
@@ -217,30 +218,50 @@ error details. The second accepts PNG, JPEG, GIF, and WebP images up to 5 MiB
 each, validates and previews them locally, and enforces an 8 MiB JSON request
 limit before sending a data URL. Provider charges may still apply.
 
-For a Windows 11 x64 artifact directory at the repository root:
+For a Windows 11 x64 local deployment, build the two binaries, place them and
+the release instructions in the repository root, and make a matching
+`artifacts\windows-x64\` copy:
 
 ```powershell
-cargo build --locked --release --bin openresponsor --bin openresponsor-desktop
+cargo build --locked --release --target x86_64-pc-windows-msvc --bin openresponsor --bin openresponsor-desktop
+Copy-Item target\x86_64-pc-windows-msvc\release\openresponsor.exe, target\x86_64-pc-windows-msvc\release\openresponsor-desktop.exe .
 New-Item -ItemType Directory -Force artifacts\windows-x64 | Out-Null
-Copy-Item target\release\openresponsor.exe, target\release\openresponsor-desktop.exe artifacts\windows-x64\
 @'
-OpenResponsor Windows x64
+OpenResponsor 0.1.0 - Windows x64
 
-1. Run openresponsor.exe --data-dir .\data init and save the one-time admin token.
-2. Run openresponsor-desktop.exe --data-dir .\data --server-bin .\openresponsor.exe.
-3. Enter the admin token in the Connection panel.
-4. Use Management for control-plane operations or Model Testing for connection
-   tests and Chat/Responses text/image requests.
+Files:
+- openresponsor.exe: gateway CLI and local server.
+- openresponsor-desktop.exe: desktop management and model testing window.
+- README.txt: these local run instructions.
+- SHA256SUMS.txt: SHA-256 checksums for both executables and README.txt.
 
-The desktop process keeps admin and client keys in memory only. It does not write
-tokens to logs or the artifact directory. The browser helper is optional.
-'@ | Set-Content -Encoding utf8 artifacts\windows-x64\README.txt
+Run these commands from the directory containing these files:
+1. .\openresponsor.exe --data-dir .\data init
+   Save the one-time admin token shown by the command.
+2. .\openresponsor-desktop.exe --data-dir .\data --server-bin .\openresponsor.exe
+3. Enter the admin token in the desktop Connection panel.
+
+The desktop keeps admin and client keys in memory and does not write them to
+the release directory. Provider charges may apply when testing or chatting.
+'@ | Set-Content -Encoding utf8 README.txt
+$releaseFiles = @("openresponsor-desktop.exe", "openresponsor.exe", "README.txt")
+$hashLines = foreach ($file in $releaseFiles) {
+    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
+    "$hash  $file"
+}
+$hashLines | Set-Content -Encoding ascii SHA256SUMS.txt
+Copy-Item openresponsor-desktop.exe, openresponsor.exe, README.txt, SHA256SUMS.txt artifacts\windows-x64\
 ```
 
-The desktop binary does not contact a cloud service or persist the admin token.
-Automatic tool execution and Azure cloud control-plane operations remain outside
-this desktop slice. The `artifacts` directory is ignored by Git so generated
-Windows binaries are not committed.
+Run the deployment from the repository root with
+`.\openresponsor.exe --data-dir .\data init`, then launch
+`.\openresponsor-desktop.exe --data-dir .\data --server-bin .\openresponsor.exe`.
+The gateway executable provides the CLI and local server; the desktop executable
+provides management and model testing. `README.txt` contains the standalone run
+steps, and `SHA256SUMS.txt` verifies both executables and `README.txt`. The
+`artifacts\windows-x64\` directory contains the same files for archive and
+GitHub Release uploads. Generated root files and the artifacts directory are
+ignored by Git.
 
 ## Network and TLS
 
@@ -338,8 +359,12 @@ repository before packaging:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build --locked --release --bin openresponsor --bin openresponsor-desktop
+cargo build --locked --release --target x86_64-pc-windows-msvc --bin openresponsor --bin openresponsor-desktop
 node --check crates\openresponsor-gateway\web\app.js
+target\x86_64-pc-windows-msvc\release\openresponsor.exe --help
+target\x86_64-pc-windows-msvc\release\openresponsor.exe --version
+target\x86_64-pc-windows-msvc\release\openresponsor-desktop.exe --help
+target\x86_64-pc-windows-msvc\release\openresponsor-desktop.exe --version
 ```
 
 The Dockerfile copies `Cargo.lock` and the complete `crates` tree, uses the

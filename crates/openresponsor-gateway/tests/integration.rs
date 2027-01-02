@@ -5831,7 +5831,7 @@ fn release_artifacts_and_upgrade_docs_are_self_consistent() {
     assert!(readme.contains("openresponsor about"));
     assert!(readme.contains("openresponsor --data-dir ./data upgrade-check"));
     assert!(changelog.contains(&format!(
-        "## [{}] - 2027-01-02",
+        "## [{}] - 2027-01-03",
         openresponsor_core::VERSION
     )));
     assert!(deployment.contains("openresponsor --data-dir <data-dir> upgrade-check"));

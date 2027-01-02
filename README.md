@@ -483,17 +483,46 @@ openresponsor --data-dir ./data about
 openresponsor --data-dir ./data upgrade-check
 ```
 
-Windows 11 的本地发布构建会把两个可执行文件和运行说明放到
-`artifacts\windows-x64\`：
+Windows 11 x64 本地发布构建会把桌面端、网关、运行说明和 SHA-256 校验文件直接放在
+项目根目录，便于解压后从根目录运行；同一套文件也会复制到
+`artifacts\windows-x64\` 供归档和发布：
 
 ```powershell
-cargo build --locked --release --bin openresponsor --bin openresponsor-desktop
+cargo build --locked --release --target x86_64-pc-windows-msvc --bin openresponsor --bin openresponsor-desktop
+Copy-Item target\x86_64-pc-windows-msvc\release\openresponsor.exe, target\x86_64-pc-windows-msvc\release\openresponsor-desktop.exe .
 New-Item -ItemType Directory -Force artifacts\windows-x64 | Out-Null
-Copy-Item target\release\openresponsor.exe, target\release\openresponsor-desktop.exe artifacts\windows-x64\
+@'
+OpenResponsor 0.1.0 - Windows x64
+
+Files:
+- openresponsor.exe: gateway CLI and local server.
+- openresponsor-desktop.exe: desktop management and model testing window.
+- README.txt: these local run instructions.
+- SHA256SUMS.txt: SHA-256 checksums for both executables and README.txt.
+
+Run these commands from the directory containing these files:
+1. .\openresponsor.exe --data-dir .\data init
+   Save the one-time admin token shown by the command.
+2. .\openresponsor-desktop.exe --data-dir .\data --server-bin .\openresponsor.exe
+3. Enter the admin token in the desktop Connection panel.
+
+The desktop keeps admin and client keys in memory and does not write them to
+the release directory. Provider charges may apply when testing or chatting.
+'@ | Set-Content -Encoding utf8 README.txt
+$releaseFiles = @("openresponsor-desktop.exe", "openresponsor.exe", "README.txt")
+$hashLines = foreach ($file in $releaseFiles) {
+    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
+    "$hash  $file"
+}
+$hashLines | Set-Content -Encoding ascii SHA256SUMS.txt
+Copy-Item openresponsor-desktop.exe, openresponsor.exe, README.txt, SHA256SUMS.txt artifacts\windows-x64\
 ```
 
-先运行 `openresponsor.exe --data-dir .\data init` 保存一次性 admin token，再启动
-`openresponsor-desktop.exe --data-dir .\data --server-bin .\openresponsor.exe`。
+在项目根目录直接运行 `.\openresponsor.exe --data-dir .\data init` 保存一次性 admin token，
+再运行 `.\openresponsor-desktop.exe --data-dir .\data --server-bin .\openresponsor.exe`。
+`openresponsor.exe` 是网关 CLI/服务程序，`openresponsor-desktop.exe` 是桌面管理和模型测试窗口，
+`README.txt` 提供独立运行说明，`SHA256SUMS.txt` 可用于核对两个可执行文件和 `README.txt` 的完整性。
+`artifacts\windows-x64\` 保存这四个相同文件，供归档或上传 GitHub Release。
 桌面窗口的 Management 与 Model Testing 页签共享同一个连接配置；admin token 和客户端
 API Key 只在进程内存中使用，不写入源码、日志或发布目录。Settings 可切换中文/English
 （默认中文）和 80/90/100/110/125/150% 常用缩放档位；缩放会立即作用于文字、控件和布局，

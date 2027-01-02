@@ -1,5 +1,9 @@
 /target
 /artifacts
+/openresponsor-desktop.exe
+/openresponsor.exe
+/README.txt
+/SHA256SUMS.txt
 **/*.rs.bk
 .env
 *.db
