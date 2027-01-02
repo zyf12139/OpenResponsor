@@ -154,6 +154,22 @@ impl GatewayState {
         self.record_retention_cleanup(retention_days, result).await;
     }
 
+    fn start_continuation_worker(&self) -> Option<(JoinHandle<()>, oneshot::Sender<()>)> {
+        let state = self.clone();
+        let (stop_tx, mut stop_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut interval = time::interval(std::time::Duration::from_millis(500));
+            interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    _ = interval.tick() => proxy::run_pending_continuations(state.clone()).await,
+                }
+            }
+        });
+        Some((task, stop_tx))
+    }
+
     fn start_retention_cleanup(&self) -> Option<(JoinHandle<()>, oneshot::Sender<()>)> {
         if !self.inner.config.logging.retention_cleanup_enabled {
             return None;
@@ -190,8 +206,20 @@ impl GatewayState {
             .route("/v1/chat/completions", post(proxy::chat_completions))
             .route("/v1/responses", post(proxy::responses))
             .route(
+                "/v1/responses/{id}/continue",
+                post(proxy::enqueue_response_continuation),
+            )
+            .route(
                 "/v1/responses/{id}",
                 get(proxy::get_response).delete(proxy::delete_response),
+            )
+            .route(
+                "/v1/continuations/{id}",
+                get(proxy::get_response_continuation),
+            )
+            .route(
+                "/v1/continuations/{id}/cancel",
+                post(proxy::cancel_response_continuation),
             )
             .route("/v1/embeddings", post(proxy::embeddings))
             .route("/v1/images/generations", post(proxy::image_generations))
@@ -259,6 +287,12 @@ impl GatewayState {
             .route(
                 "/api/v1/tool-runs/{id}/output",
                 post(admin::submit_tool_run_output),
+            )
+            .route("/api/v1/continuations", get(admin::list_continuations))
+            .route("/api/v1/continuations/{id}", get(admin::get_continuation))
+            .route(
+                "/api/v1/continuations/{id}/cancel",
+                post(admin::cancel_continuation),
             )
             .route(
                 "/api/v1/model-catalog/apply",
@@ -337,6 +371,7 @@ pub async fn serve(
         .router()
         .into_make_service_with_connect_info::<SocketAddr>();
     let cleanup = state.start_retention_cleanup();
+    let continuation_worker = state.start_continuation_worker();
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await;
@@ -345,6 +380,18 @@ pub async fn serve(
         if let Err(join_error) = task.await {
             if !join_error.is_cancelled() {
                 warn!(target: "openresponsor::retention", error = %join_error, "retention cleanup task stopped unexpectedly");
+            }
+        }
+    }
+    if let Some((task, stop_tx)) = continuation_worker {
+        let _ = stop_tx.send(());
+        if let Err(join_error) = task.await {
+            if !join_error.is_cancelled() {
+                warn!(
+                    target: "openresponsor::continuation",
+                    error = %join_error,
+                    "response continuation worker stopped unexpectedly"
+                );
             }
         }
     }

@@ -175,9 +175,8 @@ Azure 复用现有 OpenAI-compatible chat、embeddings、images 和 audio 端点
 
 Responses 请求会复用现有 API Key、模型路由、配额、用量和凭据轮换。当前支持字符串或消息数组形式的 `input`、`instructions`、函数 `tools`、`tool_choice`、`parallel_tool_calls`、`max_output_tokens`、`temperature`、`top_p`、`metadata`、`user`、`reasoning`/`reasoning_summary`、`function_call`/`function_call_output`、`input_image`/`image_url` 图像内容和基本流式输出。图像 URL 支持 `https://` 或 `image/png`、`image/jpeg`、`image/webp`、`image/gif` 的 base64 data URL，`detail` 可为 `low`、`high` 或 `auto`；单个 data URL 限制为 8 MiB。响应会提供稳定的 `id`、`created_at`、`status`、`incomplete_details`、`output_text`、reasoning output item、`required_action` 以及 function call 的非流式和 SSE 事件 envelope。上游返回工具调用时，函数调用项会在参数完成后结束，Responses 顶层状态为 `incomplete` 且 `incomplete_details.reason` 为 `tool_calls`，并提供 `required_action.type = "submit_tool_outputs"` 及调用参数；OpenResponsor 不执行任意服务端工具，客户端应提交 `function_call_output` 并通过 `previous_response_id` 继续对话。发送 `execute_tools` 会得到明确的 400 拒绝：
 
+可选的本地注册工具只保存名称、描述和 JSON Schema，不包含执行器。已注册工具产生 function call 时，`store: true` 的 Responses 会创建按 API Key 隔离的 `pending_approval` 运行；管理员可以通过 Admin API 或 CLI 批准/拒绝，管理员或该工具配置的 callback token 可以提交受控 JSON output。提交后的 output 可由同一 API Key 使用 `previous_response_id` 和空 `input` 同步续接消费，也可以通过 `POST /v1/responses/{response_id}/continue` 创建显式异步 continuation。客户端可以用 `GET /v1/continuations/{id}` 查询 `pending`/`running`/`completed`/`failed`/`cancelled`/`expired` 状态，并用 `POST /v1/continuations/{id}/cancel` 取消；同一 response/API Key 的重复创建是幂等的，跨 Key 查询返回 404。服务端只调度现有 Responses continuation，不自动运行 shell、脚本或任意代码。相关接口是 `GET/POST/PATCH/DELETE /api/v1/tools`、`GET /api/v1/tool-runs`、`POST /api/v1/tool-runs/{id}/approve|reject|output`。
 ```bash
-
-可选的本地注册工具只保存名称、描述和 JSON Schema，不包含执行器。已注册工具产生 function call 时，`store: true` 的 Responses 会创建按 API Key 隔离的 `pending_approval` 运行；管理员可以通过 Admin API 或 CLI 批准/拒绝，管理员或该工具配置的 callback token 可以提交受控 JSON output。提交后的 output 可由同一 API Key 使用 `previous_response_id` 和空 `input` 续接消费；系统不会自动运行 shell、脚本或任意代码。相关接口是 `GET/POST/PATCH/DELETE /api/v1/tools`、`GET /api/v1/tool-runs`、`POST /api/v1/tool-runs/{id}/approve|reject|output`。bash
 curl http://127.0.0.1:8787/v1/responses \
   -H "Authorization: Bearer or_live_xxx" \
   -H "Content-Type: application/json" \
@@ -638,7 +637,7 @@ enabled = true
 - API Key 作用域、模型白名单、RPM/TPM/并发/日月预算与过期时间
 - Admin API CRUD、admin token 鉴权、管理审计、请求日志/用量查询、保留期清理
 - 控制面 JSON 导出/导入与 Prometheus 指标端点
-- 本地注册工具元数据、按 API Key 隔离的 Responses 工具审批运行、管理员/受信任 callback output 提交与过期/拒绝状态；不自动执行任意代码
+- 本地注册工具元数据、按 API Key 隔离的 Responses 工具审批运行、管理员/受信任 callback output 提交、显式异步 continuation、状态查询/取消/过期与审计；不自动执行任意代码
 - 路由约束与参数级策略：最小上下文窗口、Provider allow/deny，以及虚拟模型/API Key 的 `max_tokens`、temperature/top-p 边界；违反策略时明确拒绝，不静默改写请求
 - 纯 Rust 桌面控制窗口：本地 serve 启停、已运行服务连接、健康/status 检查和管理 UI/Playground 打开
 - 内嵌管理 Web UI 静态壳、仪表盘、首次向导、Provider 测试/同步/启停、凭据添加/删除与控制项编辑、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 创建/编辑/吊销、用量/日志/审计、控制面导出/导入、观测数据清理、运行配置摘要与 admin token 连接状态提示
@@ -647,7 +646,7 @@ enabled = true
 
 尚未实现（M8+）：
 
-- 自动执行器、审批策略编排和异步自动续接（当前只提供注册元数据、审批状态和受控 output 提交；客户端或受信任回调仍需显式续接）
+- 自动执行器、审批策略编排和无需显式触发的自动续接（当前 continuation 必须由客户端调用 endpoint 或由受信任工作流显式调度）
 - 更完整的 Azure 专属能力发现与 Azure 云端控制平面资源管理；当前 deployment 管理只修改本地配置和数据库
 - 更复杂的路由条件（按请求参数、用户或请求上下文动态选择目标）
 

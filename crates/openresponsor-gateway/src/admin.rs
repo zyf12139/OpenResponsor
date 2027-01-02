@@ -13,8 +13,9 @@ use openresponsor_app::{
 };
 use openresponsor_core::{
     json_exceeds_nesting_depth, new_id, now, sanitize_credential_error, ApiKey, AuditLog, AuthType,
-    Budget, Credential, ErrorClass, ParameterPolicy, Provider, ProviderKind, RegisteredTool,
-    RoutingConstraints, RoutingStrategy, ToolRun, ToolRunStatus, MAX_JSON_NESTING_DEPTH,
+    Budget, ContinuationStatus, Credential, ErrorClass, ParameterPolicy, Provider, ProviderKind,
+    RegisteredTool, RoutingConstraints, RoutingStrategy, ToolRun, ToolRunStatus,
+    MAX_JSON_NESTING_DEPTH,
 };
 use openresponsor_provider::ProviderError;
 use openresponsor_secrets::{constant_time_eq, hash_secret};
@@ -24,6 +25,7 @@ use tracing::warn;
 
 use crate::auth::{peer_ip, require_admin};
 use crate::errors::{ApiFailure, IngressProtocol};
+use crate::proxy::continuation_view;
 use crate::{json_response, GatewayState};
 
 const PROTOCOL: IngressProtocol = IngressProtocol::OpenAiChat;
@@ -1947,6 +1949,123 @@ pub(crate) async fn submit_tool_run_output(
     )
     .await;
     json_response(200, &tool_run_view(&run))
+}
+
+pub(crate) async fn list_continuations(
+    State(state): State<GatewayState>,
+    Query(query): Query<HashMap<String, String>>,
+    request: Request,
+) -> Response {
+    let (parts, _) = request.into_parts();
+    if let Err(failure) = require_admin(&state, &parts.headers).await {
+        return failure.into_response();
+    }
+    let status = match query.get("status") {
+        Some(value) => match value.parse::<ContinuationStatus>() {
+            Ok(status) => Some(status),
+            Err(err) => return bad_request(err).into_response(),
+        },
+        None => None,
+    };
+    let limit = query
+        .get("limit")
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(50)
+        .clamp(1, 200);
+    let offset = query
+        .get("offset")
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0)
+        .max(0);
+    if let Err(err) = state.inner.store.expire_continuation_jobs().await {
+        warn!("failed to expire continuation jobs: {err}");
+        return ApiFailure::internal(PROTOCOL, "Failed to update response continuation state.")
+            .into_response();
+    }
+    match state
+        .inner
+        .store
+        .list_continuation_jobs(status, limit, offset)
+        .await
+    {
+        Ok(jobs) => json_response(
+            200,
+            &json!({ "data": jobs.iter().map(continuation_view).collect::<Vec<_>>() }),
+        ),
+        Err(err) => {
+            warn!("failed to list response continuations: {err}");
+            ApiFailure::internal(PROTOCOL, "Failed to list response continuations.").into_response()
+        }
+    }
+}
+
+pub(crate) async fn get_continuation(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    let (parts, _) = request.into_parts();
+    if let Err(failure) = require_admin(&state, &parts.headers).await {
+        return failure.into_response();
+    }
+    if let Err(err) = state.inner.store.expire_continuation_jobs().await {
+        warn!("failed to expire continuation jobs: {err}");
+        return ApiFailure::internal(PROTOCOL, "Failed to update response continuation state.")
+            .into_response();
+    }
+    match state.inner.store.get_continuation_job(&id).await {
+        Ok(Some(job)) => json_response(200, &continuation_view(&job)),
+        Ok(None) => {
+            ApiFailure::from_class(PROTOCOL, ErrorClass::NotFound, "Continuation not found.")
+                .into_response()
+        }
+        Err(err) => {
+            warn!("failed to load response continuation {id}: {err}");
+            ApiFailure::internal(PROTOCOL, "Failed to load response continuation.").into_response()
+        }
+    }
+}
+
+pub(crate) async fn cancel_continuation(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    let (parts, _) = request.into_parts();
+    if let Err(failure) = require_admin(&state, &parts.headers).await {
+        return failure.into_response();
+    }
+    match state.inner.store.cancel_continuation_job(&id).await {
+        Ok(true) => match state.inner.store.get_continuation_job(&id).await {
+            Ok(Some(job)) => {
+                write_audit(
+                    &state,
+                    peer_ip(&parts.extensions).as_deref(),
+                    "response.continuation.cancel",
+                    "response_continuation",
+                    Some(id),
+                    Some(continuation_view(&job)),
+                )
+                .await;
+                json_response(200, &continuation_view(&job))
+            }
+            Ok(None) => ApiFailure::internal(PROTOCOL, "Failed to load cancelled continuation.")
+                .into_response(),
+            Err(err) => {
+                warn!("failed to load cancelled continuation: {err}");
+                ApiFailure::internal(PROTOCOL, "Failed to load cancelled continuation.")
+                    .into_response()
+            }
+        },
+        Ok(false) => {
+            bad_request(format!("Continuation '{id}' cannot be cancelled.")).into_response()
+        }
+        Err(err) => {
+            warn!("failed to cancel response continuation {id}: {err}");
+            ApiFailure::internal(PROTOCOL, "Failed to cancel response continuation.")
+                .into_response()
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -3,9 +3,10 @@ use std::time::Duration;
 
 use openresponsor_config::BootstrapConfig;
 use openresponsor_core::{
-    new_id, now, ApiKey, AuditLog, AuthType, Budget, Capabilities, Credential, Model, ModelSource,
-    ParameterPolicy, Pricing, Provider, ProviderKind, ProviderSettings, RequestLog, RouteTarget,
-    RoutingConstraints, RoutingStrategy, ToolRun, ToolRunStatus, UsageRecord, VirtualModel,
+    new_id, now, ApiKey, AuditLog, AuthType, Budget, Capabilities, ContinuationJob,
+    ContinuationStatus, Credential, Model, ModelSource, ParameterPolicy, Pricing, Provider,
+    ProviderKind, ProviderSettings, RequestLog, RouteTarget, RoutingConstraints, RoutingStrategy,
+    ToolRun, ToolRunStatus, UsageRecord, VirtualModel,
 };
 use openresponsor_gateway::{serve, GatewayState};
 use openresponsor_secrets::{generate_api_key, hash_secret, Vault};
@@ -4278,6 +4279,55 @@ async fn registered_tools_require_approval_and_accept_scoped_callback_output() {
         "call_approved"
     );
 
+    let response = client
+        .post(format!(
+            "{}/v1/responses/{response_id}/continue",
+            harness.base_url
+        ))
+        .header("authorization", format!("Bearer {key}"))
+        .send()
+        .await
+        .expect("enqueue async continuation");
+    assert_eq!(response.status(), 202);
+    let job: Value = response.json().await.expect("continuation job");
+    let job_id = job["id"].as_str().expect("continuation job id").to_string();
+    assert_eq!(job["status"], "pending");
+
+    let mut completed = None;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let response = client
+            .get(format!("{}/v1/continuations/{job_id}", harness.base_url))
+            .header("authorization", format!("Bearer {key}"))
+            .send()
+            .await
+            .expect("get continuation job");
+        assert_eq!(response.status(), 200);
+        let value: Value = response.json().await.expect("continuation status");
+        if value["status"] == "completed" {
+            completed = Some(value);
+            break;
+        }
+        assert!(value["status"] != "failed", "continuation failed: {value}");
+    }
+    let completed = completed.expect("async continuation completed");
+    assert_eq!(completed["result_response_id"], "resp_chatcmpl-mock");
+
+    let response = client
+        .post(format!(
+            "{}/v1/responses/{response_id}/continue",
+            harness.base_url
+        ))
+        .header("authorization", format!("Bearer {key}"))
+        .send()
+        .await
+        .expect("idempotent async continuation");
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<Value>().await.expect("idempotent job")["id"],
+        job_id
+    );
+
     let (other_key, _) = harness.create_key(None).await;
     let response = client
         .post(format!("{}/v1/responses", harness.base_url))
@@ -4378,6 +4428,78 @@ async fn registered_tools_require_approval_and_accept_scoped_callback_output() {
     assert_eq!(restored["data"][0]["callback_configured"], false);
 
     harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn response_continuation_cancel_is_idempotent_and_key_scoped() {
+    let harness = Harness::start().await;
+    let (key, _) = harness.create_key(None).await;
+    let (other_key, _) = harness.create_key(None).await;
+    let api_key = harness
+        .store
+        .find_api_key_by_hash(&hash_secret(&key))
+        .await
+        .expect("load api key")
+        .expect("api key");
+    let created_at = now();
+    let job_id = new_id();
+    harness
+        .store
+        .insert_continuation_job(&ContinuationJob {
+            id: job_id.clone(),
+            response_id: "resp-cancel".to_string(),
+            api_key_id: api_key.id,
+            api_key_encrypted: harness.vault.encrypt(&key).expect("encrypt key"),
+            status: ContinuationStatus::Pending,
+            result_response_id: None,
+            error_code: None,
+            error_message: None,
+            expires_at: created_at + chrono::Duration::minutes(15),
+            created_at,
+            updated_at: created_at,
+            started_at: None,
+            completed_at: None,
+        })
+        .await
+        .expect("insert continuation job");
+    let client = harness.client();
+
+    let response = client
+        .get(format!("{}/v1/continuations/{job_id}", harness.base_url))
+        .header("authorization", format!("Bearer {other_key}"))
+        .send()
+        .await
+        .expect("cross-key continuation lookup");
+    assert_eq!(response.status(), 404);
+
+    let response = client
+        .post(format!(
+            "{}/v1/continuations/{job_id}/cancel",
+            harness.base_url
+        ))
+        .header("authorization", format!("Bearer {key}"))
+        .send()
+        .await
+        .expect("cancel continuation");
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response
+            .json::<Value>()
+            .await
+            .expect("cancelled continuation")["status"],
+        "cancelled"
+    );
+
+    let response = client
+        .post(format!(
+            "{}/v1/continuations/{job_id}/cancel",
+            harness.base_url
+        ))
+        .header("authorization", format!("Bearer {key}"))
+        .send()
+        .await
+        .expect("repeat cancel continuation");
+    assert_eq!(response.status(), 200);
 }
 
 #[tokio::test]

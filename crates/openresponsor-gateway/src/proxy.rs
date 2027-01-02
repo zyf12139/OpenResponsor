@@ -1,16 +1,17 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use axum::body::to_bytes;
+use axum::body::{to_bytes, Body};
 use axum::extract::{FromRequest, Multipart, Path, Request, State};
-use axum::http::header::{CONTENT_TYPE, USER_AGENT};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::Response;
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 use openresponsor_core::{
-    json_exceeds_nesting_depth, new_id, now, AuthType, Credential, ErrorClass, Model,
-    ParameterPolicy, Provider, RequestLog, RouteTarget, RoutingConstraints, TokenUsage, ToolRun,
-    ToolRunStatus, UsageRecord, MAX_JSON_NESTING_DEPTH,
+    json_exceeds_nesting_depth, new_id, now, AuditLog, AuthType, ContinuationJob,
+    ContinuationStatus, Credential, ErrorClass, Model, ParameterPolicy, Provider, RequestLog,
+    RouteTarget, RoutingConstraints, TokenUsage, ToolRun, ToolRunStatus, UsageRecord,
+    MAX_JSON_NESTING_DEPTH,
 };
 use openresponsor_protocol::{
     anthropic, audio, convert, embeddings, images, openai, speech, AnthropicPassthroughTracker,
@@ -29,7 +30,10 @@ use tokio::sync::OwnedSemaphorePermit;
 use tracing::{debug, error, warn};
 use uuid::Uuid;
 
-use crate::auth::{allowed_matches_name, authenticate, is_model_allowed, peer_ip, AuthContext};
+use crate::auth::{
+    allowed_matches_name, authenticate, extract_client_token, is_model_allowed, peer_ip,
+    AuthContext,
+};
 use crate::errors::{ApiFailure, IngressProtocol};
 use crate::streaming::{stream_response, StreamResponseParams};
 use crate::{json_response, GatewayState, RequestId};
@@ -317,6 +321,664 @@ async fn append_submitted_tool_outputs(
     }
     Ok(())
 }
+
+const CONTINUATION_TTL_MINUTES: i64 = 15;
+
+pub(crate) fn continuation_view(job: &ContinuationJob) -> Value {
+    json!({
+        "id": job.id,
+        "object": "response.continuation",
+        "response_id": job.response_id,
+        "status": job.status,
+        "result_response_id": job.result_response_id,
+        "error": job.error_code.as_ref().map(|code| json!({
+            "code": code,
+            "message": job.error_message,
+        })),
+        "expires_at": job.expires_at,
+        "created_at": job.created_at,
+        "updated_at": job.updated_at,
+        "started_at": job.started_at,
+        "completed_at": job.completed_at,
+    })
+}
+
+async fn record_continuation_audit(
+    state: &GatewayState,
+    actor: String,
+    action: &str,
+    job: &ContinuationJob,
+) {
+    let log = AuditLog {
+        id: new_id(),
+        created_at: now(),
+        actor,
+        action: action.to_string(),
+        resource_type: "response_continuation".to_string(),
+        resource_id: Some(job.id.clone()),
+        before: None,
+        after: Some(json!({
+            "response_id": job.response_id,
+            "api_key_id": job.api_key_id,
+            "status": job.status,
+            "result_response_id": job.result_response_id,
+            "error_code": job.error_code,
+        })),
+        ip: None,
+    };
+    if let Err(err) = state.inner.store.insert_audit_log(&log).await {
+        warn!("failed to write continuation audit log: {err}");
+    }
+}
+
+fn continuation_failure(message: impl Into<String>) -> ApiFailure {
+    let message = message.into();
+    ApiFailure::custom(
+        IngressProtocol::OpenAiResponses,
+        400,
+        "invalid_request_error",
+        "continuation_invalid",
+        message,
+    )
+}
+
+async fn load_client_continuation(
+    state: &GatewayState,
+    headers: &axum::http::HeaderMap,
+    extensions: &axum::http::Extensions,
+    id: &str,
+) -> Result<(String, ContinuationJob), ApiFailure> {
+    let client_ip = peer_ip(extensions);
+    let auth = authenticate(
+        state,
+        headers,
+        client_ip.as_deref(),
+        "chat",
+        IngressProtocol::OpenAiResponses,
+    )
+    .await?;
+    let Some(api_key_id) = auth.api_key_id else {
+        return Err(ApiFailure::custom(
+            IngressProtocol::OpenAiResponses,
+            400,
+            "invalid_request_error",
+            "continuation_invalid",
+            "Response continuations require an API key.",
+        ));
+    };
+    state
+        .inner
+        .store
+        .expire_continuation_jobs()
+        .await
+        .map_err(|err| {
+            warn!("failed to expire continuation jobs: {err}");
+            ApiFailure::internal(
+                IngressProtocol::OpenAiResponses,
+                "Failed to update response continuation state.",
+            )
+        })?;
+    let job = state
+        .inner
+        .store
+        .get_continuation_job(id)
+        .await
+        .map_err(|err| {
+            warn!("failed to load continuation job {id}: {err}");
+            ApiFailure::internal(
+                IngressProtocol::OpenAiResponses,
+                "Failed to load response continuation state.",
+            )
+        })?
+        .filter(|job| job.api_key_id == api_key_id)
+        .ok_or_else(|| {
+            ApiFailure::custom(
+                IngressProtocol::OpenAiResponses,
+                404,
+                "invalid_request_error",
+                "continuation_not_found",
+                "Response continuation not found for this API key.",
+            )
+        })?;
+    Ok((api_key_id, job))
+}
+
+pub(crate) async fn enqueue_response_continuation(
+    State(state): State<GatewayState>,
+    Path(response_id): Path<String>,
+    request: Request,
+) -> Response {
+    let (parts, _) = request.into_parts();
+    let client_ip = peer_ip(&parts.extensions);
+    let auth = match authenticate(
+        &state,
+        &parts.headers,
+        client_ip.as_deref(),
+        "chat",
+        IngressProtocol::OpenAiResponses,
+    )
+    .await
+    {
+        Ok(auth) => auth,
+        Err(failure) => return failure.into_response(),
+    };
+    let Some(api_key_id) = auth.api_key_id else {
+        return continuation_failure("Response continuations require an API key.").into_response();
+    };
+    let Some(client_token) = extract_client_token(&parts.headers) else {
+        return ApiFailure::from_class(
+            IngressProtocol::OpenAiResponses,
+            ErrorClass::Auth,
+            "Missing API key. Provide 'Authorization: Bearer <key>' or 'x-api-key'.",
+        )
+        .into_response();
+    };
+    if let Err(err) = state.inner.store.expire_continuation_jobs().await {
+        warn!("failed to expire continuation jobs: {err}");
+        return ApiFailure::internal(
+            IngressProtocol::OpenAiResponses,
+            "Failed to update response continuation state.",
+        )
+        .into_response();
+    }
+    if let Ok(Some(existing)) = state
+        .inner
+        .store
+        .get_continuation_job_for_key(&response_id, &api_key_id)
+        .await
+    {
+        let status = if existing.status == ContinuationStatus::Pending
+            || existing.status == ContinuationStatus::Running
+        {
+            202
+        } else {
+            200
+        };
+        return json_response(status, &continuation_view(&existing));
+    }
+    let previous = match state
+        .inner
+        .store
+        .get_response_state(&response_id, &api_key_id)
+        .await
+    {
+        Ok(Some(previous)) => previous,
+        Ok(None) => {
+            return ApiFailure::custom(
+                IngressProtocol::OpenAiResponses,
+                404,
+                "invalid_request_error",
+                "response_not_found",
+                "Response not found for this API key.",
+            )
+            .into_response()
+        }
+        Err(err) => {
+            warn!("failed to load response state {response_id}: {err}");
+            return ApiFailure::internal(
+                IngressProtocol::OpenAiResponses,
+                "Failed to load Responses response state.",
+            )
+            .into_response();
+        }
+    };
+    if previous.status != "incomplete"
+        || previous
+            .output
+            .pointer("/incomplete_details/reason")
+            .and_then(Value::as_str)
+            != Some("tool_calls")
+    {
+        return continuation_failure(
+            "Only Responses waiting for approved tool outputs can be continued asynchronously.",
+        )
+        .into_response();
+    }
+    if let Err(err) = state.inner.store.expire_tool_runs().await {
+        warn!("failed to expire tool runs before continuation enqueue: {err}");
+        return ApiFailure::internal(
+            IngressProtocol::OpenAiResponses,
+            "Failed to update tool approval state.",
+        )
+        .into_response();
+    }
+    match state
+        .inner
+        .store
+        .list_tool_runs_for_key(&response_id, &api_key_id, ToolRunStatus::OutputSubmitted)
+        .await
+    {
+        Ok(runs) if runs.is_empty() => {
+            return continuation_failure("No approved tool output is available for this response.")
+                .into_response()
+        }
+        Err(err) => {
+            warn!("failed to load submitted tool outputs for {response_id}: {err}");
+            return ApiFailure::internal(
+                IngressProtocol::OpenAiResponses,
+                "Failed to load submitted tool output.",
+            )
+            .into_response();
+        }
+        Ok(_) => {}
+    }
+
+    let api_key_encrypted = match state.inner.vault.encrypt(&client_token) {
+        Ok(value) => value,
+        Err(err) => {
+            warn!("failed to encrypt continuation API key: {err}");
+            return ApiFailure::internal(
+                IngressProtocol::OpenAiResponses,
+                "Failed to protect continuation credentials.",
+            )
+            .into_response();
+        }
+    };
+    let created_at = now();
+    let max_expiry = created_at + chrono::Duration::minutes(CONTINUATION_TTL_MINUTES);
+    let job = ContinuationJob {
+        id: new_id(),
+        response_id: response_id.clone(),
+        api_key_id: api_key_id.clone(),
+        api_key_encrypted,
+        status: ContinuationStatus::Pending,
+        result_response_id: None,
+        error_code: None,
+        error_message: None,
+        expires_at: if previous.expires_at < max_expiry {
+            previous.expires_at
+        } else {
+            max_expiry
+        },
+        created_at,
+        updated_at: created_at,
+        started_at: None,
+        completed_at: None,
+    };
+    match state.inner.store.insert_continuation_job(&job).await {
+        Ok(true) => {
+            record_continuation_audit(
+                &state,
+                format!("api_key:{api_key_id}"),
+                "response.continuation.enqueue",
+                &job,
+            )
+            .await;
+            spawn_continuation_job(state, job.id.clone());
+            json_response(202, &continuation_view(&job))
+        }
+        Ok(false) => match state
+            .inner
+            .store
+            .get_continuation_job_for_key(&response_id, &api_key_id)
+            .await
+        {
+            Ok(Some(existing)) => {
+                let status = if existing.status == ContinuationStatus::Pending
+                    || existing.status == ContinuationStatus::Running
+                {
+                    202
+                } else {
+                    200
+                };
+                json_response(status, &continuation_view(&existing))
+            }
+            Ok(None) => ApiFailure::internal(
+                IngressProtocol::OpenAiResponses,
+                "Failed to create response continuation.",
+            )
+            .into_response(),
+            Err(err) => {
+                warn!("failed to load idempotent continuation job: {err}");
+                ApiFailure::internal(
+                    IngressProtocol::OpenAiResponses,
+                    "Failed to load response continuation state.",
+                )
+                .into_response()
+            }
+        },
+        Err(err) => {
+            warn!("failed to create continuation job: {err}");
+            ApiFailure::internal(
+                IngressProtocol::OpenAiResponses,
+                "Failed to create response continuation.",
+            )
+            .into_response()
+        }
+    }
+}
+
+pub(crate) async fn get_response_continuation(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    let (parts, _) = request.into_parts();
+    match load_client_continuation(&state, &parts.headers, &parts.extensions, &id).await {
+        Ok((_, job)) => json_response(200, &continuation_view(&job)),
+        Err(failure) => failure.into_response(),
+    }
+}
+
+pub(crate) async fn cancel_response_continuation(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    let (parts, _) = request.into_parts();
+    let (api_key_id, job) =
+        match load_client_continuation(&state, &parts.headers, &parts.extensions, &id).await {
+            Ok(value) => value,
+            Err(failure) => return failure.into_response(),
+        };
+    if job.status == ContinuationStatus::Cancelled {
+        return json_response(200, &continuation_view(&job));
+    }
+    if job.status != ContinuationStatus::Pending && job.status != ContinuationStatus::Running {
+        return continuation_failure(format!(
+            "Continuation '{}' cannot be cancelled from status '{}'.",
+            id, job.status
+        ))
+        .into_response();
+    }
+    match state.inner.store.cancel_continuation_job(&id).await {
+        Ok(true) => {
+            let job = match state.inner.store.get_continuation_job(&id).await {
+                Ok(Some(job)) => job,
+                Ok(None) => {
+                    return ApiFailure::internal(
+                        IngressProtocol::OpenAiResponses,
+                        "Failed to load cancelled response continuation.",
+                    )
+                    .into_response()
+                }
+                Err(err) => {
+                    warn!("failed to load cancelled continuation {id}: {err}");
+                    return ApiFailure::internal(
+                        IngressProtocol::OpenAiResponses,
+                        "Failed to load response continuation state.",
+                    )
+                    .into_response();
+                }
+            };
+            record_continuation_audit(
+                &state,
+                format!("api_key:{api_key_id}"),
+                "response.continuation.cancel",
+                &job,
+            )
+            .await;
+            json_response(200, &continuation_view(&job))
+        }
+        Ok(false) => continuation_failure(format!(
+            "Continuation '{}' changed state before it could be cancelled.",
+            id
+        ))
+        .into_response(),
+        Err(err) => {
+            warn!("failed to cancel continuation {id}: {err}");
+            ApiFailure::internal(
+                IngressProtocol::OpenAiResponses,
+                "Failed to cancel response continuation.",
+            )
+            .into_response()
+        }
+    }
+}
+
+pub(crate) fn spawn_continuation_job(state: GatewayState, id: String) {
+    tokio::spawn(async move {
+        process_continuation_job(state, &id).await;
+    });
+}
+
+pub(crate) async fn run_pending_continuations(state: GatewayState) {
+    if let Err(err) = state.inner.store.expire_continuation_jobs().await {
+        warn!("failed to expire response continuation jobs: {err}");
+        return;
+    }
+    match state
+        .inner
+        .store
+        .list_continuation_jobs(Some(ContinuationStatus::Pending), 50, 0)
+        .await
+    {
+        Ok(jobs) => {
+            for job in jobs {
+                spawn_continuation_job(state.clone(), job.id);
+            }
+        }
+        Err(err) => warn!("failed to load pending response continuations: {err}"),
+    }
+}
+
+async fn process_continuation_job(state: GatewayState, id: &str) {
+    let claimed = match state.inner.store.claim_continuation_job(id).await {
+        Ok(claimed) => claimed,
+        Err(err) => {
+            warn!("failed to claim response continuation {id}: {err}");
+            return;
+        }
+    };
+    if !claimed {
+        return;
+    }
+    let Some(job) = (match state.inner.store.get_continuation_job(id).await {
+        Ok(job) => job,
+        Err(err) => {
+            warn!("failed to load claimed response continuation {id}: {err}");
+            return;
+        }
+    }) else {
+        return;
+    };
+    let actor = format!("api_key:{}", job.api_key_id);
+    let token = match state.inner.vault.decrypt(&job.api_key_encrypted) {
+        Ok(token) => token,
+        Err(err) => {
+            warn!("failed to decrypt response continuation {id} credentials: {err}");
+            let _ = state
+                .inner
+                .store
+                .fail_continuation_job(
+                    id,
+                    "credential_decryption_failed",
+                    "Continuation credentials could not be decrypted.",
+                )
+                .await;
+            if let Ok(Some(updated)) = state.inner.store.get_continuation_job(id).await {
+                record_continuation_audit(&state, actor, "response.continuation.failed", &updated)
+                    .await;
+            }
+            return;
+        }
+    };
+    let previous = match state
+        .inner
+        .store
+        .get_response_state(&job.response_id, &job.api_key_id)
+        .await
+    {
+        Ok(Some(previous)) => previous,
+        Ok(None) => {
+            let _ = state
+                .inner
+                .store
+                .fail_continuation_job(
+                    id,
+                    "response_not_found",
+                    "The saved Responses response no longer exists.",
+                )
+                .await;
+            if let Ok(Some(updated)) = state.inner.store.get_continuation_job(id).await {
+                record_continuation_audit(&state, actor, "response.continuation.failed", &updated)
+                    .await;
+            }
+            return;
+        }
+        Err(err) => {
+            warn!(
+                "failed to load response state {} for continuation {id}: {err}",
+                job.response_id
+            );
+            let _ = state
+                .inner
+                .store
+                .fail_continuation_job(
+                    id,
+                    "response_state_failed",
+                    "The saved Responses state could not be loaded.",
+                )
+                .await;
+            return;
+        }
+    };
+    let request_body = json!({
+        "model": previous.model,
+        "previous_response_id": job.response_id,
+        "input": [],
+        "store": true,
+        "stream": false,
+    });
+    let request_bytes = match serde_json::to_vec(&request_body) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            warn!("failed to encode response continuation {id}: {err}");
+            let _ = state
+                .inner
+                .store
+                .fail_continuation_job(
+                    id,
+                    "request_encode_failed",
+                    "Continuation request encoding failed.",
+                )
+                .await;
+            return;
+        }
+    };
+    let request = match Request::builder()
+        .method("POST")
+        .uri("/v1/responses")
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(request_bytes))
+    {
+        Ok(request) => request,
+        Err(err) => {
+            warn!("failed to build response continuation {id}: {err}");
+            let _ = state
+                .inner
+                .store
+                .fail_continuation_job(
+                    id,
+                    "request_build_failed",
+                    "Continuation request construction failed.",
+                )
+                .await;
+            return;
+        }
+    };
+    let response = responses(State(state.clone()), request).await;
+    let status = response.status();
+    let body = match to_bytes(
+        response.into_body(),
+        state.inner.config.server.request_body_limit_bytes,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(err) => {
+            warn!("failed to read response continuation {id} response: {err}");
+            let _ = state
+                .inner
+                .store
+                .fail_continuation_job(
+                    id,
+                    "response_read_failed",
+                    "Continuation response could not be read.",
+                )
+                .await;
+            return;
+        }
+    };
+    if !status.is_success() {
+        let (code, message) = continuation_error_summary(status, &body);
+        let _ = state
+            .inner
+            .store
+            .fail_continuation_job(id, &code, &message)
+            .await;
+        if let Ok(Some(updated)) = state.inner.store.get_continuation_job(id).await {
+            record_continuation_audit(&state, actor, "response.continuation.failed", &updated)
+                .await;
+        }
+        return;
+    }
+    let value: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(err) => {
+            warn!("response continuation {id} returned invalid JSON: {err}");
+            let _ = state
+                .inner
+                .store
+                .fail_continuation_job(
+                    id,
+                    "invalid_response",
+                    "Continuation returned invalid JSON.",
+                )
+                .await;
+            return;
+        }
+    };
+    let Some(result_response_id) = value.get("id").and_then(Value::as_str) else {
+        let _ = state
+            .inner
+            .store
+            .fail_continuation_job(
+                id,
+                "invalid_response",
+                "Continuation response did not include a response id.",
+            )
+            .await;
+        return;
+    };
+    if state
+        .inner
+        .store
+        .complete_continuation_job(id, result_response_id)
+        .await
+        .unwrap_or(false)
+    {
+        if let Ok(Some(updated)) = state.inner.store.get_continuation_job(id).await {
+            record_continuation_audit(&state, actor, "response.continuation.completed", &updated)
+                .await;
+        }
+    }
+}
+
+fn continuation_error_summary(status: StatusCode, body: &[u8]) -> (String, String) {
+    if let Ok(value) = serde_json::from_slice::<Value>(body) {
+        let error = value.get("error").unwrap_or(&value);
+        let code = error
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("continuation_failed")
+            .to_string();
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Continuation request failed.")
+            .chars()
+            .take(512)
+            .collect();
+        return (code, message);
+    }
+    (
+        "continuation_failed".to_string(),
+        format!("Continuation request failed with HTTP {status}."),
+    )
+}
+
 pub(crate) fn make_usage_record(
     ctx: &LogContext,
     usage: &TokenUsage,

@@ -938,7 +938,16 @@ impl Store {
         sqlx::query(
             "INSERT INTO response_states
              (id, api_key_id, created_at, model, status, previous_response_id, conversation_id, output_json, messages_json, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id, api_key_id) DO UPDATE SET
+                 created_at = excluded.created_at,
+                 model = excluded.model,
+                 status = excluded.status,
+                 previous_response_id = excluded.previous_response_id,
+                 conversation_id = excluded.conversation_id,
+                 output_json = excluded.output_json,
+                 messages_json = excluded.messages_json,
+                 expires_at = excluded.expires_at",
         )
         .bind(&state.id)
         .bind(&state.api_key_id)
@@ -1304,6 +1313,194 @@ impl Store {
              WHERE id = ? AND status = 'approved' AND expires_at > ?",
         )
         .bind(output_json)
+        .bind(current)
+        .bind(id)
+        .bind(current)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn insert_continuation_job(&self, job: &ContinuationJob) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO response_continuations
+             (id, response_id, api_key_id, api_key_encrypted, status, result_response_id,
+              error_code, error_message, expires_at, created_at, updated_at, started_at, completed_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&job.id)
+        .bind(&job.response_id)
+        .bind(&job.api_key_id)
+        .bind(&job.api_key_encrypted)
+        .bind(job.status.as_str())
+        .bind(&job.result_response_id)
+        .bind(&job.error_code)
+        .bind(&job.error_message)
+        .bind(job.expires_at)
+        .bind(job.created_at)
+        .bind(job.updated_at)
+        .bind(job.started_at)
+        .bind(job.completed_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn get_continuation_job(
+        &self,
+        id: &str,
+    ) -> Result<Option<ContinuationJob>, StoreError> {
+        let row = sqlx::query_as::<_, ContinuationJobRow>(
+            "SELECT id, response_id, api_key_id, api_key_encrypted, status, result_response_id,
+                    error_code, error_message, expires_at, created_at, updated_at, started_at,
+                    completed_at
+             FROM response_continuations
+             WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(ContinuationJob::try_from).transpose()
+    }
+
+    pub async fn get_continuation_job_for_key(
+        &self,
+        response_id: &str,
+        api_key_id: &str,
+    ) -> Result<Option<ContinuationJob>, StoreError> {
+        let row = sqlx::query_as::<_, ContinuationJobRow>(
+            "SELECT id, response_id, api_key_id, api_key_encrypted, status, result_response_id,
+                    error_code, error_message, expires_at, created_at, updated_at, started_at,
+                    completed_at
+             FROM response_continuations
+             WHERE response_id = ? AND api_key_id = ?",
+        )
+        .bind(response_id)
+        .bind(api_key_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(ContinuationJob::try_from).transpose()
+    }
+
+    pub async fn list_continuation_jobs(
+        &self,
+        status: Option<ContinuationStatus>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<ContinuationJob>, StoreError> {
+        let rows = match status {
+            Some(status) => {
+                sqlx::query_as::<_, ContinuationJobRow>(
+                    "SELECT id, response_id, api_key_id, api_key_encrypted, status,
+                            result_response_id, error_code, error_message, expires_at,
+                            created_at, updated_at, started_at, completed_at
+                     FROM response_continuations
+                     WHERE status = ?
+                     ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                )
+                .bind(status.as_str())
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query_as::<_, ContinuationJobRow>(
+                    "SELECT id, response_id, api_key_id, api_key_encrypted, status,
+                            result_response_id, error_code, error_message, expires_at,
+                            created_at, updated_at, started_at, completed_at
+                     FROM response_continuations
+                     ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                )
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        rows.into_iter().map(ContinuationJob::try_from).collect()
+    }
+
+    pub async fn expire_continuation_jobs(&self) -> Result<u64, StoreError> {
+        let current = now();
+        let result = sqlx::query(
+            "UPDATE response_continuations
+             SET status = 'expired', updated_at = ?
+             WHERE expires_at <= ? AND status IN ('pending', 'running')",
+        )
+        .bind(current)
+        .bind(current)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    pub async fn claim_continuation_job(&self, id: &str) -> Result<bool, StoreError> {
+        let current = now();
+        let result = sqlx::query(
+            "UPDATE response_continuations
+             SET status = 'running', started_at = ?, updated_at = ?
+             WHERE id = ? AND status = 'pending' AND expires_at > ?",
+        )
+        .bind(current)
+        .bind(current)
+        .bind(id)
+        .bind(current)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn complete_continuation_job(
+        &self,
+        id: &str,
+        result_response_id: &str,
+    ) -> Result<bool, StoreError> {
+        let current = now();
+        let result = sqlx::query(
+            "UPDATE response_continuations
+             SET status = 'completed', result_response_id = ?, updated_at = ?, completed_at = ?
+             WHERE id = ? AND status = 'running'",
+        )
+        .bind(result_response_id)
+        .bind(current)
+        .bind(current)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn fail_continuation_job(
+        &self,
+        id: &str,
+        error_code: &str,
+        error_message: &str,
+    ) -> Result<bool, StoreError> {
+        let current = now();
+        let result = sqlx::query(
+            "UPDATE response_continuations
+             SET status = 'failed', error_code = ?, error_message = ?, updated_at = ?, completed_at = ?
+             WHERE id = ? AND status = 'running'",
+        )
+        .bind(error_code)
+        .bind(error_message)
+        .bind(current)
+        .bind(current)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn cancel_continuation_job(&self, id: &str) -> Result<bool, StoreError> {
+        let current = now();
+        let result = sqlx::query(
+            "UPDATE response_continuations
+             SET status = 'cancelled', updated_at = ?, completed_at = ?
+             WHERE id = ? AND status IN ('pending', 'running') AND expires_at > ?",
+        )
+        .bind(current)
         .bind(current)
         .bind(id)
         .bind(current)
@@ -1754,6 +1951,48 @@ impl TryFrom<ToolRunRow> for ToolRun {
             expires_at: row.expires_at,
             created_at: row.created_at,
             updated_at: row.updated_at,
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct ContinuationJobRow {
+    id: String,
+    response_id: String,
+    api_key_id: String,
+    api_key_encrypted: Vec<u8>,
+    status: String,
+    result_response_id: Option<String>,
+    error_code: Option<String>,
+    error_message: Option<String>,
+    expires_at: DateTime<Utc>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    started_at: Option<DateTime<Utc>>,
+    completed_at: Option<DateTime<Utc>>,
+}
+
+impl TryFrom<ContinuationJobRow> for ContinuationJob {
+    type Error = StoreError;
+
+    fn try_from(row: ContinuationJobRow) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: row.id,
+            response_id: row.response_id,
+            api_key_id: row.api_key_id,
+            api_key_encrypted: row.api_key_encrypted,
+            status: row
+                .status
+                .parse::<ContinuationStatus>()
+                .map_err(StoreError::InvalidData)?,
+            result_response_id: row.result_response_id,
+            error_code: row.error_code,
+            error_message: row.error_message,
+            expires_at: row.expires_at,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            started_at: row.started_at,
+            completed_at: row.completed_at,
         })
     }
 }
