@@ -41,7 +41,7 @@ A local-first, cross-platform model API gateway and centralized model manager wr
 - **内嵌管理 Web UI（M4 管理闭环）**：仪表盘、首次向导、Provider 测试/同步/启停、凭据添加/删除与优先级/启停/过期编辑、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 限额/预算/过期编辑与吊销、用量/日志/审计、控制面导出/导入、观测数据清理、运行配置摘要；静态资源直接嵌入 Rust 二进制
 - **内嵌 Playground（M5 第一切片）**：当前 tab 的客户端 API Key、`/v1/models` 模型选择、Chat Completions/Responses/Anthropic Messages 非流式与基本 SSE 流式请求、Images generations/edits/variations、Audio transcriptions/speech、工具定义与调用参数、请求预览、usage/耗时与鉴权/限流/unsupported 错误提示
 - **桌面模型测试工作区（Model Testing / Model Test）**：直接调用现有客户端 API；连接测试按 Chat/Responses 路由使用兼容的 `max_tokens` 或 `max_output_tokens` 并限制为 1 个输出 Token，展示成功/失败、HTTP 状态、错误、耗时和实际 usage；图文聊天可选择 PNG/JPEG/GIF/WebP 图片，读取为受大小限制的 data URL 后与文本一起发送，显示文件名、预览、模型回答和原始响应。视觉能力取决于所选模型，连接测试仍可能产生费用。
-- **统一桌面控制窗口（M7）**：纯 Rust `openresponsor-desktop` 在同一 eframe 窗口提供项目管理式布局：可折叠导航、顶部连接/服务状态、中央工作区和右侧 Inspector；Providers 卡片支持搜索、类型过滤、排序、分组、连接/模型详情和最近测试/同步状态，Models 按 Provider 分组，Routing 使用拖拽画布与节点连线，Dashboard 聚合健康、就绪、用量、请求日志和路由目标状态，Settings 支持中文/English、80–150% 缩放、API 基础 URL、监听地址和远程访问提示。语言、缩放和非敏感连接偏好持久化；admin/client token 只保存在进程内存。外部浏览器仅作为可选辅助入口
+- **统一桌面控制窗口（M7）**：纯 Rust `openresponsor-desktop` 在同一 eframe 窗口提供项目管理式布局：可折叠导航、顶部连接/服务状态、中央工作区和右侧 Inspector；Providers 卡片支持搜索、类型/健康过滤、排序、分组、连接/模型详情和最近测试/同步状态，Models 按 Provider → API/连接 → 模型所属 → 协议 → 模型分层折叠，Routing 使用拖拽画布与节点连线，Dashboard 聚合健康、就绪、用量、请求日志和路由目标状态，Settings 支持中文/English、优先图形模式、80–150% 缩放、API 基础 URL、监听地址和远程访问提示。语言、缩放、图形模式和非敏感连接偏好持久化；admin/client token 只保存在进程内存。外部浏览器仅作为可选辅助入口
 - **可观测性**：管理 API 变更写入审计日志；`/metrics` 可选导出 Prometheus 指标；请求日志、用量与 Responses 状态支持查询和按保留天数清理；后台清理任务默认关闭，启用后不会清理审计日志
 
 内置模型目录版本为 `builtin-1`，随二进制发布，不访问在线价格服务。它覆盖常见 OpenAI、Anthropic、Gemini 模型族以及严格按已知部署名匹配的 Azure OpenAI 条目；价格字段的单位是货币单位/百万 Token，当前目录只为少数明确价格写入 USD，其他条目标记为未知。目录应用只更新 `discovered`/`builtin` 模型，保留 `manual` 模型的全部修改。Azure deployment 名称通常是租户自定义值，未精确匹配目录时不会套用 OpenAI 价格或能力。
@@ -506,6 +506,22 @@ Model Testing 提供 `Connection test · minimal tokens` 和 `Text and image cha
 连接测试对 Chat 使用 `max_tokens: 1`、对 Responses 使用 `max_output_tokens: 1`，并显示
 HTTP 状态、错误、耗时和上游返回的 usage；图文聊天可选择 PNG/JPEG/GIF/WebP 文件，
 单图限制 5 MiB、请求 JSON 限制 8 MiB，桌面端会验证格式并显示预览后再发送 data URL。
+
+Provider 卡片会按提供商类型、名称或 API 地址选择本地绘制的彩色首字母徽标；
+支持 OpenAI、Anthropic、Gemini、Azure OpenAI、AWS Bedrock、Mistral、Groq、
+DeepSeek、通义千问、智谱、Ollama 和 OpenRouter，未知厂商使用通用徽标。
+不下载 Logo 图片、不打包第三方 Logo，也不使用 WebView。卡片显示连接健康、
+API 地址、凭据/模型数量、最近测试或同步结果，并提供编辑、测试、同步、启停
+和添加模型操作。添加模型先从某个 Provider 卡片进入或在 Models 页选择 Provider，
+再填写上游模型/部署 ID 和可选显示名称；保存通过既有 Admin API。
+
+Models 的 Provider、API/连接、模型所属、协议和模型各层均显示计数并可折叠；
+模型徽标还显示上下文、启用状态以及 chat、vision、reasoning、embedding、audio
+等能力。Routing 面板保留原有 canonical model ID 拖拽和保存校验，同时展示
+Provider、协议和能力信息。Settings 中的“优先图形模式”默认启用并持久化；
+彩色 ASCII 安全的首字母徽标和图标引导按钮带工具提示，含义模糊或影响较大的
+操作仍保留文字。关闭后恢复偏文字的布局。中文/English 切换、80/90/100/110/
+125/150% 缩放以及中文字体回退均保留。
 
 `upgrade-check` 会打开 SQLite 并执行内嵌 migrations，然后报告当前/最新 schema
 版本、待处理或异常 migration；请在替换二进制前先做完整目录备份。需要跨数据目录

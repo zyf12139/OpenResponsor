@@ -156,6 +156,32 @@ The Settings page can save the API base URL and local listen configuration.
 The desktop persists only language, scale, connection metadata and layout
 preferences in the operating system user configuration directory. Admin tokens,
 client keys, and provider secrets are never included in that file.
+
+Provider cards use locally drawn colored initials, with brand colors selected
+from provider kind, name, or API URL. Common mappings include OpenAI, Anthropic,
+Gemini, Azure OpenAI, AWS Bedrock, Mistral, Groq, DeepSeek, Qwen, Zhipu, Ollama,
+and OpenRouter; unknown providers get a generic mark. The desktop does not
+download logo images, bundle third-party logo assets, or use a WebView. Cards
+show connection health, endpoint, credential/model counts, recent test or sync
+activity, and edit, test, sync, enable, and add-model actions. Adding a model
+starts from a provider connection and submits the entered upstream model ID
+through the existing Admin API.
+
+The Models view folds resources through **provider → API/connection → model
+owner → protocol → model**. Each level shows counts; search and sorting are
+available alongside the provider filter. Model cards show protocol, context,
+enabled state, and chat/vision/reasoning/embedding/audio capability badges.
+Routing palette cards keep the canonical model ID and existing drag payload
+while displaying provider, protocol, and capability context.
+
+Settings includes **Prefer graphic mode**, saved with the other desktop
+preferences. Enabled mode uses color-coded, ASCII-safe initials and protocol/
+capability badges with tooltips and icon-led actions. Action labels stay
+visible, especially for ambiguous or impactful operations. Disabled mode keeps
+the more text-forward layout. The language control retains Chinese and English
+choices and shows a local language mark; the existing 80/90/100/110/125/150%
+scale presets and Chinese font fallback are unchanged.
+
 The Model Testing view exposes a `Connection test · minimal tokens` mode and a
 `Text and image chat` mode. The first uses `max_tokens: 1` for Chat Completions
 or `max_output_tokens: 1` for Responses, while preserving non-2xx status and

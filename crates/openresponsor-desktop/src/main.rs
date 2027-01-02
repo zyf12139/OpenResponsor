@@ -90,6 +90,7 @@ fn apply_ui_scale(context: &egui::Context, scale_percent: u16) {
 struct DesktopSettings {
     language: Language,
     scale_percent: u16,
+    prefer_graphic_mode: bool,
     data_dir: String,
     host: String,
     port: String,
@@ -105,6 +106,7 @@ impl Default for DesktopSettings {
         Self {
             language: Language::default(),
             scale_percent: 100,
+            prefer_graphic_mode: true,
             data_dir: String::new(),
             host: "127.0.0.1".to_string(),
             port: "8787".to_string(),
@@ -162,6 +164,45 @@ impl AppSection {
             Self::Settings => translate(language, "Gateway configuration"),
         }
     }
+
+    fn icon(self) -> IconGlyph {
+        match self {
+            Self::Overview => IconGlyph::Overview,
+            Self::Providers => IconGlyph::Provider,
+            Self::Models => IconGlyph::Model,
+            Self::Routing => IconGlyph::Routing,
+            Self::ApiKeys => IconGlyph::Key,
+            Self::Playground => IconGlyph::Testing,
+            Self::Settings => IconGlyph::Settings,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum IconGlyph {
+    Collapse,
+    Overview,
+    Provider,
+    Model,
+    Routing,
+    Key,
+    Testing,
+    Settings,
+    Language,
+    Add,
+    Refresh,
+    Edit,
+    Delete,
+    Test,
+    Sync,
+    Toggle,
+    Connection,
+    Protocol,
+    Load,
+    Send,
+    Image,
+    Clear,
+    Remove,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -185,6 +226,7 @@ enum InspectorSelection {
     #[default]
     None,
     NewProvider,
+    NewModel,
     NewVirtualModel,
     Provider(String),
     Model(String),
@@ -216,10 +258,15 @@ struct ManagementState {
     provider_secret: String,
     provider_filter: String,
     provider_kind_filter: String,
+    provider_health_filter: String,
     provider_group_by_kind: bool,
     provider_sort: String,
     model_search: String,
     model_provider_filter: String,
+    model_sort: String,
+    model_add_provider: String,
+    model_add_upstream_id: String,
+    model_add_display_name: String,
     key_name: String,
     virtual_name: String,
     virtual_strategy: String,
@@ -261,10 +308,15 @@ impl Default for ManagementState {
             provider_secret: String::new(),
             provider_filter: String::new(),
             provider_kind_filter: String::new(),
+            provider_health_filter: String::new(),
             provider_group_by_kind: false,
             provider_sort: "name".to_string(),
             model_search: String::new(),
             model_provider_filter: String::new(),
+            model_sort: "name".to_string(),
+            model_add_provider: String::new(),
+            model_add_upstream_id: String::new(),
+            model_add_display_name: String::new(),
             key_name: "desktop-client".to_string(),
             virtual_name: "default".to_string(),
             virtual_strategy: "failover".to_string(),
@@ -602,6 +654,7 @@ enum ApiOperation {
     RoutingAction(String),
     SaveRoutingOrder(String),
     CreateProvider,
+    CreateModel,
     CreateVirtualModel,
     CreateKey,
     PlaygroundModels,
@@ -720,6 +773,7 @@ impl DesktopApp {
         DesktopSettings {
             language: self.settings.language,
             scale_percent: self.settings.scale_percent,
+            prefer_graphic_mode: self.settings.prefer_graphic_mode,
             data_dir: self.data_dir.clone(),
             host: self.host.clone(),
             port: self.port.clone(),
@@ -773,6 +827,10 @@ impl DesktopApp {
 
     fn tr(&self, english: &'static str) -> &'static str {
         translate(self.settings.language, english)
+    }
+
+    fn graphic_mode(&self) -> bool {
+        self.settings.prefer_graphic_mode
     }
 
     fn listen_address(&self) -> Result<String> {
@@ -1169,12 +1227,19 @@ impl DesktopApp {
                             .unwrap_or("just now")
                     ),
                 );
-                self.management.providers = None;
                 self.message = format!("Provider {name} {action} completed.");
+                if action == "sync" {
+                    self.management.models = None;
+                    self.launch_admin_get(ApiOperation::LoadModels, "/api/v1/models");
+                } else if action != "test" {
+                    self.management.providers = None;
+                    self.launch_admin_get(ApiOperation::LoadProviders, "/api/v1/providers");
+                }
             }
             ApiOperation::ModelAction(model) => {
                 self.management.models = None;
                 self.message = format!("Model action completed for {model}.");
+                self.launch_admin_get(ApiOperation::LoadModels, "/api/v1/models");
             }
             ApiOperation::KeyAction(key) => {
                 self.management.keys = None;
@@ -1194,6 +1259,13 @@ impl DesktopApp {
             ApiOperation::CreateProvider => {
                 self.management.providers = None;
                 self.message = "Provider created.".to_string();
+                self.launch_admin_get(ApiOperation::LoadProviders, "/api/v1/providers");
+            }
+            ApiOperation::CreateModel => {
+                self.management.models = None;
+                self.management.inspector = InspectorSelection::None;
+                self.message = "Model added.".to_string();
+                self.launch_admin_get(ApiOperation::LoadModels, "/api/v1/models");
             }
             ApiOperation::CreateVirtualModel => {
                 self.management.virtual_models = None;
@@ -1358,9 +1430,12 @@ impl DesktopApp {
 
     fn draw_sidebar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if ui
-                .button(if self.sidebar_collapsed { "»" } else { "«" })
-                .on_hover_text(self.tr("Collapse navigation"))
+            let collapse_label = if self.sidebar_collapsed {
+                self.tr("Expand navigation")
+            } else {
+                self.tr("Collapse navigation")
+            };
+            if graphic_button(ui, self.graphic_mode(), IconGlyph::Collapse, collapse_label)
                 .clicked()
             {
                 self.sidebar_collapsed = !self.sidebar_collapsed;
@@ -1372,7 +1447,9 @@ impl DesktopApp {
         });
         ui.separator();
         for section in AppSection::ALL {
-            let label = if self.sidebar_collapsed {
+            let label = if self.sidebar_collapsed && self.graphic_mode() {
+                icon_glyph(section.icon()).to_string()
+            } else if self.sidebar_collapsed {
                 section
                     .label(self.settings.language)
                     .chars()
@@ -1382,8 +1459,20 @@ impl DesktopApp {
             } else {
                 section.label(self.settings.language).to_string()
             };
+            let label = if self.graphic_mode() && !self.sidebar_collapsed {
+                format!("{}  {label}", icon_glyph(section.icon()))
+            } else {
+                label
+            };
             if ui
-                .selectable_label(self.section == section, label)
+                .selectable_label(
+                    self.section == section,
+                    egui::RichText::new(label).color(if self.graphic_mode() {
+                        icon_color(section.icon())
+                    } else {
+                        ui.visuals().text_color()
+                    }),
+                )
                 .on_hover_text(section.label(self.settings.language))
                 .clicked()
             {
@@ -1428,6 +1517,16 @@ impl DesktopApp {
                     }
                 });
             ui.colored_label(health_color, health_text);
+            icon_badge(
+                ui,
+                IconGlyph::Connection,
+                if self.snapshot.is_some() {
+                    self.tr("Gateway connected")
+                } else {
+                    self.tr("Gateway status")
+                },
+                self.graphic_mode(),
+            );
             ui.label(format!(
                 "{} · {} {}",
                 if self.child.is_some() {
@@ -1442,17 +1541,45 @@ impl DesktopApp {
                     .unwrap_or("not checked")
             ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(self.tr("Connection")).clicked() {
+                if graphic_button(
+                    ui,
+                    self.graphic_mode(),
+                    IconGlyph::Connection,
+                    self.tr("Connection"),
+                )
+                .clicked()
+                {
                     self.show_connection = !self.show_connection;
                 }
-                if ui.button(self.tr("Refresh status")).clicked() {
+                if graphic_button(
+                    ui,
+                    self.graphic_mode(),
+                    IconGlyph::Refresh,
+                    self.tr("Refresh status"),
+                )
+                .clicked()
+                {
                     self.refresh_status();
                 }
                 if self.child.is_some() {
-                    if ui.button(self.tr("Stop serve")).clicked() {
+                    if graphic_button(
+                        ui,
+                        self.graphic_mode(),
+                        IconGlyph::Toggle,
+                        self.tr("Stop serve"),
+                    )
+                    .clicked()
+                    {
                         self.stop_server();
                     }
-                } else if ui.button(self.tr("Start serve")).clicked() {
+                } else if graphic_button(
+                    ui,
+                    self.graphic_mode(),
+                    IconGlyph::Toggle,
+                    self.tr("Start serve"),
+                )
+                .clicked()
+                {
                     self.start_server();
                 }
             });
@@ -1489,10 +1616,24 @@ impl DesktopApp {
                     ui.end_row();
                 });
             ui.horizontal(|ui| {
-                if ui.button(self.tr("Initialize data dir")).clicked() {
+                if graphic_button(
+                    ui,
+                    self.graphic_mode(),
+                    IconGlyph::Add,
+                    self.tr("Initialize data dir"),
+                )
+                .clicked()
+                {
                     self.initialize_data_dir();
                 }
-                if ui.button(self.tr("Open Web UI helper")).clicked() {
+                if graphic_button(
+                    ui,
+                    self.graphic_mode(),
+                    IconGlyph::Connection,
+                    self.tr("Open Web UI helper"),
+                )
+                .clicked()
+                {
                     self.open_url("/");
                 }
                 ui.small(
@@ -1522,6 +1663,7 @@ impl DesktopApp {
                 }
             }
             InspectorSelection::NewProvider => self.draw_new_provider_inspector(ui),
+            InspectorSelection::NewModel => self.draw_new_model_inspector(ui),
             InspectorSelection::NewVirtualModel => self.draw_new_virtual_inspector(ui),
             InspectorSelection::Provider(name) => self.draw_provider_inspector(ui, &name),
             InspectorSelection::Model(model_id) => self.draw_model_inspector(ui, &model_id),
@@ -1545,8 +1687,46 @@ impl DesktopApp {
                     ui.selectable_value(&mut self.management.provider_kind, kind.to_string(), kind);
                 }
             });
+        let brand = provider_brand(
+            &self.management.provider_name,
+            &self.management.provider_kind,
+            &self.management.provider_base_url,
+        );
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                draw_provider_mark(
+                    ui,
+                    brand,
+                    &self.management.provider_name,
+                    self.graphic_mode(),
+                );
+                ui.vertical(|ui| {
+                    ui.strong(if self.management.provider_name.is_empty() {
+                        self.tr("Provider card preview")
+                    } else {
+                        &self.management.provider_name
+                    });
+                    protocol_pill(
+                        ui,
+                        protocol_badge(
+                            &self.management.provider_kind,
+                            &self.management.provider_name,
+                            &self.management.provider_base_url,
+                        ),
+                        self.graphic_mode(),
+                    );
+                });
+            });
+        });
         ui.add(egui::TextEdit::singleline(&mut self.management.provider_secret).password(true));
-        if ui.button(self.tr("Create provider")).clicked() {
+        if graphic_button(
+            ui,
+            self.graphic_mode(),
+            IconGlyph::Add,
+            self.tr("Create provider"),
+        )
+        .clicked()
+        {
             let name = self.management.provider_name.trim().to_string();
             let base_url = self.management.provider_base_url.trim().to_string();
             if name.is_empty() || base_url.is_empty() {
@@ -1575,6 +1755,102 @@ impl DesktopApp {
         }
     }
 
+    fn draw_new_model_inspector(&mut self, ui: &mut egui::Ui) {
+        ui.label(self.tr("Add a model to a provider connection"));
+        let providers = self
+            .management
+            .providers
+            .as_ref()
+            .map(|value| {
+                data_array(value)
+                    .iter()
+                    .map(|provider| string_field(provider, "name"))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if providers.is_empty() {
+            draw_empty_state(
+                ui,
+                self.tr("No providers loaded"),
+                self.tr("Create or refresh a provider before adding a model."),
+            );
+            return;
+        }
+        egui::ComboBox::from_id_salt("new-model-provider")
+            .selected_text(if self.management.model_add_provider.is_empty() {
+                self.tr("Select a provider")
+            } else {
+                &self.management.model_add_provider
+            })
+            .show_ui(ui, |ui| {
+                for provider in &providers {
+                    ui.selectable_value(
+                        &mut self.management.model_add_provider,
+                        provider.clone(),
+                        provider,
+                    );
+                }
+            });
+        if let Some(provider) = self.find_provider(&self.management.model_add_provider) {
+            let name = string_field(&provider, "name");
+            let brand = provider_brand(
+                &name,
+                &string_field(&provider, "kind"),
+                &string_field(&provider, "base_url"),
+            );
+            ui.horizontal(|ui| {
+                draw_provider_mark(ui, brand, &name, self.graphic_mode());
+                ui.vertical(|ui| {
+                    ui.strong(&name);
+                    ui.small(string_field(&provider, "base_url"));
+                    let protocol = protocol_badge(
+                        &string_field(&provider, "kind"),
+                        &name,
+                        &string_field(&provider, "base_url"),
+                    );
+                    protocol_pill(ui, protocol, self.graphic_mode());
+                });
+            });
+        }
+        ui.label(self.tr("Model ID on the selected provider"));
+        ui.text_edit_singleline(&mut self.management.model_add_upstream_id)
+            .on_hover_text(self.tr("Enter the upstream model or deployment ID"));
+        ui.label(self.tr("Display name (optional)"));
+        ui.text_edit_singleline(&mut self.management.model_add_display_name);
+        ui.small(self.tr("The selected provider and API connection will own this model."));
+        if graphic_button(
+            ui,
+            self.graphic_mode(),
+            IconGlyph::Add,
+            self.tr("Add model"),
+        )
+        .clicked()
+        {
+            let provider = self.management.model_add_provider.trim().to_string();
+            let upstream_id = self.management.model_add_upstream_id.trim().to_string();
+            if provider.is_empty() || upstream_id.is_empty() {
+                self.message = self
+                    .tr("Choose a provider and enter a model ID.")
+                    .to_string();
+            } else {
+                let mut body = json!({
+                    "provider": provider,
+                    "upstream_id": upstream_id,
+                });
+                let display_name = self.management.model_add_display_name.trim();
+                if !display_name.is_empty() {
+                    body["display_name"] = json!(display_name);
+                }
+                self.launch_admin_action(
+                    ApiOperation::CreateModel,
+                    "POST",
+                    "/api/v1/models".to_string(),
+                    Some(body),
+                );
+            }
+        }
+    }
+
     fn draw_new_virtual_inspector(&mut self, ui: &mut egui::Ui) {
         ui.label(self.tr("Create a virtual model"));
         ui.text_edit_singleline(&mut self.management.virtual_name);
@@ -1590,7 +1866,14 @@ impl DesktopApp {
                 }
             });
         ui.small(self.tr("Targets can be added from the Routing palette after creation."));
-        if ui.button(self.tr("Create virtual model")).clicked() {
+        if graphic_button(
+            ui,
+            self.graphic_mode(),
+            IconGlyph::Add,
+            self.tr("Create virtual model"),
+        )
+        .clicked()
+        {
             let name = self.management.virtual_name.trim().to_string();
             if name.is_empty() {
                 self.message = "Virtual model name is required.".to_string();
@@ -1613,7 +1896,20 @@ impl DesktopApp {
             ui.label(self.tr("Provider is no longer present. Refresh the provider list."));
             return;
         };
-        ui.heading(name);
+        let kind = string_field(&provider, "kind");
+        let base_url = string_field(&provider, "base_url");
+        let brand = provider_brand(name, &kind, &base_url);
+        ui.horizontal(|ui| {
+            draw_provider_mark(ui, brand, name, self.graphic_mode());
+            ui.vertical(|ui| {
+                ui.heading(name);
+                protocol_pill(
+                    ui,
+                    protocol_badge(&kind, name, &base_url),
+                    self.graphic_mode(),
+                );
+            });
+        });
         ui.label(format!(
             "{} · {} {} · {} {}",
             string_field(&provider, "kind"),
@@ -1637,7 +1933,14 @@ impl DesktopApp {
             format!("{}: {health}", self.tr("Health")),
         );
         ui.horizontal(|ui| {
-            if ui.button(self.tr("Save changes")).clicked() {
+            if graphic_button(
+                ui,
+                self.graphic_mode(),
+                IconGlyph::Test,
+                self.tr("Save changes"),
+            )
+            .clicked()
+            {
                 self.launch_admin_action(
                     ApiOperation::ProviderAction {
                         name: name.to_string(),
@@ -1652,7 +1955,7 @@ impl DesktopApp {
                     })),
                 );
             }
-            if ui.button(self.tr("Test")).clicked() {
+            if graphic_button(ui, self.graphic_mode(), IconGlyph::Test, self.tr("Test")).clicked() {
                 self.launch_admin_action(
                     ApiOperation::ProviderAction {
                         name: name.to_string(),
@@ -1663,7 +1966,7 @@ impl DesktopApp {
                     None,
                 );
             }
-            if ui.button(self.tr("Sync")).clicked() {
+            if graphic_button(ui, self.graphic_mode(), IconGlyph::Sync, self.tr("Sync")).clicked() {
                 self.launch_admin_action(
                     ApiOperation::ProviderAction {
                         name: name.to_string(),
@@ -1727,13 +2030,17 @@ impl DesktopApp {
                 "source": model.get("source"),
             }),
         );
-        if ui
-            .button(if bool_field(&model, "enabled") {
+        if graphic_button(
+            ui,
+            self.graphic_mode(),
+            IconGlyph::Toggle,
+            if bool_field(&model, "enabled") {
                 self.tr("Disable model")
             } else {
                 self.tr("Enable model")
-            })
-            .clicked()
+            },
+        )
+        .clicked()
         {
             self.launch_admin_action(
                 ApiOperation::ModelAction(model_id.to_string()),
@@ -1770,7 +2077,14 @@ impl DesktopApp {
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
         ui.label(format!("{targets} {}", self.tr("route target(s)")));
-        if ui.button(self.tr("Save virtual model")).clicked() {
+        if graphic_button(
+            ui,
+            self.graphic_mode(),
+            IconGlyph::Test,
+            self.tr("Save virtual model"),
+        )
+        .clicked()
+        {
             self.launch_admin_action(
                 ApiOperation::RoutingAction(format!("{name} settings")),
                 "PATCH",
@@ -1830,7 +2144,14 @@ impl DesktopApp {
             target.get("constraints").unwrap_or(&Value::Null),
         );
         ui.horizontal(|ui| {
-            if ui.button(self.tr("Save target")).clicked() {
+            if graphic_button(
+                ui,
+                self.graphic_mode(),
+                IconGlyph::Test,
+                self.tr("Save target"),
+            )
+            .clicked()
+            {
                 let priority = self.management.route_edit_priority.trim().parse::<i32>();
                 let weight = self.management.route_edit_weight.trim().parse::<u32>();
                 match (priority, weight) {
@@ -1859,7 +2180,14 @@ impl DesktopApp {
                     }
                 }
             }
-            if ui.button(self.tr("Delete target")).clicked() {
+            if graphic_button(
+                ui,
+                self.graphic_mode(),
+                IconGlyph::Delete,
+                self.tr("Delete target"),
+            )
+            .clicked()
+            {
                 self.launch_admin_action(
                     ApiOperation::RoutingAction(format!("{virtual_name} target delete")),
                     "DELETE",
@@ -1907,12 +2235,14 @@ impl DesktopApp {
                         );
                     }
                 });
-            if ui
-                .add_enabled(
-                    !self.api_busy,
-                    egui::Button::new(self.tr("Refresh dashboard")),
-                )
-                .clicked()
+            if graphic_button_enabled(
+                ui,
+                self.graphic_mode(),
+                !self.api_busy,
+                IconGlyph::Refresh,
+                self.tr("Refresh dashboard"),
+            )
+            .clicked()
             {
                 self.refresh_dashboard();
             }
@@ -2091,7 +2421,12 @@ impl DesktopApp {
             .map(|value| data_array(value).to_vec())
             .unwrap_or_default();
         ui.horizontal(|ui| {
-            ui.label(self.tr("Upstream connections"));
+            icon_badge(
+                ui,
+                IconGlyph::Provider,
+                self.tr("Upstream connections"),
+                self.graphic_mode(),
+            );
             ui.text_edit_singleline(&mut self.management.provider_filter)
                 .on_hover_text(self.tr("Filter provider cards"));
             let kinds = self
@@ -2157,10 +2492,45 @@ impl DesktopApp {
                         sort_health,
                     );
                 });
-            if ui.button(self.tr("Add provider")).clicked() {
+            let health_options = [
+                ("", self.tr("All health states")),
+                ("Healthy", self.tr("Healthy")),
+                ("Error", self.tr("Error")),
+                ("Not tested", self.tr("Not tested")),
+            ];
+            egui::ComboBox::from_id_salt("provider-health-filter")
+                .selected_text(if self.management.provider_health_filter.is_empty() {
+                    self.tr("All health states")
+                } else {
+                    &self.management.provider_health_filter
+                })
+                .show_ui(ui, |ui| {
+                    for (value, label) in health_options {
+                        ui.selectable_value(
+                            &mut self.management.provider_health_filter,
+                            value.to_string(),
+                            label,
+                        );
+                    }
+                });
+            if graphic_button(
+                ui,
+                self.graphic_mode(),
+                IconGlyph::Add,
+                self.tr("Add provider"),
+            )
+            .clicked()
+            {
                 self.management.inspector = InspectorSelection::NewProvider;
             }
-            if ui.button(self.tr("Refresh")).clicked() {
+            if graphic_button(
+                ui,
+                self.graphic_mode(),
+                IconGlyph::Refresh,
+                self.tr("Refresh"),
+            )
+            .clicked()
+            {
                 self.launch_admin_get(ApiOperation::LoadProviders, "/api/v1/providers");
                 self.launch_admin_get(ApiOperation::LoadModels, "/api/v1/models");
             }
@@ -2191,7 +2561,34 @@ impl DesktopApp {
                 self.management.provider_kind_filter.is_empty()
                     || string_field(provider, "kind") == self.management.provider_kind_filter
             })
+            .filter(|provider| {
+                self.management.provider_health_filter.is_empty()
+                    || self
+                        .management
+                        .provider_health
+                        .get(&string_field(provider, "name"))
+                        .map(String::as_str)
+                        .unwrap_or("Not tested")
+                        == self.management.provider_health_filter
+            })
             .collect::<Vec<_>>();
+        visible.sort_by_key(|provider| match self.management.provider_sort.as_str() {
+            "kind" => format!(
+                "{}:{}",
+                string_field(provider, "kind"),
+                string_field(provider, "name")
+            ),
+            "health" => format!(
+                "{}:{}",
+                self.management
+                    .provider_health
+                    .get(&string_field(provider, "name"))
+                    .cloned()
+                    .unwrap_or_default(),
+                string_field(provider, "name")
+            ),
+            _ => string_field(provider, "name"),
+        });
         if self.management.provider_group_by_kind {
             let mut groups = BTreeMap::<String, Vec<Value>>::new();
             for provider in visible {
@@ -2200,13 +2597,15 @@ impl DesktopApp {
                     .or_default()
                     .push(provider);
             }
-            for (kind, providers) in groups {
-                ui.add_space(10.0);
-                ui.heading(kind);
-                for provider in providers {
-                    self.draw_provider_card(ui, provider);
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for (kind, providers) in groups {
+                    ui.add_space(10.0);
+                    ui.heading(kind);
+                    for provider in providers {
+                        self.draw_provider_card(ui, provider);
+                    }
                 }
-            }
+            });
         } else {
             visible.sort_by_key(|provider| match self.management.provider_sort.as_str() {
                 "kind" => format!(
@@ -2235,7 +2634,10 @@ impl DesktopApp {
 
     fn draw_provider_card(&mut self, ui: &mut egui::Ui, provider: Value) {
         let name = string_field(&provider, "name");
+        let kind = string_field(&provider, "kind");
+        let base_url = string_field(&provider, "base_url");
         let enabled = bool_field(&provider, "enabled");
+        let graphic_mode = self.graphic_mode();
         let health = self
             .management
             .provider_health
@@ -2245,8 +2647,11 @@ impl DesktopApp {
         let model_count = self.provider_model_count(&name);
         let credential_count = Self::provider_credential_count(&provider);
         let recent_activity = self.management.provider_activity.get(&name).cloned();
+        let brand = provider_brand(&name, &kind, &base_url);
+        let protocol = protocol_badge(&kind, &name, &base_url);
         let card = egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
+                draw_provider_mark(ui, brand, &name, graphic_mode);
                 let response = ui.selectable_label(
                     matches!(
                         &self.management.inspector,
@@ -2257,7 +2662,11 @@ impl DesktopApp {
                 if response.clicked() {
                     self.select_provider(name.clone());
                 }
-                ui.label(string_field(&provider, "kind"));
+                ui.vertical(|ui| {
+                    ui.strong(&name);
+                    ui.small(&kind);
+                });
+                protocol_pill(ui, protocol, graphic_mode);
                 ui.colored_label(
                     status_color(enabled),
                     if enabled {
@@ -2267,25 +2676,50 @@ impl DesktopApp {
                     },
                 );
                 ui.colored_label(
-                    status_color(health == "Healthy"),
+                    if health == "Healthy" {
+                        status_color(true)
+                    } else if health == "Error" {
+                        status_color(false)
+                    } else {
+                        egui::Color32::from_rgb(164, 174, 190)
+                    },
                     format!("{}: {health}", self.tr("Health")),
                 );
             });
-            ui.label(string_field(&provider, "base_url"));
+            ui.label(format!("{}: {base_url}", self.tr("API / connection")));
             ui.horizontal_wrapped(|ui| {
                 metric_pill(ui, self.tr("Models"), model_count.to_string());
-                metric_pill(ui, self.tr("Credentials"), credential_count.to_string());
+                ui.colored_label(
+                    if credential_count == 0 {
+                        egui::Color32::from_rgb(232, 169, 70)
+                    } else {
+                        egui::Color32::from_rgb(87, 198, 145)
+                    },
+                    format!(
+                        "{}: {}",
+                        self.tr(if credential_count == 0 {
+                            "No credentials"
+                        } else {
+                            "Credentials configured"
+                        }),
+                        credential_count
+                    ),
+                );
                 metric_pill(ui, self.tr("Auth"), string_field(&provider, "auth_type"));
-                if ui.button(self.tr("Inspect")).clicked() {
+                if graphic_button(ui, graphic_mode, IconGlyph::Edit, self.tr("Edit")).clicked() {
                     self.select_provider(name.clone());
                 }
-                if ui
-                    .button(if enabled {
+                if graphic_button(
+                    ui,
+                    graphic_mode,
+                    IconGlyph::Toggle,
+                    if enabled {
                         self.tr("Disable")
                     } else {
                         self.tr("Enable")
-                    })
-                    .clicked()
+                    },
+                )
+                .clicked()
                 {
                     self.launch_admin_action(
                         ApiOperation::ProviderAction {
@@ -2297,7 +2731,7 @@ impl DesktopApp {
                         Some(json!({ "enabled": !enabled })),
                     );
                 }
-                if ui.button(self.tr("Test")).clicked() {
+                if graphic_button(ui, graphic_mode, IconGlyph::Test, self.tr("Test")).clicked() {
                     self.launch_admin_action(
                         ApiOperation::ProviderAction {
                             name: name.clone(),
@@ -2308,7 +2742,7 @@ impl DesktopApp {
                         None,
                     );
                 }
-                if ui.button(self.tr("Sync")).clicked() {
+                if graphic_button(ui, graphic_mode, IconGlyph::Sync, self.tr("Sync")).clicked() {
                     self.launch_admin_action(
                         ApiOperation::ProviderAction {
                             name: name.clone(),
@@ -2319,13 +2753,15 @@ impl DesktopApp {
                         None,
                     );
                 }
+                if graphic_button(ui, graphic_mode, IconGlyph::Add, self.tr("Add model")).clicked()
+                {
+                    self.management.model_add_provider = name.clone();
+                    self.management.inspector = InspectorSelection::NewModel;
+                }
             });
             ui.collapsing(self.tr("Connection and model details"), |ui| {
-                ui.label(format!("Base URL: {}", string_field(&provider, "base_url")));
-                ui.label(format!(
-                    "Provider kind: {}",
-                    string_field(&provider, "kind")
-                ));
+                ui.label(format!("{}: {base_url}", self.tr("API / connection")));
+                protocol_pill(ui, protocol, graphic_mode);
                 ui.label(format!(
                     "{}: {}",
                     self.tr("Last test / sync"),
@@ -2345,20 +2781,65 @@ impl DesktopApp {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                ui.label(format!("{} ({})", self.tr("Models"), models.len()));
+                let mut connections = BTreeMap::<String, Vec<Value>>::new();
                 for model in models {
-                    ui.horizontal(|ui| {
-                        ui.monospace(string_field(&model, "id"));
-                        ui.label(format!(
-                            "ctx {}",
-                            format_optional(model.get("context_window"))
-                        ));
-                        ui.label(if bool_field(&model, "enabled") {
-                            self.tr("Active")
-                        } else {
-                            self.tr("Disabled")
-                        });
-                    });
+                    connections
+                        .entry(model_connection(&model, &base_url))
+                        .or_default()
+                        .push(model);
+                }
+                for (connection, models) in connections {
+                    ui.collapsing(
+                        format!(
+                            "{}: {} ({})",
+                            self.tr("API / connection"),
+                            connection,
+                            models.len()
+                        ),
+                        |ui| {
+                            let mut owners = BTreeMap::<String, Vec<Value>>::new();
+                            for model in models {
+                                owners
+                                    .entry(model_owner(&model, &name))
+                                    .or_default()
+                                    .push(model);
+                            }
+                            for (owner, models) in owners {
+                                ui.collapsing(
+                                    format!(
+                                        "{}: {} ({})",
+                                        self.tr("Model owner"),
+                                        owner,
+                                        models.len()
+                                    ),
+                                    |ui| {
+                                        let mut protocols = BTreeMap::<String, Vec<Value>>::new();
+                                        for model in models {
+                                            protocols
+                                                .entry(model_protocol(&model, &kind))
+                                                .or_default()
+                                                .push(model);
+                                        }
+                                        for (protocol_name, models) in protocols {
+                                            ui.collapsing(
+                                                format!(
+                                                    "{}: {} ({})",
+                                                    self.tr("Protocol"),
+                                                    protocol_name,
+                                                    models.len()
+                                                ),
+                                                |ui| {
+                                                    for model in models {
+                                                        self.draw_model_card(ui, model);
+                                                    }
+                                                },
+                                            );
+                                        }
+                                    },
+                                );
+                            }
+                        },
+                    );
                 }
                 render_json(
                     ui,
@@ -2378,8 +2859,14 @@ impl DesktopApp {
             .map(|value| data_array(value).to_vec())
             .unwrap_or_default();
         ui.horizontal(|ui| {
-            ui.label(self.tr("Model resources"));
-            ui.text_edit_singleline(&mut self.management.model_search);
+            icon_badge(
+                ui,
+                IconGlyph::Model,
+                self.tr("Model resources"),
+                self.graphic_mode(),
+            );
+            ui.text_edit_singleline(&mut self.management.model_search)
+                .on_hover_text(self.tr("Search model, owner, protocol, or capability"));
             ui.label(self.tr("Provider"));
             let providers = self.provider_names();
             egui::ComboBox::from_id_salt("model-provider-filter")
@@ -2410,7 +2897,51 @@ impl DesktopApp {
                         }
                     }
                 });
-            if ui.button(self.tr("Refresh")).clicked() {
+            let sort_model = self.tr("Sort: model");
+            let sort_provider = self.tr("Sort: provider");
+            let sort_protocol = self.tr("Sort: protocol");
+            egui::ComboBox::from_id_salt("model-sort")
+                .selected_text(match self.management.model_sort.as_str() {
+                    "provider" => self.tr("Sort: provider"),
+                    "protocol" => self.tr("Sort: protocol"),
+                    _ => self.tr("Sort: model"),
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut self.management.model_sort,
+                        "name".to_string(),
+                        sort_model,
+                    );
+                    ui.selectable_value(
+                        &mut self.management.model_sort,
+                        "provider".to_string(),
+                        sort_provider,
+                    );
+                    ui.selectable_value(
+                        &mut self.management.model_sort,
+                        "protocol".to_string(),
+                        sort_protocol,
+                    );
+                });
+            if graphic_button(
+                ui,
+                self.graphic_mode(),
+                IconGlyph::Add,
+                self.tr("Add model"),
+            )
+            .clicked()
+            {
+                self.management.model_add_provider = self.management.model_provider_filter.clone();
+                self.management.inspector = InspectorSelection::NewModel;
+            }
+            if graphic_button(
+                ui,
+                self.graphic_mode(),
+                IconGlyph::Refresh,
+                self.tr("Refresh"),
+            )
+            .clicked()
+            {
                 self.launch_admin_get(ApiOperation::LoadModels, "/api/v1/models");
             }
         });
@@ -2427,9 +2958,23 @@ impl DesktopApp {
         let mut groups = BTreeMap::<String, Vec<Value>>::new();
         for model in rows {
             let id = string_field(&model, "id");
+            let provider_kind = self
+                .find_provider(provider_name(&id))
+                .map(|provider| string_field(&provider, "kind"))
+                .unwrap_or_default();
             if (!search.is_empty()
                 && !id.to_lowercase().contains(&search)
                 && !string_field(&model, "display_name")
+                    .to_lowercase()
+                    .contains(&search)
+                && !model_owner(&model, provider_name(&id))
+                    .to_lowercase()
+                    .contains(&search)
+                && !model_protocol(&model, &provider_kind)
+                    .to_lowercase()
+                    .contains(&search)
+                && !model_capabilities(&model)
+                    .join(" ")
                     .to_lowercase()
                     .contains(&search))
                 || (!provider_filter.is_empty() && provider_name(&id) != provider_filter)
@@ -2442,12 +2987,104 @@ impl DesktopApp {
                 .push(model);
         }
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for (provider, models) in groups {
+            for (provider, mut models) in groups {
+                models.sort_by_key(|model| match self.management.model_sort.as_str() {
+                    "provider" => format!(
+                        "{}:{}",
+                        provider_name(&string_field(model, "id")),
+                        string_field(model, "id")
+                    ),
+                    "protocol" => format!(
+                        "{}:{}",
+                        string_field(model, "protocol"),
+                        string_field(model, "id")
+                    ),
+                    _ => string_field(model, "id"),
+                });
                 ui.add_space(8.0);
-                ui.heading(provider);
-                for model in models {
-                    self.draw_model_card(ui, model);
-                }
+                let provider_value = self.find_provider(&provider);
+                let (kind, base_url) = provider_value
+                    .as_ref()
+                    .map(|value| (string_field(value, "kind"), string_field(value, "base_url")))
+                    .unwrap_or_default();
+                let brand = provider_brand(&provider, &kind, &base_url);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        draw_provider_mark(ui, brand, &provider, self.graphic_mode());
+                        ui.heading(format!(
+                            "{} · {} {}",
+                            provider,
+                            self.tr("Models"),
+                            models.len()
+                        ));
+                        protocol_pill(
+                            ui,
+                            protocol_badge(&kind, &provider, &base_url),
+                            self.graphic_mode(),
+                        );
+                    });
+                    let mut connections = BTreeMap::<String, Vec<Value>>::new();
+                    for model in models {
+                        connections
+                            .entry(model_connection(&model, &base_url))
+                            .or_default()
+                            .push(model);
+                    }
+                    for (connection, models) in connections {
+                        ui.collapsing(
+                            format!(
+                                "{}: {} ({})",
+                                self.tr("API / connection"),
+                                connection,
+                                models.len()
+                            ),
+                            |ui| {
+                                let mut owners = BTreeMap::<String, Vec<Value>>::new();
+                                for model in models {
+                                    owners
+                                        .entry(model_owner(&model, &provider))
+                                        .or_default()
+                                        .push(model);
+                                }
+                                for (owner, models) in owners {
+                                    ui.collapsing(
+                                        format!(
+                                            "{}: {} ({})",
+                                            self.tr("Model owner"),
+                                            owner,
+                                            models.len()
+                                        ),
+                                        |ui| {
+                                            let mut protocols =
+                                                BTreeMap::<String, Vec<Value>>::new();
+                                            for model in models {
+                                                protocols
+                                                    .entry(model_protocol(&model, &kind))
+                                                    .or_default()
+                                                    .push(model);
+                                            }
+                                            for (protocol, models) in protocols {
+                                                ui.collapsing(
+                                                    format!(
+                                                        "{}: {} ({})",
+                                                        self.tr("Protocol"),
+                                                        protocol,
+                                                        models.len()
+                                                    ),
+                                                    |ui| {
+                                                        for model in models {
+                                                            self.draw_model_card(ui, model);
+                                                        }
+                                                    },
+                                                );
+                                            }
+                                        },
+                                    );
+                                }
+                            },
+                        );
+                    }
+                });
             }
         });
     }
@@ -2455,6 +3092,15 @@ impl DesktopApp {
     fn draw_model_card(&mut self, ui: &mut egui::Ui, model: Value) {
         let id = string_field(&model, "id");
         let enabled = bool_field(&model, "enabled");
+        let owner = model_owner(&model, provider_name(&id));
+        let provider = self.find_provider(provider_name(&id));
+        let provider_kind = provider
+            .as_ref()
+            .map(|provider| string_field(provider, "kind"))
+            .unwrap_or_default();
+        let protocol = model_protocol(&model, &provider_kind);
+        let graphic_mode = self.graphic_mode();
+        let display_name = string_field(&model, "display_name");
         let capabilities = model
             .get("capabilities")
             .and_then(Value::as_object)
@@ -2470,17 +3116,23 @@ impl DesktopApp {
             .unwrap_or_default();
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
+                icon_badge(ui, IconGlyph::Model, &owner, graphic_mode);
                 let response = ui.selectable_label(
                     matches!(
                         &self.management.inspector,
                         InspectorSelection::Model(selected) if selected == &id
                     ),
-                    string_field(&model, "display_name"),
+                    if display_name.is_empty() {
+                        id.as_str()
+                    } else {
+                        display_name.as_str()
+                    },
                 );
                 if response.clicked() {
                     self.select_model(id.clone());
                 }
                 ui.monospace(&id);
+                protocol_pill(ui, protocol_badge(&protocol, &owner, ""), graphic_mode);
                 ui.colored_label(
                     status_color(enabled),
                     if enabled {
@@ -2498,12 +3150,38 @@ impl DesktopApp {
                 );
                 metric_pill(ui, self.tr("Source"), string_field(&model, "source"));
                 for capability in capabilities.iter().take(6) {
-                    capability_pill(ui, capability);
+                    capability_pill(ui, capability, graphic_mode, self.settings.language);
                 }
-                if ui.button(self.tr("Inspect")).clicked() {
+                if graphic_button(ui, graphic_mode, IconGlyph::Edit, self.tr("Inspect")).clicked() {
                     self.select_model(id.clone());
                 }
-                if ui.button(self.tr("Add to routing")).clicked() {
+                if graphic_button(
+                    ui,
+                    graphic_mode,
+                    IconGlyph::Toggle,
+                    if enabled {
+                        self.tr("Disable model")
+                    } else {
+                        self.tr("Enable model")
+                    },
+                )
+                .clicked()
+                {
+                    self.launch_admin_action(
+                        ApiOperation::ModelAction(id.clone()),
+                        "PATCH",
+                        format!("/api/v1/models/{}", encode_path(&id)),
+                        Some(json!({ "enabled": !enabled })),
+                    );
+                }
+                if graphic_button(
+                    ui,
+                    graphic_mode,
+                    IconGlyph::Routing,
+                    self.tr("Add to routing"),
+                )
+                .clicked()
+                {
                     self.section = AppSection::Routing;
                     self.management.inspector = InspectorSelection::None;
                     self.message = format!("Drag {id} onto the selected routing canvas.");
@@ -2552,26 +3230,56 @@ impl DesktopApp {
                         }
                     }
                 });
-            if ui.button(self.tr("New virtual model")).clicked() {
+            if graphic_button(
+                ui,
+                self.graphic_mode(),
+                IconGlyph::Add,
+                self.tr("New virtual model"),
+            )
+            .clicked()
+            {
                 self.management.inspector = InspectorSelection::NewVirtualModel;
             }
-            if ui.button(self.tr("Refresh")).clicked() {
+            if graphic_button(
+                ui,
+                self.graphic_mode(),
+                IconGlyph::Refresh,
+                self.tr("Refresh"),
+            )
+            .clicked()
+            {
                 self.launch_admin_get(ApiOperation::LoadVirtualModels, "/api/v1/virtual-models");
                 self.launch_admin_get(ApiOperation::LoadModels, "/api/v1/models");
             }
-            if ui.button(self.tr("Validate")).clicked() {
+            if graphic_button(
+                ui,
+                self.graphic_mode(),
+                IconGlyph::Test,
+                self.tr("Validate"),
+            )
+            .clicked()
+            {
                 self.validate_selected_routing();
             }
-            if ui
-                .add_enabled(
-                    !self.api_busy && self.management.routing_dirty,
-                    egui::Button::new(self.tr("Save routing order")),
-                )
-                .clicked()
+            if graphic_button_enabled(
+                ui,
+                self.graphic_mode(),
+                !self.api_busy && self.management.routing_dirty,
+                IconGlyph::Test,
+                self.tr("Save routing order"),
+            )
+            .clicked()
             {
                 self.save_routing_order();
             }
-            if ui.button(self.tr("Cancel layout")).clicked() {
+            if graphic_button(
+                ui,
+                self.graphic_mode(),
+                IconGlyph::Delete,
+                self.tr("Cancel layout"),
+            )
+            .clicked()
+            {
                 self.management.routing_positions.clear();
                 self.management.routing_priority_drafts.clear();
                 self.management.routing_validation.clear();
@@ -2651,18 +3359,58 @@ impl DesktopApp {
                             continue;
                         }
                         let enabled = bool_field(&model, "enabled");
+                        let provider_name = provider_name(&id).to_string();
+                        let provider = self.find_provider(&provider_name);
+                        let (kind, base_url) = provider
+                            .as_ref()
+                            .map(|provider| {
+                                (
+                                    string_field(provider, "kind"),
+                                    string_field(provider, "base_url"),
+                                )
+                            })
+                            .unwrap_or_default();
+                        let protocol = model_protocol(&model, &kind);
+                        let owner = model_owner(&model, &provider_name);
                         let drag = ui.dnd_drag_source(
                             egui::Id::new(("route-palette-model", id.clone())),
                             RouteDragPayload::Model(id.clone()),
                             |ui| {
                                 ui.horizontal(|ui| {
+                                    draw_provider_mark(
+                                        ui,
+                                        provider_brand(&provider_name, &kind, &base_url),
+                                        &provider_name,
+                                        self.graphic_mode(),
+                                    );
                                     ui.strong(&id);
                                     ui.colored_label(
                                         status_color(enabled),
                                         if enabled { "active" } else { "disabled" },
                                     );
                                 });
-                                ui.small(string_field(&model, "display_name"));
+                                ui.horizontal_wrapped(|ui| {
+                                    icon_badge(ui, IconGlyph::Model, &owner, self.graphic_mode());
+                                    protocol_pill(
+                                        ui,
+                                        protocol_badge(&protocol, &owner, &base_url),
+                                        self.graphic_mode(),
+                                    );
+                                    for capability in model_capabilities(&model).iter().take(4) {
+                                        capability_pill(
+                                            ui,
+                                            capability,
+                                            self.graphic_mode(),
+                                            self.settings.language,
+                                        );
+                                    }
+                                });
+                                let display_name = string_field(&model, "display_name");
+                                ui.small(if display_name.is_empty() {
+                                    id.as_str()
+                                } else {
+                                    display_name.as_str()
+                                });
                             },
                         );
                         if drag.response.clicked() {
@@ -2980,13 +3728,32 @@ impl DesktopApp {
 
     fn draw_api_keys(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(self.tr("Client credentials"));
-            if ui.button(self.tr("Create API key")).clicked() {
+            icon_badge(
+                ui,
+                IconGlyph::Key,
+                self.tr("Client credentials"),
+                self.graphic_mode(),
+            );
+            if graphic_button(
+                ui,
+                self.graphic_mode(),
+                IconGlyph::Add,
+                self.tr("Create API key"),
+            )
+            .clicked()
+            {
                 self.management.inspector = InspectorSelection::None;
                 self.message =
                     "Use the API key editor below to create a scoped client key.".to_string();
             }
-            if ui.button(self.tr("Refresh")).clicked() {
+            if graphic_button(
+                ui,
+                self.graphic_mode(),
+                IconGlyph::Refresh,
+                self.tr("Refresh"),
+            )
+            .clicked()
+            {
                 self.launch_admin_get(ApiOperation::LoadKeys, "/api/v1/keys");
             }
         });
@@ -2994,7 +3761,9 @@ impl DesktopApp {
             ui.horizontal(|ui| {
                 ui.label(self.tr("Name"));
                 ui.text_edit_singleline(&mut self.management.key_name);
-                if ui.button(self.tr("Create")).clicked() {
+                if graphic_button(ui, self.graphic_mode(), IconGlyph::Add, self.tr("Create"))
+                    .clicked()
+                {
                     let name = self.management.key_name.trim().to_string();
                     if name.is_empty() {
                         self.message = "API key name is required.".to_string();
@@ -3034,7 +3803,15 @@ impl DesktopApp {
                             status_color(enabled),
                             if enabled { "Active" } else { "Revoked" },
                         );
-                        if enabled && ui.button(self.tr("Revoke")).clicked() {
+                        if enabled
+                            && graphic_button(
+                                ui,
+                                self.graphic_mode(),
+                                IconGlyph::Delete,
+                                self.tr("Revoke"),
+                            )
+                            .clicked()
+                        {
                             self.launch_admin_action(
                                 ApiOperation::KeyAction(id.clone()),
                                 "POST",
@@ -3058,6 +3835,12 @@ impl DesktopApp {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(self.tr("Language"));
+                icon_badge(
+                    ui,
+                    IconGlyph::Language,
+                    self.tr("Chinese and English"),
+                    self.graphic_mode(),
+                );
                 egui::ComboBox::from_id_salt("desktop-language")
                     .selected_text(self.settings.language.label())
                     .show_ui(ui, |ui| {
@@ -3072,10 +3855,27 @@ impl DesktopApp {
                             Language::English.label(),
                         );
                     });
-                if ui.button(self.tr("Save preferences")).clicked() {
+                if graphic_button(
+                    ui,
+                    self.graphic_mode(),
+                    IconGlyph::Test,
+                    self.tr("Save preferences"),
+                )
+                .clicked()
+                {
                     self.save_settings();
                 }
             });
+            let graphic_label = self.tr("Prefer graphic mode");
+            ui.checkbox(&mut self.settings.prefer_graphic_mode, graphic_label)
+                .on_hover_text(self.tr(
+                    "Show colorful icon badges and icon-led actions where their meaning is clear.",
+                ));
+            ui.small(
+                self.tr(
+                    "Risky or ambiguous actions keep visible text; icon badges include tooltips.",
+                ),
+            );
             ui.separator();
             ui.label(self.tr("Text and interface scale"));
             ui.small(self.tr("Changes apply immediately to text, controls, and layout."));
@@ -3132,14 +3932,35 @@ impl DesktopApp {
                 ui.label(format!("Status: {base}/api/v1/status"));
             });
             ui.horizontal(|ui| {
-                if ui.button(self.tr("Check connection")).clicked() {
+                if graphic_button(
+                    ui,
+                    self.graphic_mode(),
+                    IconGlyph::Connection,
+                    self.tr("Check connection"),
+                )
+                .clicked()
+                {
                     self.refresh_status();
                     self.launch_admin_get(ApiOperation::LoadStatus, "/api/v1/status");
                 }
-                if ui.button(self.tr("Save connection settings")).clicked() {
+                if graphic_button(
+                    ui,
+                    self.graphic_mode(),
+                    IconGlyph::Test,
+                    self.tr("Save connection settings"),
+                )
+                .clicked()
+                {
                     self.save_settings();
                 }
-                if ui.button(self.tr("Initialize data directory")).clicked() {
+                if graphic_button(
+                    ui,
+                    self.graphic_mode(),
+                    IconGlyph::Add,
+                    self.tr("Initialize data directory"),
+                )
+                .clicked()
+                {
                     self.initialize_data_dir();
                 }
             });
@@ -3147,7 +3968,14 @@ impl DesktopApp {
         ui.add_space(10.0);
         ui.heading(self.tr("Runtime and security"));
         ui.horizontal(|ui| {
-            if ui.button(self.tr("Refresh status")).clicked() {
+            if graphic_button(
+                ui,
+                self.graphic_mode(),
+                IconGlyph::Refresh,
+                self.tr("Refresh status"),
+            )
+            .clicked()
+            {
                 self.launch_admin_get(ApiOperation::LoadStatus, "/api/v1/status");
                 self.refresh_status();
             }
@@ -3277,7 +4105,12 @@ impl DesktopApp {
                             );
                         });
                     ui.end_row();
-                    ui.label(self.tr("Protocol"));
+                    icon_badge(
+                        ui,
+                        IconGlyph::Protocol,
+                        self.tr("Protocol"),
+                        self.graphic_mode(),
+                    );
                     egui::ComboBox::from_id_salt("model-testing-protocol")
                         .selected_text(self.playground.protocol.label())
                         .show_ui(ui, |ui| {
@@ -3340,24 +4173,28 @@ impl DesktopApp {
                 );
             }
             ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(
-                        !self.api_busy && !self.playground.api_key.trim().is_empty(),
-                        egui::Button::new(self.tr("Load models")),
-                    )
-                    .clicked()
+                if graphic_button_enabled(
+                    ui,
+                    self.graphic_mode(),
+                    !self.api_busy && !self.playground.api_key.trim().is_empty(),
+                    IconGlyph::Load,
+                    self.tr("Load models"),
+                )
+                .clicked()
                 {
                     self.launch_client_get(ApiOperation::PlaygroundModels, "/v1/models");
                 }
-                if ui
-                    .add_enabled(
-                        !self.api_busy
-                            && self.playground.mode == ModelTestingMode::Connection
-                            && !self.playground.api_key.trim().is_empty()
-                            && !self.playground.model.trim().is_empty(),
-                        egui::Button::new(self.tr("Run connection test")),
-                    )
-                    .clicked()
+                if graphic_button_enabled(
+                    ui,
+                    self.graphic_mode(),
+                    !self.api_busy
+                        && self.playground.mode == ModelTestingMode::Connection
+                        && !self.playground.api_key.trim().is_empty()
+                        && !self.playground.model.trim().is_empty(),
+                    IconGlyph::Test,
+                    self.tr("Run connection test"),
+                )
+                .clicked()
                 {
                     match build_connection_test_request(
                         self.playground.protocol,
@@ -3367,16 +4204,18 @@ impl DesktopApp {
                         Err(error) => self.message = error.to_string(),
                     }
                 }
-                if ui
-                    .add_enabled(
-                        !self.api_busy
-                            && self.playground.mode == ModelTestingMode::Chat
-                            && !self.playground.api_key.trim().is_empty()
-                            && !self.playground.model.trim().is_empty()
-                            && !self.playground.prompt.trim().is_empty(),
-                        egui::Button::new(self.tr("Send text/image chat")),
-                    )
-                    .clicked()
+                if graphic_button_enabled(
+                    ui,
+                    self.graphic_mode(),
+                    !self.api_busy
+                        && self.playground.mode == ModelTestingMode::Chat
+                        && !self.playground.api_key.trim().is_empty()
+                        && !self.playground.model.trim().is_empty()
+                        && !self.playground.prompt.trim().is_empty(),
+                    IconGlyph::Send,
+                    self.tr("Send text/image chat"),
+                )
+                .clicked()
                 {
                     let images = self
                         .playground
@@ -3396,11 +4235,24 @@ impl DesktopApp {
                     }
                 }
                 if self.playground.mode == ModelTestingMode::Chat
-                    && ui.button(self.tr("Add image")).clicked()
+                    && graphic_button(
+                        ui,
+                        self.graphic_mode(),
+                        IconGlyph::Image,
+                        self.tr("Add image"),
+                    )
+                    .clicked()
                 {
                     self.pick_model_testing_image(ui.ctx());
                 }
-                if ui.button(self.tr("Clear session")).clicked() {
+                if graphic_button(
+                    ui,
+                    self.graphic_mode(),
+                    IconGlyph::Clear,
+                    self.tr("Clear session"),
+                )
+                .clicked()
+                {
                     self.clear_model_testing_session();
                 }
             });
@@ -3414,7 +4266,14 @@ impl DesktopApp {
                         ui.vertical(|ui| {
                             ui.image((image.preview.id(), egui::vec2(120.0, 90.0)));
                             ui.label(&image.name);
-                            if ui.button(self.tr("Remove")).clicked() {
+                            if graphic_button(
+                                ui,
+                                self.graphic_mode(),
+                                IconGlyph::Remove,
+                                self.tr("Remove"),
+                            )
+                            .clicked()
+                            {
                                 remove = Some(index);
                             }
                         });
@@ -3875,6 +4734,51 @@ fn translate(language: Language, english: &'static str) -> &'static str {
         "Enable" => "启用",
         "All providers" => "所有提供商",
         "Provider" => "提供商",
+        "Provider card preview" => "提供商卡片预览",
+        "Add a model to a provider connection" => "向提供商连接添加模型",
+        "Select a provider" => "选择提供商",
+        "Model ID on the selected provider" => "所选提供商上的模型 ID",
+        "Enter the upstream model or deployment ID" => "输入上游模型或部署 ID",
+        "Display name (optional)" => "显示名称（可选）",
+        "The selected provider and API connection will own this model." => {
+            "该模型将归属于所选提供商和 API 连接。"
+        }
+        "Choose a provider and enter a model ID." => "请选择提供商并输入模型 ID。",
+        "Search model, owner, protocol, or capability" => "搜索模型、所属方、协议或能力",
+        "Sort: provider" => "排序：提供商",
+        "Sort: protocol" => "排序：协议",
+        "Sort: model" => "排序：模型",
+        "Model owner" => "模型所属",
+        "API / connection" => "API / 连接",
+        "All health states" => "所有健康状态",
+        "Healthy" => "健康",
+        "Error" => "错误",
+        "No credentials" => "无凭据",
+        "Credentials configured" => "已配置凭据",
+        "Chat" => "聊天",
+        "Streaming" => "流式输出",
+        "Tools" => "工具",
+        "Vision" => "视觉",
+        "Reasoning" => "推理",
+        "Embeddings" => "嵌入",
+        "Audio" => "音频",
+        "Images" => "图像",
+        "Structured output" => "结构化输出",
+        "Image edit" => "图像编辑",
+        "Image variation" => "图像变体",
+        "Capability" => "能力",
+        "Chinese and English" => "中文和 English",
+        "Gateway connected" => "网关已连接",
+        "Gateway status" => "网关状态",
+        "Expand navigation" => "展开导航",
+        "Prefer graphic mode" => "优先图形模式",
+        "Show colorful icon badges and icon-led actions where their meaning is clear." => {
+            "在含义清晰的操作中显示彩色图标徽标并优先使用图标引导的操作。"
+        }
+        "Risky or ambiguous actions keep visible text; icon badges include tooltips." => {
+            "危险或容易歧义的操作保留可见文字；图标徽标提供工具提示。"
+        }
+        "Add model" => "添加模型",
         "Context" => "上下文",
         "Source" => "来源",
         "Add to routing" => "添加到路由",
@@ -4120,6 +5024,348 @@ fn provider_name(model_id: &str) -> &str {
     model_id.split('/').next().unwrap_or(model_id)
 }
 
+fn model_owner(model: &Value, provider: &str) -> String {
+    model
+        .get("owned_by")
+        .or_else(|| model.get("owner"))
+        .or_else(|| model.get("model_owner"))
+        .or_else(|| model.get("organization"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(provider)
+        .to_string()
+}
+
+fn model_protocol(model: &Value, provider_kind: &str) -> String {
+    model
+        .get("protocol")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .unwrap_or_else(|| provider_kind.to_string())
+}
+
+fn model_connection(model: &Value, base_url: &str) -> String {
+    model
+        .get("base_url")
+        .or_else(|| model.get("api_base_url"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(base_url)
+        .to_string()
+}
+
+fn model_capabilities(model: &Value) -> Vec<String> {
+    model
+        .get("capabilities")
+        .and_then(Value::as_object)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|(key, value)| {
+                    value
+                        .as_bool()
+                        .filter(|enabled| *enabled)
+                        .map(|_| key.clone())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn capability_code(capability: &str) -> &'static str {
+    match capability {
+        "chat" => "CHAT",
+        "streaming" => "STR",
+        "tools" => "TOOL",
+        "vision" => "VIS",
+        "reasoning" => "REASON",
+        "embeddings" => "EMB",
+        "audio" => "AUD",
+        "images" => "IMG",
+        "structured_output" => "JSON",
+        "image_edit" => "EDIT",
+        "image_variation" => "VAR",
+        _ => "CAP",
+    }
+}
+
+fn capability_label(capability: &str) -> &'static str {
+    match capability {
+        "chat" => "Chat",
+        "streaming" => "Streaming",
+        "tools" => "Tools",
+        "vision" => "Vision",
+        "reasoning" => "Reasoning",
+        "embeddings" => "Embeddings",
+        "audio" => "Audio",
+        "images" => "Images",
+        "structured_output" => "Structured output",
+        "image_edit" => "Image edit",
+        "image_variation" => "Image variation",
+        _ => "Capability",
+    }
+}
+
+fn icon_glyph(icon: IconGlyph) -> &'static str {
+    match icon {
+        IconGlyph::Collapse => "NAV",
+        IconGlyph::Overview => "OV",
+        IconGlyph::Provider => "PR",
+        IconGlyph::Model => "MD",
+        IconGlyph::Routing => "RT",
+        IconGlyph::Key => "KEY",
+        IconGlyph::Testing => "TEST",
+        IconGlyph::Settings => "SET",
+        IconGlyph::Language => "GL",
+        IconGlyph::Add => "+",
+        IconGlyph::Refresh => "REF",
+        IconGlyph::Edit => "EDIT",
+        IconGlyph::Delete => "DEL",
+        IconGlyph::Test => "OK",
+        IconGlyph::Sync => "SYNC",
+        IconGlyph::Toggle => "ON",
+        IconGlyph::Connection => "LINK",
+        IconGlyph::Protocol => "API",
+        IconGlyph::Load => "LOAD",
+        IconGlyph::Send => "SEND",
+        IconGlyph::Image => "IMG",
+        IconGlyph::Clear => "CLEAR",
+        IconGlyph::Remove => "DEL",
+    }
+}
+
+fn icon_color(icon: IconGlyph) -> egui::Color32 {
+    match icon {
+        IconGlyph::Provider => egui::Color32::from_rgb(112, 126, 255),
+        IconGlyph::Model => egui::Color32::from_rgb(88, 206, 180),
+        IconGlyph::Routing => egui::Color32::from_rgb(244, 174, 70),
+        IconGlyph::Key => egui::Color32::from_rgb(243, 126, 205),
+        IconGlyph::Testing => egui::Color32::from_rgb(246, 207, 80),
+        IconGlyph::Settings => egui::Color32::from_rgb(160, 174, 194),
+        IconGlyph::Language => egui::Color32::from_rgb(86, 190, 238),
+        IconGlyph::Add => egui::Color32::from_rgb(68, 195, 132),
+        IconGlyph::Refresh => egui::Color32::from_rgb(86, 164, 236),
+        IconGlyph::Edit => egui::Color32::from_rgb(143, 157, 224),
+        IconGlyph::Delete => egui::Color32::from_rgb(224, 92, 102),
+        IconGlyph::Test => egui::Color32::from_rgb(92, 199, 146),
+        IconGlyph::Sync => egui::Color32::from_rgb(83, 172, 230),
+        IconGlyph::Toggle => egui::Color32::from_rgb(234, 169, 69),
+        IconGlyph::Connection => egui::Color32::from_rgb(62, 207, 133),
+        IconGlyph::Protocol => egui::Color32::from_rgb(165, 130, 245),
+        IconGlyph::Load => egui::Color32::from_rgb(83, 172, 230),
+        IconGlyph::Send => egui::Color32::from_rgb(92, 199, 146),
+        IconGlyph::Image => egui::Color32::from_rgb(224, 144, 75),
+        IconGlyph::Clear => egui::Color32::from_rgb(175, 145, 200),
+        IconGlyph::Remove => egui::Color32::from_rgb(224, 92, 102),
+        _ => egui::Color32::from_rgb(180, 190, 210),
+    }
+}
+
+fn graphic_button(
+    ui: &mut egui::Ui,
+    graphic_mode: bool,
+    icon: IconGlyph,
+    label: &str,
+) -> egui::Response {
+    graphic_button_enabled(ui, graphic_mode, true, icon, label)
+}
+
+fn graphic_button_enabled(
+    ui: &mut egui::Ui,
+    graphic_mode: bool,
+    enabled: bool,
+    icon: IconGlyph,
+    label: &str,
+) -> egui::Response {
+    if graphic_mode {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(icon_glyph(icon)).color(icon_color(icon)))
+                .on_hover_text(label);
+            ui.add_enabled(enabled, egui::Button::new(label))
+        })
+        .inner
+        .on_hover_text(label)
+    } else {
+        ui.add_enabled(enabled, egui::Button::new(label))
+            .on_hover_text(label)
+    }
+}
+
+fn icon_badge(ui: &mut egui::Ui, icon: IconGlyph, label: &str, graphic_mode: bool) {
+    let text = if graphic_mode {
+        format!("{} {label}", icon_glyph(icon))
+    } else {
+        label.to_string()
+    };
+    ui.label(egui::RichText::new(text).small().color(if graphic_mode {
+        icon_color(icon)
+    } else {
+        egui::Color32::GRAY
+    }))
+    .on_hover_text(label);
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProviderBrand {
+    short: &'static str,
+    color: egui::Color32,
+}
+
+fn provider_brand(name: &str, kind: &str, base_url: &str) -> ProviderBrand {
+    let value = format!("{name} {kind} {base_url}").to_ascii_lowercase();
+    if value.contains("anthropic") {
+        ProviderBrand {
+            short: "A",
+            color: egui::Color32::from_rgb(224, 132, 84),
+        }
+    } else if value.contains("gemini") || value.contains("google") {
+        ProviderBrand {
+            short: "G",
+            color: egui::Color32::from_rgb(76, 155, 240),
+        }
+    } else if value.contains("azure") {
+        ProviderBrand {
+            short: "AZ",
+            color: egui::Color32::from_rgb(48, 153, 235),
+        }
+    } else if value.contains("bedrock") || value.contains("aws") {
+        ProviderBrand {
+            short: "AWS",
+            color: egui::Color32::from_rgb(241, 165, 66),
+        }
+    } else if value.contains("mistral") {
+        ProviderBrand {
+            short: "M",
+            color: egui::Color32::from_rgb(235, 115, 78),
+        }
+    } else if value.contains("groq") {
+        ProviderBrand {
+            short: "GQ",
+            color: egui::Color32::from_rgb(218, 90, 156),
+        }
+    } else if value.contains("deepseek") {
+        ProviderBrand {
+            short: "DS",
+            color: egui::Color32::from_rgb(70, 150, 225),
+        }
+    } else if value.contains("qwen")
+        || value.contains("aliyun")
+        || value.contains("alibaba")
+        || value.contains("通义")
+        || value.contains("阿里")
+    {
+        ProviderBrand {
+            short: "QW",
+            color: egui::Color32::from_rgb(102, 108, 226),
+        }
+    } else if value.contains("zhipu") || value.contains("glm") || value.contains("智谱") {
+        ProviderBrand {
+            short: "Z",
+            color: egui::Color32::from_rgb(79, 178, 154),
+        }
+    } else if value.contains("ollama") {
+        ProviderBrand {
+            short: "O",
+            color: egui::Color32::from_rgb(114, 192, 128),
+        }
+    } else if value.contains("openrouter") {
+        ProviderBrand {
+            short: "OR",
+            color: egui::Color32::from_rgb(160, 126, 235),
+        }
+    } else if value.contains("openai") {
+        ProviderBrand {
+            short: "AI",
+            color: egui::Color32::from_rgb(78, 194, 154),
+        }
+    } else {
+        ProviderBrand {
+            short: "?",
+            color: egui::Color32::from_rgb(140, 151, 173),
+        }
+    }
+}
+
+fn draw_provider_mark(ui: &mut egui::Ui, brand: ProviderBrand, label: &str, graphic_mode: bool) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 16.0, brand.color);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        brand.short,
+        egui::FontId::proportional(if brand.short.len() > 2 { 9.0 } else { 13.0 }),
+        egui::Color32::WHITE,
+    );
+    response.on_hover_text(if graphic_mode {
+        format!("{label} · {}", brand.short)
+    } else {
+        label.to_string()
+    });
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProtocolBadge {
+    label: &'static str,
+    icon: IconGlyph,
+    color: egui::Color32,
+}
+
+fn protocol_badge(kind: &str, name: &str, base_url: &str) -> ProtocolBadge {
+    let value = format!("{kind} {name} {base_url}").to_ascii_lowercase();
+    if value.contains("anthropic") {
+        ProtocolBadge {
+            label: "Anthropic",
+            icon: IconGlyph::Protocol,
+            color: egui::Color32::from_rgb(224, 132, 84),
+        }
+    } else if value.contains("gemini") || value.contains("google") {
+        ProtocolBadge {
+            label: "Gemini",
+            icon: IconGlyph::Protocol,
+            color: egui::Color32::from_rgb(76, 155, 240),
+        }
+    } else if value.contains("azure") {
+        ProtocolBadge {
+            label: "Azure",
+            icon: IconGlyph::Protocol,
+            color: egui::Color32::from_rgb(48, 153, 235),
+        }
+    } else if value.contains("bedrock") || value.contains("aws") {
+        ProtocolBadge {
+            label: "Bedrock",
+            icon: IconGlyph::Protocol,
+            color: egui::Color32::from_rgb(241, 165, 66),
+        }
+    } else {
+        ProtocolBadge {
+            label: "OpenAI-compatible",
+            icon: IconGlyph::Protocol,
+            color: egui::Color32::from_rgb(78, 194, 154),
+        }
+    }
+}
+
+fn protocol_pill(ui: &mut egui::Ui, badge: ProtocolBadge, graphic_mode: bool) {
+    let text = if graphic_mode {
+        format!("{} {}", icon_glyph(badge.icon), badge.label)
+    } else {
+        badge.label.to_string()
+    };
+    ui.label(egui::RichText::new(text).small().color(badge.color))
+        .on_hover_text(badge.label);
+}
+
+fn capability_color(capability: &str) -> egui::Color32 {
+    match capability {
+        "vision" | "images" => egui::Color32::from_rgb(110, 172, 245),
+        "reasoning" => egui::Color32::from_rgb(236, 163, 73),
+        "embedding" | "embeddings" => egui::Color32::from_rgb(177, 125, 238),
+        "audio" => egui::Color32::from_rgb(229, 120, 181),
+        "tools" | "structured_output" => egui::Color32::from_rgb(82, 199, 157),
+        _ => egui::Color32::from_rgb(143, 160, 184),
+    }
+}
+
 fn status_color(ok: bool) -> egui::Color32 {
     if ok {
         egui::Color32::from_rgb(45, 175, 112)
@@ -4136,12 +5382,19 @@ fn metric_pill(ui: &mut egui::Ui, label: &str, value: String) {
     );
 }
 
-fn capability_pill(ui: &mut egui::Ui, capability: &str) {
+fn capability_pill(ui: &mut egui::Ui, capability: &str, graphic_mode: bool, language: Language) {
+    let label = translate(language, capability_label(capability));
+    let text = if graphic_mode {
+        format!("{} {label}", capability_code(capability))
+    } else {
+        label.to_string()
+    };
     ui.label(
-        egui::RichText::new(capability)
+        egui::RichText::new(text)
             .small()
-            .color(egui::Color32::from_rgb(120, 185, 245)),
-    );
+            .color(capability_color(capability)),
+    )
+    .on_hover_text(label);
 }
 
 fn stat_card(ui: &mut egui::Ui, title: &str, value: String, color: egui::Color32) {
@@ -4397,10 +5650,11 @@ fn main() -> eframe::Result<()> {
 mod tests {
     use super::{
         build_chat_request, build_connection_test_request, default_server_binary, egui,
-        encode_path, font_definitions_with_cjk_fallback, has_supported_font_signature,
-        image_data_url, normalize_scale_percent, system_cjk_font_candidates, translate,
-        validate_api_base_url, validate_host, validate_route_graph, DesktopSettings, ImagePayload,
-        Language, ModelTestingMode, PlaygroundProtocol, UI_SCALE_PRESETS,
+        encode_path, font_definitions_with_cjk_fallback, has_supported_font_signature, icon_glyph,
+        image_data_url, model_capabilities, model_connection, model_owner, model_protocol,
+        normalize_scale_percent, protocol_badge, provider_brand, system_cjk_font_candidates,
+        translate, validate_api_base_url, validate_host, validate_route_graph, DesktopSettings,
+        IconGlyph, ImagePayload, Language, ModelTestingMode, PlaygroundProtocol, UI_SCALE_PRESETS,
     };
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use serde_json::json;
@@ -4452,12 +5706,92 @@ mod tests {
     fn settings_defaults_are_non_sensitive_and_have_scale() {
         let settings = DesktopSettings::default();
         assert_eq!(settings.scale_percent, 100);
+        assert!(settings.prefer_graphic_mode);
         assert_eq!(UI_SCALE_PRESETS, [80, 90, 100, 110, 125, 150]);
         assert!(!settings.allow_remote);
         let encoded = serde_json::to_string(&settings).expect("settings json");
         assert!(!encoded.contains("token"));
         assert!(!encoded.contains("secret"));
         assert!(!encoded.contains("api_key"));
+    }
+
+    #[test]
+    fn preferred_graphic_mode_round_trips_and_defaults_for_legacy_settings() {
+        let settings = DesktopSettings {
+            prefer_graphic_mode: false,
+            ..DesktopSettings::default()
+        };
+        let encoded = serde_json::to_string(&settings).expect("settings json");
+        let decoded =
+            serde_json::from_str::<DesktopSettings>(&encoded).expect("settings deserialize");
+        assert!(!decoded.prefer_graphic_mode);
+
+        let legacy = serde_json::from_str::<DesktopSettings>(r#"{"language":"Chinese"}"#)
+            .expect("legacy settings deserialize");
+        assert!(legacy.prefer_graphic_mode);
+    }
+
+    #[test]
+    fn provider_marks_and_protocols_recognize_local_brand_signals() {
+        assert_eq!(
+            provider_brand("custom", "openai_compatible", "https://api.deepseek.com/v1").short,
+            "DS"
+        );
+        assert_eq!(
+            provider_brand("阿里云通义", "openai_compatible", "https://example.test").short,
+            "QW"
+        );
+        assert_eq!(
+            protocol_badge("anthropic", "custom", "https://api.example.test").label,
+            "Anthropic"
+        );
+    }
+
+    #[test]
+    fn model_hierarchy_uses_owner_connection_protocol_and_enabled_capabilities() {
+        let model = json!({
+            "owned_by": "research-team",
+            "protocol": "gemini",
+            "base_url": "https://api.example.test/v1",
+            "capabilities": {"vision": true, "audio": false},
+        });
+        assert_eq!(model_owner(&model, "provider"), "research-team");
+        assert_eq!(model_protocol(&model, "openai_compatible"), "gemini");
+        assert_eq!(
+            model_connection(&model, "https://fallback.example.test"),
+            "https://api.example.test/v1"
+        );
+        assert_eq!(model_capabilities(&model), vec!["vision".to_string()]);
+    }
+
+    #[test]
+    fn graphic_icon_fallback_codes_are_ascii() {
+        let icons = [
+            IconGlyph::Collapse,
+            IconGlyph::Overview,
+            IconGlyph::Provider,
+            IconGlyph::Model,
+            IconGlyph::Routing,
+            IconGlyph::Key,
+            IconGlyph::Testing,
+            IconGlyph::Settings,
+            IconGlyph::Language,
+            IconGlyph::Add,
+            IconGlyph::Refresh,
+            IconGlyph::Edit,
+            IconGlyph::Delete,
+            IconGlyph::Test,
+            IconGlyph::Sync,
+            IconGlyph::Toggle,
+            IconGlyph::Connection,
+            IconGlyph::Protocol,
+            IconGlyph::Load,
+            IconGlyph::Send,
+            IconGlyph::Image,
+            IconGlyph::Clear,
+            IconGlyph::Remove,
+        ];
+        assert!(icons.into_iter().all(|icon| icon_glyph(icon).is_ascii()));
     }
 
     #[test]
