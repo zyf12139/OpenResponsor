@@ -101,6 +101,43 @@
     return parts.length ? parts.join(" · ") : "No routing constraints";
   }
 
+  function readRouteTargetConditions(form) {
+    const user = String(form.elements.condition_user?.value || "").trim();
+    return {
+      user: user || null,
+      max_tokens_min: optionalNumber(form.elements.condition_max_tokens_min?.value, true),
+      max_tokens_max: optionalNumber(form.elements.condition_max_tokens_max?.value, true),
+      temperature_min: optionalNumber(form.elements.condition_temperature_min?.value),
+      temperature_max: optionalNumber(form.elements.condition_temperature_max?.value),
+      top_p_min: optionalNumber(form.elements.condition_top_p_min?.value),
+      top_p_max: optionalNumber(form.elements.condition_top_p_max?.value),
+      context_window_min: optionalNumber(form.elements.condition_context_window_min?.value, true),
+      context_window_max: optionalNumber(form.elements.condition_context_window_max?.value, true),
+    };
+  }
+
+  function routeTargetConditionsSummary(conditions = {}) {
+    const parts = [];
+    if (conditions.user) parts.push(`user ${conditions.user}`);
+    if (conditions.max_tokens_min !== null && conditions.max_tokens_min !== undefined
+      || conditions.max_tokens_max !== null && conditions.max_tokens_max !== undefined) {
+      parts.push(`max tokens ${conditions.max_tokens_min ?? 1}..${conditions.max_tokens_max ?? "∞"}`);
+    }
+    if (conditions.temperature_min !== null && conditions.temperature_min !== undefined
+      || conditions.temperature_max !== null && conditions.temperature_max !== undefined) {
+      parts.push(`temp ${conditions.temperature_min ?? 0}..${conditions.temperature_max ?? 2}`);
+    }
+    if (conditions.top_p_min !== null && conditions.top_p_min !== undefined
+      || conditions.top_p_max !== null && conditions.top_p_max !== undefined) {
+      parts.push(`top-p ${conditions.top_p_min ?? 0}..${conditions.top_p_max ?? 1}`);
+    }
+    if (conditions.context_window_min !== null && conditions.context_window_min !== undefined
+      || conditions.context_window_max !== null && conditions.context_window_max !== undefined) {
+      parts.push(`context ${conditions.context_window_min ?? 1}..${conditions.context_window_max ?? "∞"}`);
+    }
+    return parts.length ? parts.join(" · ") : "No dynamic conditions";
+  }
+
   function readParameterPolicy(form) {
     return {
       max_tokens: optionalNumber(form.elements.max_tokens?.value, true),
@@ -332,7 +369,7 @@
         <td><strong>${escapeHtml(model.display_name || model.id)}</strong><div class="muted">${escapeHtml(model.description || model.id)}</div><small class="muted">${escapeHtml(routingConstraintsSummary(model.constraints))}</small><small class="muted">${escapeHtml(parameterPolicySummary(model.parameter_policy))}</small></td>
         <td>${escapeHtml(model.strategy)}</td>
         <td><span class="badge ${model.enabled ? "success" : "danger"}">${model.enabled ? "Enabled" : "Disabled"}</span></td>
-        <td><div class="target-list">${(model.targets || []).length ? model.targets.map((target) => `<div class="target"><span><code>${escapeHtml(target.model_id)}</code><small>priority ${escapeHtml(target.priority)} · weight ${escapeHtml(target.weight)}</small><small>${escapeHtml(routingConstraintsSummary(target.constraints))}</small></span><span class="target-actions"><button class="inline-button neutral" type="button" data-target-action="edit" data-virtual-name="${escapeHtml(model.id)}" data-target-id="${escapeHtml(target.id)}">Edit</button><button class="inline-button" type="button" data-target-action="delete" data-virtual-name="${escapeHtml(model.id)}" data-model-id="${escapeHtml(target.model_id)}">Delete</button></span></div>`).join("") : '<span class="muted">No route targets.</span>'}</div></td>
+        <td><div class="target-list">${(model.targets || []).length ? model.targets.map((target) => `<div class="target"><span><code>${escapeHtml(target.model_id)}</code><small>priority ${escapeHtml(target.priority)} · weight ${escapeHtml(target.weight)}</small><small>${escapeHtml(routingConstraintsSummary(target.constraints))}</small><small>${escapeHtml(routeTargetConditionsSummary(target.conditions))}</small></span><span class="target-actions"><button class="inline-button neutral" type="button" data-target-action="edit" data-virtual-name="${escapeHtml(model.id)}" data-target-id="${escapeHtml(target.id)}">Edit</button><button class="inline-button" type="button" data-target-action="delete" data-virtual-name="${escapeHtml(model.id)}" data-model-id="${escapeHtml(target.model_id)}">Delete</button></span></div>`).join("") : '<span class="muted">No route targets.</span>'}</div></td>
         <td><div class="action-list">
           <button class="inline-button neutral" type="button" data-virtual-action="edit" data-virtual-name="${escapeHtml(model.id)}">Edit</button>
           <button class="inline-button neutral" type="button" data-virtual-action="add-target" data-virtual-name="${escapeHtml(model.id)}">Add target</button>
@@ -1773,13 +1810,14 @@
     const options = state.models.map((item) => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.id)}</option>`).join("");
     openModal(
       `Add route target to ${model.id}`,
-      `<div class="modal-grid"><label class="wide"><span>Canonical model</span><select name="model" required>${options || '<option value="">No models available</option>'}</select></label><label><span>Priority</span><input name="priority" type="number" value="1" /></label><label><span>Weight</span><input name="weight" type="number" min="1" value="1" /></label><label><span>Minimum context window</span><input name="min_context_window" type="number" min="1" /></label><label><span>Provider allow list</span><input name="provider_allow" placeholder="openai-main" /></label><label><span>Provider deny list</span><input name="provider_deny" placeholder="legacy" /></label></div>`,
+      `<div class="modal-grid"><label class="wide"><span>Canonical model</span><select name="model" required>${options || '<option value="">No models available</option>'}</select></label><label><span>Priority</span><input name="priority" type="number" value="1" /></label><label><span>Weight</span><input name="weight" type="number" min="1" value="1" /></label><label><span>Minimum context window</span><input name="min_context_window" type="number" min="1" /></label><label><span>Provider allow list</span><input name="provider_allow" placeholder="openai-main" /></label><label><span>Provider deny list</span><input name="provider_deny" placeholder="legacy" /></label><label class="wide"><span>Exact request user</span><input name="condition_user" placeholder="optional user value" /></label><label><span>Condition max tokens min</span><input name="condition_max_tokens_min" type="number" min="1" /></label><label><span>Condition max tokens max</span><input name="condition_max_tokens_max" type="number" min="1" /></label><label><span>Condition temperature min</span><input name="condition_temperature_min" type="number" min="0" max="2" step="0.01" /></label><label><span>Condition temperature max</span><input name="condition_temperature_max" type="number" min="0" max="2" step="0.01" /></label><label><span>Condition top-p min</span><input name="condition_top_p_min" type="number" min="0" max="1" step="0.01" /></label><label><span>Condition top-p max</span><input name="condition_top_p_max" type="number" min="0" max="1" step="0.01" /></label><label><span>Condition context min</span><input name="condition_context_window_min" type="number" min="1" /></label><label><span>Condition context max</span><input name="condition_context_window_max" type="number" min="1" /></label></div>`,
       async (form) => {
         const body = {
           model: form.elements.model.value,
           priority: optionalNumber(form.elements.priority.value, true) ?? 1,
           weight: optionalNumber(form.elements.weight.value, true) ?? 1,
           constraints: readRoutingConstraints(form),
+          conditions: readRouteTargetConditions(form),
         };
         await api(`/api/v1/virtual-models/${encodeURIComponent(model.id)}/targets`, { method: "POST", body: JSON.stringify(body) });
         closeModal();
@@ -1792,15 +1830,17 @@
 
   function openTargetEditModal(model, target) {
     const constraints = target.constraints || {};
+    const conditions = target.conditions || {};
     openModal(
       `Edit route target ${target.model_id}`,
-      `<div class="modal-grid"><label><span>Priority</span><input name="priority" type="number" value="${escapeHtml(target.priority)}" /></label><label><span>Weight</span><input name="weight" type="number" min="1" value="${escapeHtml(target.weight)}" /></label><label><span>Status</span><select name="enabled"><option value="true" ${target.enabled ? "selected" : ""}>Enabled</option><option value="false" ${!target.enabled ? "selected" : ""}>Disabled</option></select></label><label><span>Minimum context window</span><input name="min_context_window" type="number" min="1" value="${escapeHtml(constraints.min_context_window || "")}" /></label><label><span>Provider allow list</span><input name="provider_allow" value="${escapeHtml((constraints.provider_allow || []).join(", "))}" /></label><label><span>Provider deny list</span><input name="provider_deny" value="${escapeHtml((constraints.provider_deny || []).join(", "))}" /></label></div>`,
+      `<div class="modal-grid"><label><span>Priority</span><input name="priority" type="number" value="${escapeHtml(target.priority)}" /></label><label><span>Weight</span><input name="weight" type="number" min="1" value="${escapeHtml(target.weight)}" /></label><label><span>Status</span><select name="enabled"><option value="true" ${target.enabled ? "selected" : ""}>Enabled</option><option value="false" ${!target.enabled ? "selected" : ""}>Disabled</option></select></label><label><span>Minimum context window</span><input name="min_context_window" type="number" min="1" value="${escapeHtml(constraints.min_context_window || "")}" /></label><label><span>Provider allow list</span><input name="provider_allow" value="${escapeHtml((constraints.provider_allow || []).join(", "))}" /></label><label><span>Provider deny list</span><input name="provider_deny" value="${escapeHtml((constraints.provider_deny || []).join(", "))}" /></label><label class="wide"><span>Exact request user</span><input name="condition_user" value="${escapeHtml(conditions.user || "")}" /></label><label><span>Condition max tokens min</span><input name="condition_max_tokens_min" type="number" min="1" value="${escapeHtml(conditions.max_tokens_min ?? "")}" /></label><label><span>Condition max tokens max</span><input name="condition_max_tokens_max" type="number" min="1" value="${escapeHtml(conditions.max_tokens_max ?? "")}" /></label><label><span>Condition temperature min</span><input name="condition_temperature_min" type="number" min="0" max="2" step="0.01" value="${escapeHtml(conditions.temperature_min ?? "")}" /></label><label><span>Condition temperature max</span><input name="condition_temperature_max" type="number" min="0" max="2" step="0.01" value="${escapeHtml(conditions.temperature_max ?? "")}" /></label><label><span>Condition top-p min</span><input name="condition_top_p_min" type="number" min="0" max="1" step="0.01" value="${escapeHtml(conditions.top_p_min ?? "")}" /></label><label><span>Condition top-p max</span><input name="condition_top_p_max" type="number" min="0" max="1" step="0.01" value="${escapeHtml(conditions.top_p_max ?? "")}" /></label><label><span>Condition context min</span><input name="condition_context_window_min" type="number" min="1" value="${escapeHtml(conditions.context_window_min ?? "")}" /></label><label><span>Condition context max</span><input name="condition_context_window_max" type="number" min="1" value="${escapeHtml(conditions.context_window_max ?? "")}" /></label></div>`,
       async (form) => {
         const body = {
           priority: optionalNumber(form.elements.priority.value, true) ?? 1,
           weight: optionalNumber(form.elements.weight.value, true) ?? 1,
           enabled: form.elements.enabled.value === "true",
           constraints: readRoutingConstraints(form),
+          conditions: readRouteTargetConditions(form),
         };
         await api(`/api/v1/route-targets/${encodeURIComponent(target.id)}`, { method: "PATCH", body: JSON.stringify(body) });
         closeModal();

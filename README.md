@@ -355,6 +355,7 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 - 能力过滤：请求要求流式/工具调用/视觉时，不具备对应能力的目标会被跳过；没有候选则返回 `capability_not_supported`。
 - 路由约束：虚拟模型和单个目标都可以设置 `min_context_window`、`provider_allow`、`provider_deny`。候选会先按这些约束过滤，再执行优先级、权重、轮询和熔断排序；`provider_deny` 优先拒绝目标，全部不满足时返回 `routing_constraints_no_match`。旧数据库中没有约束的对象保持原有行为。
 - 管理 UI 的 Virtual models 页面提供这些字段的创建、编辑和显示；Admin API、CLI `--json` 输出以及控制面 `export`/`import` 都保留同样的约束对象。
+- 路由目标还支持受限动态条件：`user` 精确匹配请求顶层 `user` 字符串，`max_tokens_min/max`、`temperature_min/max`、`top_p_min/max` 匹配请求参数范围，`context_window_min/max` 匹配候选模型上下文窗口。条件只允许这些白名单字段，拒绝未知 JSON 字段、脚本和表达式；配置范围必须有效。条件在 API Key 白名单、能力和静态路由约束之后、priority/weight/round-robin 与熔断排序之前执行。条件字段缺失时目标不匹配；类型、范围或冲突参数会返回 `invalid_route_condition_input`，全部目标不匹配时返回 `dynamic_route_conditions_no_match`，不会静默选择或绕过 failover/circuit-breaker。条件随 Admin API、CLI、UI 及控制面导出/导入持久化。
 - 参数策略：虚拟模型和客户端 API Key 可设置 `max_tokens`、`temperature_min`/`temperature_max`、`top_p_min`/`top_p_max`。请求中的 `max_tokens`、`max_completion_tokens`、`max_output_tokens`、`temperature` 和 `top_p` 超出策略时会在路由前返回 `parameter_policy_violation`，不会静默改写请求；空策略保持旧行为。策略也会随控制面导出/导入并在 UI 中显示。
 
 ## CLI 参考
@@ -380,10 +381,10 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 | `virtual-model add --name [--display-name] [--description] [--strategy failover\|weighted\|round_robin] [--min-context-window] [--provider-allow a,b] [--provider-deny a,b] [--max-tokens] [--temperature-min/max] [--top-p-min/max]` | 创建虚拟模型、路由约束和参数策略 |
 | `virtual-model update <name> [--display-name] [--description] [--strategy] [--enabled] [--min-context-window] [--provider-allow a,b] [--provider-deny a,b] [--max-tokens] [--temperature-min/max] [--top-p-min/max]` | 更新虚拟模型、路由约束和参数策略 |
 | `virtual-model list` / `virtual-model remove <name>` | 列出 / 删除虚拟模型（级联目标） |
-| `virtual-model target-add --virtual <name> --model <canonical> [--priority] [--weight] [--min-context-window] [--provider-allow a,b] [--provider-deny a,b]` | 添加路由目标与约束 |
+| `virtual-model target-add --virtual <name> --model <canonical> [--priority] [--weight] [--min-context-window] [--provider-allow a,b] [--provider-deny a,b] [--match-user] [--max-tokens-min/max] [--temperature-min/max] [--top-p-min/max] [--context-window-min/max]` | 添加路由目标、静态约束和受限动态条件 |
 | `virtual-model targets --virtual <name>` | 查看目标列表（含 target id） |
 | `virtual-model target-remove --virtual <name> --model <canonical>` | 移除路由目标 |
-| `virtual-model target-update --id <target-id> [--priority] [--weight] [--enabled] [--min-context-window] [--provider-allow a,b] [--provider-deny a,b]` | 更新目标优先级/权重/启用状态与约束 |
+| `virtual-model target-update --id <target-id> [--priority] [--weight] [--enabled] [--min-context-window] [--provider-allow a,b] [--provider-deny a,b] [--match-user] [--max-tokens-min/max] [--temperature-min/max] [--top-p-min/max] [--context-window-min/max] [--clear-conditions]` | 更新目标优先级/权重/启用状态、约束和受限动态条件；传条件参数会替换整组条件 |
 | `key create --name [--allowed-models a,b] [--rpm-limit] [--tpm-limit] [--concurrency-limit] [--daily-budget] [--monthly-budget] [--expires-at] [--scopes] [--max-tokens] [--temperature-min/max] [--top-p-min/max]` | 创建客户端 API Key（明文只显示一次；预算单位为货币单位，默认按 USD 展示） |
 | `key list` / `key update <id>` / `key revoke <id-or-prefix>` | 列出 / 更新 / 吊销 API Key；`key update` 支持 `none` 清除数值限额和参数策略边界 |
 | `usage summary` / `usage breakdown` | 汇总或按模型、API Key 分组显示请求数、Token 与成本 |
@@ -648,7 +649,7 @@ enabled = true
 
 - 自动执行器、审批策略编排和无需显式触发的自动续接（当前 continuation 必须由客户端调用 endpoint 或由受信任工作流显式调度）
 - 更完整的 Azure 专属能力发现与 Azure 云端控制平面资源管理；当前 deployment 管理只修改本地配置和数据库
-- 更复杂的路由条件（按请求参数、用户或请求上下文动态选择目标）
+- 更复杂的路由条件（任意 JSONPath、脚本表达式、外部策略服务或基于未列白名单字段的动态选择）
 
 设计细节与里程碑计划见会话规划文件 `plan.md`（不在仓库中）。
 

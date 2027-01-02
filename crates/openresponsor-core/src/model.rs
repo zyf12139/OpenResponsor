@@ -296,6 +296,91 @@ impl RoutingConstraints {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RouteTargetConditions {
+    pub user: Option<String>,
+    pub max_tokens_min: Option<u32>,
+    pub max_tokens_max: Option<u32>,
+    pub temperature_min: Option<f64>,
+    pub temperature_max: Option<f64>,
+    pub top_p_min: Option<f64>,
+    pub top_p_max: Option<f64>,
+    pub context_window_min: Option<u32>,
+    pub context_window_max: Option<u32>,
+}
+
+impl RouteTargetConditions {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(user) = &self.user {
+            if user.trim().is_empty() {
+                return Err("route target user condition must not be empty".to_string());
+            }
+            if user.len() > 256 {
+                return Err("route target user condition must be at most 256 bytes".to_string());
+            }
+        }
+        validate_integer_range("max_tokens", self.max_tokens_min, self.max_tokens_max)?;
+        validate_integer_range(
+            "context_window",
+            self.context_window_min,
+            self.context_window_max,
+        )?;
+        validate_parameter_range(
+            "temperature",
+            self.temperature_min,
+            self.temperature_max,
+            0.0,
+            2.0,
+        )?;
+        validate_parameter_range("top_p", self.top_p_min, self.top_p_max, 0.0, 1.0)?;
+        Ok(())
+    }
+
+    pub fn uses_user(&self) -> bool {
+        self.user.is_some()
+    }
+
+    pub fn uses_max_tokens(&self) -> bool {
+        self.max_tokens_min.is_some() || self.max_tokens_max.is_some()
+    }
+
+    pub fn uses_temperature(&self) -> bool {
+        self.temperature_min.is_some() || self.temperature_max.is_some()
+    }
+
+    pub fn uses_top_p(&self) -> bool {
+        self.top_p_min.is_some() || self.top_p_max.is_some()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.uses_user()
+            && !self.uses_max_tokens()
+            && !self.uses_temperature()
+            && !self.uses_top_p()
+            && self.context_window_min.is_none()
+            && self.context_window_max.is_none()
+    }
+}
+
+fn validate_integer_range<T: Copy + PartialOrd + Default>(
+    name: &str,
+    minimum: Option<T>,
+    maximum: Option<T>,
+) -> Result<(), String> {
+    for value in [minimum, maximum].into_iter().flatten() {
+        if value == T::default() {
+            return Err(format!("{name} bounds must be greater than 0"));
+        }
+    }
+    if let (Some(minimum), Some(maximum)) = (minimum, maximum) {
+        if minimum > maximum {
+            return Err(format!("{name}_min must not exceed {name}_max"));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ParameterPolicy {
     pub max_tokens: Option<u32>,
@@ -374,6 +459,8 @@ pub struct RouteTarget {
     pub enabled: bool,
     #[serde(default)]
     pub constraints: RoutingConstraints,
+    #[serde(default)]
+    pub conditions: RouteTargetConditions,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -713,7 +800,7 @@ pub struct AuditLog {
 
 #[cfg(test)]
 mod tests {
-    use super::{ParameterPolicy, RoutingConstraints};
+    use super::{ParameterPolicy, RouteTargetConditions, RoutingConstraints};
 
     #[test]
     fn routing_constraints_validate_provider_names() {
@@ -743,6 +830,45 @@ mod tests {
         assert_eq!(constraints.min_context_window, None);
         assert_eq!(constraints.provider_allow, None);
         assert!(constraints.provider_deny.is_empty());
+    }
+
+    #[test]
+    fn route_target_conditions_validate_bounds_and_reject_unknown_fields() {
+        assert!(RouteTargetConditions::default().validate().is_ok());
+        assert!(RouteTargetConditions {
+            user: Some("tenant".to_string()),
+            max_tokens_min: Some(8),
+            max_tokens_max: Some(32),
+            temperature_min: Some(0.2),
+            temperature_max: Some(0.8),
+            top_p_min: Some(0.1),
+            top_p_max: Some(0.9),
+            context_window_min: Some(4_096),
+            context_window_max: Some(32_768),
+        }
+        .validate()
+        .is_ok());
+        assert!(RouteTargetConditions {
+            max_tokens_min: Some(32),
+            max_tokens_max: Some(8),
+            ..RouteTargetConditions::default()
+        }
+        .validate()
+        .is_err());
+        assert!(RouteTargetConditions {
+            context_window_min: Some(32_768),
+            context_window_max: Some(4_096),
+            ..RouteTargetConditions::default()
+        }
+        .validate()
+        .is_err());
+        assert!(
+            serde_json::from_value::<RouteTargetConditions>(serde_json::json!({
+                "user": "tenant",
+                "expression": "true"
+            }))
+            .is_err()
+        );
     }
 
     #[test]

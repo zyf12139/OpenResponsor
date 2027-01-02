@@ -5,8 +5,8 @@ use openresponsor_config::BootstrapConfig;
 use openresponsor_core::{
     new_id, now, ApiKey, AuditLog, AuthType, Budget, Capabilities, ContinuationJob,
     ContinuationStatus, Credential, Model, ModelSource, ParameterPolicy, Pricing, Provider,
-    ProviderKind, ProviderSettings, RequestLog, RouteTarget, RoutingConstraints, RoutingStrategy,
-    ToolRun, ToolRunStatus, UsageRecord, VirtualModel,
+    ProviderKind, ProviderSettings, RequestLog, RouteTarget, RouteTargetConditions,
+    RoutingConstraints, RoutingStrategy, ToolRun, ToolRunStatus, UsageRecord, VirtualModel,
 };
 use openresponsor_gateway::{serve, GatewayState};
 use openresponsor_secrets::{generate_api_key, hash_secret, Vault};
@@ -405,6 +405,7 @@ impl Harness {
                 weight: *weight,
                 enabled: true,
                 constraints: RoutingConstraints::default(),
+                conditions: RouteTargetConditions::default(),
                 created_at: ts,
                 updated_at: ts,
             };
@@ -3057,6 +3058,7 @@ async fn routing_constraints_filter_targets_before_ordering() {
                 min_context_window: Some(12_000),
                 ..RoutingConstraints::default()
             },
+            &RouteTargetConditions::default(),
         )
         .await
         .expect("update target constraints");
@@ -3099,6 +3101,185 @@ async fn routing_constraints_filter_targets_before_ordering() {
     let body: Value = response.json().await.expect("constraint error");
     assert_eq!(body["error"]["code"], "routing_constraints_no_match");
     assert!(harness.mock.requests().is_empty());
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn dynamic_route_conditions_filter_before_failover_and_reject_invalid_inputs() {
+    let harness = Harness::start().await;
+    let (provider, _) = harness.seed_openai_provider(&["sk-good"], None).await;
+    let primary = harness.add_model(&provider, "tenant-a-model", None).await;
+    let secondary = harness.add_model(&provider, "tenant-b-model", None).await;
+    let mut primary = primary;
+    primary.context_window = Some(16_384);
+    harness
+        .store
+        .update_model(&primary)
+        .await
+        .expect("primary model");
+    let mut secondary = secondary;
+    secondary.context_window = Some(48_000);
+    harness
+        .store
+        .update_model(&secondary)
+        .await
+        .expect("secondary model");
+    harness
+        .add_virtual(
+            "tenant-route",
+            RoutingStrategy::Failover,
+            &[("mock/tenant-a-model", 1, 1), ("mock/tenant-b-model", 2, 1)],
+        )
+        .await;
+    let targets = harness
+        .store
+        .list_route_targets("tenant-route")
+        .await
+        .expect("targets");
+    let primary_target = targets
+        .iter()
+        .find(|target| target.model_id == primary.id)
+        .expect("primary target");
+    let secondary_target = targets
+        .iter()
+        .find(|target| target.model_id == secondary.id)
+        .expect("secondary target");
+    harness
+        .store
+        .update_route_target(
+            &primary_target.id,
+            primary_target.priority,
+            primary_target.weight,
+            true,
+            &primary_target.constraints,
+            &RouteTargetConditions {
+                user: Some("tenant-a".to_string()),
+                max_tokens_min: Some(8),
+                max_tokens_max: Some(32),
+                temperature_min: Some(0.2),
+                temperature_max: Some(0.8),
+                top_p_min: Some(0.3),
+                top_p_max: Some(0.7),
+                context_window_min: Some(12_000),
+                context_window_max: Some(20_000),
+            },
+        )
+        .await
+        .expect("configure primary conditions");
+    harness
+        .store
+        .update_route_target(
+            &secondary_target.id,
+            secondary_target.priority,
+            secondary_target.weight,
+            true,
+            &secondary_target.constraints,
+            &RouteTargetConditions {
+                user: Some("tenant-b".to_string()),
+                context_window_min: Some(32_000),
+                context_window_max: Some(64_000),
+                ..RouteTargetConditions::default()
+            },
+        )
+        .await
+        .expect("configure secondary conditions");
+    let (key, _) = harness.create_key(None).await;
+    let client = harness.client();
+
+    let response = post_chat(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": "tenant-route",
+            "user": "tenant-a",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 8,
+            "temperature": 0.2,
+            "top_p": 0.7
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(header_value(&response, "x-openresponsor-model"), primary.id);
+
+    harness.mock.clear_requests();
+    let response = post_chat(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": "tenant-route",
+            "user": "tenant-b",
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        header_value(&response, "x-openresponsor-model"),
+        secondary.id
+    );
+
+    for (body, expected_code) in [
+        (
+            json!({
+                "model": "tenant-route",
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            "dynamic_route_conditions_no_match",
+        ),
+        (
+            json!({
+                "model": "tenant-route",
+                "user": 7,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            "invalid_route_condition_input",
+        ),
+        (
+            json!({
+                "model": "tenant-route",
+                "user": "tenant-a",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": "8",
+                "temperature": 0.5,
+                "top_p": 0.5
+            }),
+            "invalid_route_condition_input",
+        ),
+    ] {
+        let response = post_chat(&client, &harness.base_url, &key, &body).await;
+        assert_eq!(response.status(), 400);
+        let error: Value = response.json().await.expect("condition error");
+        assert_eq!(error["error"]["code"], expected_code);
+    }
+
+    harness.mock.force_error_for_model(
+        "tenant-a-model",
+        500,
+        json!({"error": {"message": "primary unavailable"}}),
+    );
+    harness.mock.clear_requests();
+    let response = post_chat(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": "tenant-route",
+            "user": "tenant-a",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 16,
+            "temperature": 0.5,
+            "top_p": 0.5
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 502);
+    let requests = harness.mock.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["model"], "tenant-a-model");
 
     harness.shutdown().await;
 }
@@ -4914,6 +5095,13 @@ async fn admin_management_actions_cover_provider_model_routing_and_keys() {
             "constraints": {
                 "min_context_window": 4096,
                 "provider_allow": ["managed-mock"]
+            },
+            "conditions": {
+                "user": "operator-a",
+                "max_tokens_min": 16,
+                "temperature_max": 0.8,
+                "context_window_min": 2048,
+                "context_window_max": 8192
             }
         }))
         .send()
@@ -4923,6 +5111,8 @@ async fn admin_management_actions_cover_provider_model_routing_and_keys() {
     let target: Value = response.json().await.expect("route target response");
     let target_id = target["id"].as_str().expect("route target id");
     assert_eq!(target["constraints"]["min_context_window"], 4096);
+    assert_eq!(target["conditions"]["user"], "operator-a");
+    assert_eq!(target["conditions"]["context_window_max"], 8192);
 
     let response = client
         .patch(format!(
@@ -4937,6 +5127,11 @@ async fn admin_management_actions_cover_provider_model_routing_and_keys() {
             "constraints": {
                 "min_context_window": 16384,
                 "provider_deny": ["legacy-provider"]
+            },
+            "conditions": {
+                "user": "operator-b",
+                "max_tokens_max": 256,
+                "top_p_min": 0.2
             }
         }))
         .send()
@@ -4949,6 +5144,24 @@ async fn admin_management_actions_cover_provider_model_routing_and_keys() {
     assert_eq!(target["enabled"], false);
     assert_eq!(target["constraints"]["min_context_window"], 16384);
     assert_eq!(target["constraints"]["provider_deny"][0], "legacy-provider");
+    assert_eq!(target["conditions"]["user"], "operator-b");
+    assert_eq!(target["conditions"]["max_tokens_max"], 256);
+
+    let response = client
+        .patch(format!(
+            "{}/api/v1/route-targets/{}",
+            harness.base_url, target_id
+        ))
+        .header("x-admin-token", admin)
+        .json(&json!({
+            "conditions": {
+                "script": "return true"
+            }
+        }))
+        .send()
+        .await
+        .expect("reject unsupported route condition");
+    assert_eq!(response.status(), 400);
 
     let response = client
         .get(format!("{}/api/v1/export", harness.base_url))
@@ -4965,6 +5178,10 @@ async fn admin_management_actions_cover_provider_model_routing_and_keys() {
     assert_eq!(
         bundle["route_targets"][0]["constraints"]["min_context_window"],
         16384
+    );
+    assert_eq!(
+        bundle["route_targets"][0]["conditions"]["user"],
+        "operator-b"
     );
     assert_eq!(
         bundle["virtual_models"][0]["parameter_policy"]["max_tokens"],

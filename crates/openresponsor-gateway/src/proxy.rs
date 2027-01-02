@@ -10,8 +10,8 @@ use chrono::{DateTime, Datelike, TimeZone, Utc};
 use openresponsor_core::{
     json_exceeds_nesting_depth, new_id, now, AuditLog, AuthType, ContinuationJob,
     ContinuationStatus, Credential, ErrorClass, Model, ParameterPolicy, Provider, RequestLog,
-    RouteTarget, RoutingConstraints, TokenUsage, ToolRun, ToolRunStatus, UsageRecord,
-    MAX_JSON_NESTING_DEPTH,
+    RouteTarget, RouteTargetConditions, RoutingConstraints, TokenUsage, ToolRun, ToolRunStatus,
+    UsageRecord, MAX_JSON_NESTING_DEPTH,
 };
 use openresponsor_protocol::{
     anthropic, audio, convert, embeddings, images, openai, speech, AnthropicPassthroughTracker,
@@ -1411,6 +1411,227 @@ fn route_constraint_violation(
     None
 }
 
+#[derive(Debug, Clone, Default)]
+struct RouteConditionContext {
+    user: Option<String>,
+    max_tokens: Option<u32>,
+    temperature: Option<f64>,
+    top_p: Option<f64>,
+}
+
+fn route_condition_input_failure(
+    protocol: IngressProtocol,
+    message: impl AsRef<str>,
+) -> ApiFailure {
+    ApiFailure::custom(
+        protocol,
+        400,
+        "invalid_request_error",
+        "invalid_route_condition_input",
+        message,
+    )
+}
+
+fn parse_route_condition_context(
+    protocol: IngressProtocol,
+    raw: &Value,
+    targets: &[(RouteTarget, Model, Provider)],
+) -> Result<RouteConditionContext, ApiFailure> {
+    let uses_user = targets
+        .iter()
+        .any(|(target, _, _)| target.conditions.uses_user());
+    let uses_max_tokens = targets
+        .iter()
+        .any(|(target, _, _)| target.conditions.uses_max_tokens());
+    let uses_temperature = targets
+        .iter()
+        .any(|(target, _, _)| target.conditions.uses_temperature());
+    let uses_top_p = targets
+        .iter()
+        .any(|(target, _, _)| target.conditions.uses_top_p());
+
+    let user = if uses_user {
+        match raw.get("user") {
+            None => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .ok_or_else(|| {
+                        route_condition_input_failure(
+                            protocol,
+                            "Request field 'user' must be a string.",
+                        )
+                    })?
+                    .to_string(),
+            ),
+        }
+    } else {
+        None
+    };
+    if user.as_ref().is_some_and(|value| value.len() > 256) {
+        return Err(route_condition_input_failure(
+            protocol,
+            "Request field 'user' must be at most 256 bytes.",
+        ));
+    }
+
+    let max_tokens = if uses_max_tokens {
+        let fields = ["max_tokens", "max_completion_tokens", "max_output_tokens"];
+        let mut value = None;
+        for field in fields {
+            let Some(raw_value) = raw.get(field) else {
+                continue;
+            };
+            let parsed = raw_value.as_u64().ok_or_else(|| {
+                route_condition_input_failure(
+                    protocol,
+                    format!("Request field '{field}' must be a non-negative integer."),
+                )
+            })?;
+            let parsed = u32::try_from(parsed).map_err(|_| {
+                route_condition_input_failure(
+                    protocol,
+                    format!("Request field '{field}' is too large."),
+                )
+            })?;
+            if parsed == 0 {
+                return Err(route_condition_input_failure(
+                    protocol,
+                    format!("Request field '{field}' must be greater than 0."),
+                ));
+            }
+            if let Some(previous) = value {
+                if previous != parsed {
+                    return Err(route_condition_input_failure(
+                        protocol,
+                        "Request contains conflicting output token fields.",
+                    ));
+                }
+            } else {
+                value = Some(parsed);
+            }
+        }
+        value
+    } else {
+        None
+    };
+
+    let parse_number = |field: &str| -> Result<Option<f64>, ApiFailure> {
+        match raw.get(field) {
+            None => Ok(None),
+            Some(value) => {
+                let parsed = value.as_f64().ok_or_else(|| {
+                    route_condition_input_failure(
+                        protocol,
+                        format!("Request field '{field}' must be a finite number."),
+                    )
+                })?;
+                if !parsed.is_finite() {
+                    return Err(route_condition_input_failure(
+                        protocol,
+                        format!("Request field '{field}' must be a finite number."),
+                    ));
+                }
+                let (minimum, maximum) = if field == "temperature" {
+                    (0.0, 2.0)
+                } else {
+                    (0.0, 1.0)
+                };
+                if parsed < minimum || parsed > maximum {
+                    return Err(route_condition_input_failure(
+                        protocol,
+                        format!("Request field '{field}' must be between {minimum} and {maximum}."),
+                    ));
+                }
+                Ok(Some(parsed))
+            }
+        }
+    };
+
+    Ok(RouteConditionContext {
+        user,
+        max_tokens,
+        temperature: if uses_temperature {
+            parse_number("temperature")?
+        } else {
+            None
+        },
+        top_p: if uses_top_p {
+            parse_number("top_p")?
+        } else {
+            None
+        },
+    })
+}
+
+fn route_target_condition_violation(
+    conditions: &RouteTargetConditions,
+    context: &RouteConditionContext,
+    model: &Model,
+) -> Option<String> {
+    if let Some(expected) = &conditions.user {
+        if context.user.as_deref() != Some(expected.as_str()) {
+            return Some("request user does not match the route target condition".to_string());
+        }
+    }
+    if conditions.uses_max_tokens() {
+        let Some(value) = context.max_tokens else {
+            return Some("request max_tokens is missing".to_string());
+        };
+        if conditions
+            .max_tokens_min
+            .is_some_and(|minimum| value < minimum)
+        {
+            return Some("request max_tokens is below the route target minimum".to_string());
+        }
+        if conditions
+            .max_tokens_max
+            .is_some_and(|maximum| value > maximum)
+        {
+            return Some("request max_tokens exceeds the route target maximum".to_string());
+        }
+    }
+    if conditions.uses_temperature() {
+        let Some(value) = context.temperature else {
+            return Some("request temperature is missing".to_string());
+        };
+        if conditions
+            .temperature_min
+            .is_some_and(|minimum| value < minimum)
+        {
+            return Some("request temperature is below the route target minimum".to_string());
+        }
+        if conditions
+            .temperature_max
+            .is_some_and(|maximum| value > maximum)
+        {
+            return Some("request temperature exceeds the route target maximum".to_string());
+        }
+    }
+    if conditions.uses_top_p() {
+        let Some(value) = context.top_p else {
+            return Some("request top_p is missing".to_string());
+        };
+        if conditions.top_p_min.is_some_and(|minimum| value < minimum) {
+            return Some("request top_p is below the route target minimum".to_string());
+        }
+        if conditions.top_p_max.is_some_and(|maximum| value > maximum) {
+            return Some("request top_p exceeds the route target maximum".to_string());
+        }
+    }
+    if let Some(minimum) = conditions.context_window_min {
+        if model.context_window.unwrap_or(0) < minimum {
+            return Some("model context window is below the route target minimum".to_string());
+        }
+    }
+    if let Some(maximum) = conditions.context_window_max {
+        if model.context_window.unwrap_or(u32::MAX) > maximum {
+            return Some("model context window exceeds the route target maximum".to_string());
+        }
+    }
+    None
+}
+
 fn parameter_policy_violation(policy: &ParameterPolicy, raw: &Value) -> Option<String> {
     if let Some(maximum) = policy.max_tokens {
         for field in ["max_tokens", "max_completion_tokens", "max_output_tokens"] {
@@ -1615,9 +1836,28 @@ async fn resolve_candidates(
                 format!("No route target for virtual model '{requested}' satisfies its routing constraints."),
             ));
         }
+        let condition_context = parse_route_condition_context(protocol, raw, &constrained)?;
+        let condition_matched: Vec<_> = constrained
+            .into_iter()
+            .filter(|(target, model, _)| {
+                route_target_condition_violation(&target.conditions, &condition_context, model)
+                    .is_none()
+            })
+            .collect();
+        if condition_matched.is_empty() {
+            return Err(ApiFailure::custom(
+                protocol,
+                400,
+                "invalid_request_error",
+                "dynamic_route_conditions_no_match",
+                format!(
+                    "No route target for virtual model '{requested}' satisfies its dynamic routing conditions."
+                ),
+            ));
+        }
         let mut by_target: HashMap<String, (Model, Provider)> = HashMap::new();
         let mut routing_candidates = Vec::new();
-        for (target, model, provider) in constrained {
+        for (target, model, provider) in condition_matched {
             routing_candidates.push(RouteCandidate {
                 id: target.id.clone(),
                 priority: target.priority,

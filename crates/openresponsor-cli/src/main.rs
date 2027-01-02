@@ -10,7 +10,7 @@ use openresponsor_app::{
 use openresponsor_config::{LoadedConfig, LogFormat};
 use openresponsor_core::{
     ApiKey, AuditLog, AuthType, Budget, Model, ParameterPolicy, ProviderKind, RequestLog,
-    RouteTarget, RoutingConstraints, RoutingStrategy, ToolRunStatus,
+    RouteTarget, RouteTargetConditions, RoutingConstraints, RoutingStrategy, ToolRunStatus,
 };
 use openresponsor_store::{RequestLogFilter, UsageBreakdownRow};
 use serde::Serialize;
@@ -476,6 +476,24 @@ enum VirtualModelCommand {
         provider_allow: Vec<String>,
         #[arg(long, value_delimiter = ',')]
         provider_deny: Vec<String>,
+        #[arg(long)]
+        match_user: Option<String>,
+        #[arg(long)]
+        max_tokens_min: Option<u32>,
+        #[arg(long)]
+        max_tokens_max: Option<u32>,
+        #[arg(long)]
+        temperature_min: Option<f64>,
+        #[arg(long)]
+        temperature_max: Option<f64>,
+        #[arg(long)]
+        top_p_min: Option<f64>,
+        #[arg(long)]
+        top_p_max: Option<f64>,
+        #[arg(long)]
+        context_window_min: Option<u32>,
+        #[arg(long)]
+        context_window_max: Option<u32>,
     },
     /// List route targets of a virtual model
     Targets {
@@ -505,6 +523,26 @@ enum VirtualModelCommand {
         provider_allow: Option<Vec<String>>,
         #[arg(long, value_delimiter = ',')]
         provider_deny: Option<Vec<String>>,
+        #[arg(long)]
+        match_user: Option<String>,
+        #[arg(long)]
+        max_tokens_min: Option<u32>,
+        #[arg(long)]
+        max_tokens_max: Option<u32>,
+        #[arg(long)]
+        temperature_min: Option<f64>,
+        #[arg(long)]
+        temperature_max: Option<f64>,
+        #[arg(long)]
+        top_p_min: Option<f64>,
+        #[arg(long)]
+        top_p_max: Option<f64>,
+        #[arg(long)]
+        context_window_min: Option<u32>,
+        #[arg(long)]
+        context_window_max: Option<u32>,
+        #[arg(long)]
+        clear_conditions: bool,
     },
 }
 
@@ -1728,6 +1766,15 @@ async fn cmd_virtual_model(
             min_context_window,
             provider_allow,
             provider_deny,
+            match_user,
+            max_tokens_min,
+            max_tokens_max,
+            temperature_min,
+            temperature_max,
+            top_p_min,
+            top_p_max,
+            context_window_min,
+            context_window_max,
         } => {
             let target = app
                 .add_route_target(AddRouteTargetInput {
@@ -1739,6 +1786,17 @@ async fn cmd_virtual_model(
                         min_context_window,
                         provider_allow: (!provider_allow.is_empty()).then_some(provider_allow),
                         provider_deny,
+                    },
+                    conditions: RouteTargetConditions {
+                        user: match_user,
+                        max_tokens_min,
+                        max_tokens_max,
+                        temperature_min,
+                        temperature_max,
+                        top_p_min,
+                        top_p_max,
+                        context_window_min,
+                        context_window_max,
                     },
                 })
                 .await?;
@@ -1752,6 +1810,10 @@ async fn cmd_virtual_model(
                     target.id,
                     target.priority,
                     target.weight
+                );
+                println!(
+                    "Conditions: {}",
+                    format_route_target_conditions(&target.conditions)
                 );
             }
         }
@@ -1784,6 +1846,16 @@ async fn cmd_virtual_model(
             min_context_window,
             provider_allow,
             provider_deny,
+            match_user,
+            max_tokens_min,
+            max_tokens_max,
+            temperature_min,
+            temperature_max,
+            top_p_min,
+            top_p_max,
+            context_window_min,
+            context_window_max,
+            clear_conditions,
         } => {
             let constraints = (min_context_window.is_some()
                 || provider_allow.is_some()
@@ -1793,8 +1865,29 @@ async fn cmd_virtual_model(
                 provider_allow,
                 provider_deny: provider_deny.unwrap_or_default(),
             });
+            let conditions = (clear_conditions
+                || match_user.is_some()
+                || max_tokens_min.is_some()
+                || max_tokens_max.is_some()
+                || temperature_min.is_some()
+                || temperature_max.is_some()
+                || top_p_min.is_some()
+                || top_p_max.is_some()
+                || context_window_min.is_some()
+                || context_window_max.is_some())
+            .then_some(RouteTargetConditions {
+                user: match_user,
+                max_tokens_min,
+                max_tokens_max,
+                temperature_min,
+                temperature_max,
+                top_p_min,
+                top_p_max,
+                context_window_min,
+                context_window_max,
+            });
             let target = app
-                .update_route_target(&id, priority, weight, enabled, constraints)
+                .update_route_target(&id, priority, weight, enabled, constraints, conditions)
                 .await?;
             if json {
                 print_json(&target)?;
@@ -1806,6 +1899,10 @@ async fn cmd_virtual_model(
                 println!(
                     "Constraints: {}",
                     format_routing_constraints(&target.constraints)
+                );
+                println!(
+                    "Conditions: {}",
+                    format_route_target_conditions(&target.conditions)
                 );
             }
         }
@@ -2315,6 +2412,70 @@ fn format_routing_constraints(constraints: &RoutingConstraints) -> String {
     }
     if !constraints.provider_deny.is_empty() {
         parts.push(format!("deny={}", constraints.provider_deny.join(",")));
+    }
+    if parts.is_empty() {
+        "none".to_string()
+    } else {
+        parts.join("; ")
+    }
+}
+
+fn format_route_target_conditions(conditions: &RouteTargetConditions) -> String {
+    let mut parts = Vec::new();
+    if let Some(value) = &conditions.user {
+        parts.push(format!("user={value}"));
+    }
+    if conditions.max_tokens_min.is_some() || conditions.max_tokens_max.is_some() {
+        parts.push(format!(
+            "max_tokens={}..{}",
+            conditions
+                .max_tokens_min
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            conditions
+                .max_tokens_max
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "-".to_string())
+        ));
+    }
+    if conditions.temperature_min.is_some() || conditions.temperature_max.is_some() {
+        parts.push(format!(
+            "temperature={}..{}",
+            conditions
+                .temperature_min
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            conditions
+                .temperature_max
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "-".to_string())
+        ));
+    }
+    if conditions.top_p_min.is_some() || conditions.top_p_max.is_some() {
+        parts.push(format!(
+            "top_p={}..{}",
+            conditions
+                .top_p_min
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            conditions
+                .top_p_max
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "-".to_string())
+        ));
+    }
+    if conditions.context_window_min.is_some() || conditions.context_window_max.is_some() {
+        parts.push(format!(
+            "context_window={}..{}",
+            conditions
+                .context_window_min
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            conditions
+                .context_window_max
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "-".to_string())
+        ));
     }
     if parts.is_empty() {
         "none".to_string()

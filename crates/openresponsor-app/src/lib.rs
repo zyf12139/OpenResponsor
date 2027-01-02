@@ -7,8 +7,9 @@ use openresponsor_core::{
     find_model_preset, json_exceeds_nesting_depth, new_id, now, ApiKey, AuditLog, AuthType, Budget,
     Capabilities, Credential, MasterKeySource, Model, ModelPreset, ModelSource, ParameterPolicy,
     Pricing, Provider, ProviderKind, ProviderSettings, RegisteredTool, RequestLog, RouteTarget,
-    RoutingConstraints, RoutingStrategy, ToolRun, ToolRunStatus, UsageSummary, VirtualModel,
-    AZURE_DEFAULT_API_VERSION, MAX_JSON_NESTING_DEPTH, MODEL_CATALOG_VERSION,
+    RouteTargetConditions, RoutingConstraints, RoutingStrategy, ToolRun, ToolRunStatus,
+    UsageSummary, VirtualModel, AZURE_DEFAULT_API_VERSION, MAX_JSON_NESTING_DEPTH,
+    MODEL_CATALOG_VERSION,
 };
 use openresponsor_provider::{ProviderClient, ProviderError, UpstreamTimeouts};
 use openresponsor_secrets::{
@@ -1312,6 +1313,7 @@ impl App {
                     "weight": target.weight,
                     "enabled": target.enabled,
                     "constraints": target.constraints,
+                    "conditions": target.conditions,
                 })
             })
             .collect();
@@ -1707,6 +1709,7 @@ impl App {
                     priority,
                     weight: weight.max(1),
                     constraints,
+                    conditions: parse_policy_value::<RouteTargetConditions>(&entry, "conditions")?,
                 })
                 .await
             {
@@ -1983,6 +1986,10 @@ impl App {
             .constraints
             .validate()
             .map_err(AppError::InvalidInput)?;
+        input
+            .conditions
+            .validate()
+            .map_err(AppError::InvalidInput)?;
         let existing = self.store.list_route_targets(&virtual_model.id).await?;
         if existing.iter().any(|target| target.model_id == model.id) {
             return Err(AppError::AlreadyExists(format!(
@@ -1999,6 +2006,7 @@ impl App {
             weight: input.weight,
             enabled: true,
             constraints: input.constraints,
+            conditions: input.conditions,
             created_at: ts,
             updated_at: ts,
         };
@@ -2040,6 +2048,7 @@ impl App {
         weight: Option<u32>,
         enabled: Option<bool>,
         constraints: Option<RoutingConstraints>,
+        conditions: Option<RouteTargetConditions>,
     ) -> Result<RouteTarget, AppError> {
         let target = self
             .store
@@ -2056,8 +2065,17 @@ impl App {
         let enabled = enabled.unwrap_or(target.enabled);
         let constraints = constraints.unwrap_or(target.constraints);
         constraints.validate().map_err(AppError::InvalidInput)?;
+        let conditions = conditions.unwrap_or(target.conditions);
+        conditions.validate().map_err(AppError::InvalidInput)?;
         self.store
-            .update_route_target(&target.id, priority, weight, enabled, &constraints)
+            .update_route_target(
+                &target.id,
+                priority,
+                weight,
+                enabled,
+                &constraints,
+                &conditions,
+            )
             .await?;
         self.store
             .get_route_target(&target.id)
@@ -2305,6 +2323,7 @@ pub struct AddRouteTargetInput {
     pub priority: i32,
     pub weight: u32,
     pub constraints: RoutingConstraints,
+    pub conditions: RouteTargetConditions,
 }
 
 pub struct UpdateModelInput {
@@ -3126,6 +3145,7 @@ mod tests {
                 priority: 1,
                 weight: 1,
                 constraints: RoutingConstraints::default(),
+                conditions: RouteTargetConditions::default(),
             })
             .await
             .expect("primary target");
@@ -3136,6 +3156,7 @@ mod tests {
                 priority: 2,
                 weight: 2,
                 constraints: RoutingConstraints::default(),
+                conditions: RouteTargetConditions::default(),
             })
             .await
             .expect("secondary target");
@@ -3147,6 +3168,7 @@ mod tests {
                 priority: 1,
                 weight: 1,
                 constraints: RoutingConstraints::default(),
+                conditions: RouteTargetConditions::default(),
             })
             .await;
         assert!(matches!(duplicate_target, Err(AppError::AlreadyExists(_))));
@@ -3158,6 +3180,7 @@ mod tests {
                 priority: 1,
                 weight: 1,
                 constraints: RoutingConstraints::default(),
+                conditions: RouteTargetConditions::default(),
             })
             .await;
         assert!(matches!(missing_model, Err(AppError::NotFound(_))));
@@ -3169,6 +3192,7 @@ mod tests {
                 priority: 1,
                 weight: 0,
                 constraints: RoutingConstraints::default(),
+                conditions: RouteTargetConditions::default(),
             })
             .await;
         assert!(matches!(
@@ -3191,12 +3215,19 @@ mod tests {
                     provider_allow: Some(vec!["openai-main".to_string()]),
                     provider_deny: vec![],
                 }),
+                Some(RouteTargetConditions {
+                    user: Some("engineering".to_string()),
+                    max_tokens_min: Some(8),
+                    max_tokens_max: Some(128),
+                    ..RouteTargetConditions::default()
+                }),
             )
             .await
             .expect("update target");
         assert_eq!(updated.weight, 5);
         assert_eq!(updated.priority, 1);
         assert_eq!(updated.constraints.min_context_window, Some(16_384));
+        assert_eq!(updated.conditions.user.as_deref(), Some("engineering"));
 
         app.remove_route_target("coding", "openai-main/gpt-4.1")
             .await

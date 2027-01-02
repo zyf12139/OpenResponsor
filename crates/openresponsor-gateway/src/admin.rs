@@ -14,8 +14,8 @@ use openresponsor_app::{
 use openresponsor_core::{
     json_exceeds_nesting_depth, new_id, now, sanitize_credential_error, ApiKey, AuditLog, AuthType,
     Budget, ContinuationStatus, Credential, ErrorClass, ParameterPolicy, Provider, ProviderKind,
-    RegisteredTool, RoutingConstraints, RoutingStrategy, ToolRun, ToolRunStatus,
-    MAX_JSON_NESTING_DEPTH,
+    RegisteredTool, RouteTargetConditions, RoutingConstraints, RoutingStrategy, ToolRun,
+    ToolRunStatus, MAX_JSON_NESTING_DEPTH,
 };
 use openresponsor_provider::ProviderError;
 use openresponsor_secrets::{constant_time_eq, hash_secret};
@@ -212,6 +212,7 @@ fn route_target_view(target: &openresponsor_core::RouteTarget) -> Value {
         "weight": target.weight,
         "enabled": target.enabled,
         "constraints": target.constraints,
+        "conditions": target.conditions,
         "created_at": target.created_at,
         "updated_at": target.updated_at,
     })
@@ -227,6 +228,20 @@ fn parse_constraints(body: &Value) -> Result<Option<RoutingConstraints>, ApiFail
         .validate()
         .map_err(|err| bad_request(format!("Invalid 'constraints': {err}")))?;
     Ok(Some(constraints))
+}
+
+fn parse_route_target_conditions(
+    body: &Value,
+) -> Result<Option<RouteTargetConditions>, ApiFailure> {
+    let Some(value) = body.get("conditions").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let conditions: RouteTargetConditions = serde_json::from_value(value.clone())
+        .map_err(|err| bad_request(format!("Invalid 'conditions': {err}")))?;
+    conditions
+        .validate()
+        .map_err(|err| bad_request(format!("Invalid 'conditions': {err}")))?;
+    Ok(Some(conditions))
 }
 
 fn parse_parameter_policy(body: &Value) -> Result<Option<ParameterPolicy>, ApiFailure> {
@@ -2292,6 +2307,10 @@ pub(crate) async fn add_route_target(
         Ok(value) => value.unwrap_or_default(),
         Err(failure) => return failure.into_response(),
     };
+    let conditions = match parse_route_target_conditions(&payload) {
+        Ok(value) => value.unwrap_or_default(),
+        Err(failure) => return failure.into_response(),
+    };
     match app
         .add_route_target(AddRouteTargetInput {
             virtual_model,
@@ -2299,6 +2318,7 @@ pub(crate) async fn add_route_target(
             priority,
             weight,
             constraints,
+            conditions,
         })
         .await
     {
@@ -2379,8 +2399,12 @@ pub(crate) async fn update_route_target(
         Ok(value) => value,
         Err(failure) => return failure.into_response(),
     };
+    let conditions = match parse_route_target_conditions(&payload) {
+        Ok(value) => value,
+        Err(failure) => return failure.into_response(),
+    };
     match app
-        .update_route_target(&id, priority, weight, enabled, constraints)
+        .update_route_target(&id, priority, weight, enabled, constraints, conditions)
         .await
     {
         Ok(target) => {

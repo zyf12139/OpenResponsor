@@ -694,8 +694,8 @@ impl Store {
     pub async fn insert_route_target(&self, target: &RouteTarget) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO route_targets
-             (id, virtual_model_id, model_id, priority, weight, enabled, constraints_json, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             (id, virtual_model_id, model_id, priority, weight, enabled, constraints_json, conditions_json, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&target.id)
         .bind(&target.virtual_model_id)
@@ -704,6 +704,7 @@ impl Store {
         .bind(target.weight as i64)
         .bind(target.enabled)
         .bind(serde_json::to_string(&target.constraints)?)
+        .bind(serde_json::to_string(&target.conditions)?)
         .bind(target.created_at)
         .bind(target.updated_at)
         .execute(&self.pool)
@@ -716,7 +717,7 @@ impl Store {
         virtual_model_id: &str,
     ) -> Result<Vec<RouteTarget>, StoreError> {
         let rows = sqlx::query_as::<_, RouteTargetRow>(
-            "SELECT id, virtual_model_id, model_id, priority, weight, enabled, constraints_json, created_at, updated_at
+            "SELECT id, virtual_model_id, model_id, priority, weight, enabled, constraints_json, conditions_json, created_at, updated_at
              FROM route_targets WHERE virtual_model_id = ? ORDER BY priority ASC, created_at ASC, id ASC",
         )
         .bind(virtual_model_id)
@@ -727,7 +728,7 @@ impl Store {
 
     pub async fn list_all_route_targets(&self) -> Result<Vec<RouteTarget>, StoreError> {
         let rows = sqlx::query_as::<_, RouteTargetRow>(
-            "SELECT id, virtual_model_id, model_id, priority, weight, enabled, constraints_json, created_at, updated_at
+            "SELECT id, virtual_model_id, model_id, priority, weight, enabled, constraints_json, conditions_json, created_at, updated_at
              FROM route_targets ORDER BY virtual_model_id ASC, priority ASC, id ASC",
         )
         .fetch_all(&self.pool)
@@ -737,7 +738,7 @@ impl Store {
 
     pub async fn get_route_target(&self, id: &str) -> Result<Option<RouteTarget>, StoreError> {
         let row = sqlx::query_as::<_, RouteTargetRow>(
-            "SELECT id, virtual_model_id, model_id, priority, weight, enabled, constraints_json, created_at, updated_at
+            "SELECT id, virtual_model_id, model_id, priority, weight, enabled, constraints_json, conditions_json, created_at, updated_at
              FROM route_targets WHERE id = ?",
         )
         .bind(id)
@@ -790,14 +791,16 @@ impl Store {
         weight: u32,
         enabled: bool,
         constraints: &openresponsor_core::RoutingConstraints,
+        conditions: &openresponsor_core::RouteTargetConditions,
     ) -> Result<bool, StoreError> {
         let result = sqlx::query(
-            "UPDATE route_targets SET priority = ?, weight = ?, enabled = ?, constraints_json = ?, updated_at = ? WHERE id = ?",
+            "UPDATE route_targets SET priority = ?, weight = ?, enabled = ?, constraints_json = ?, conditions_json = ?, updated_at = ? WHERE id = ?",
         )
         .bind(priority)
         .bind(weight as i64)
         .bind(enabled)
         .bind(serde_json::to_string(constraints)?)
+        .bind(serde_json::to_string(conditions)?)
         .bind(now())
         .bind(id)
         .execute(&self.pool)
@@ -2207,6 +2210,7 @@ struct RouteTargetRow {
     weight: i64,
     enabled: bool,
     constraints_json: String,
+    conditions_json: String,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -2226,6 +2230,11 @@ impl TryFrom<RouteTargetRow> for RouteTarget {
         } else {
             serde_json::from_str(&row.constraints_json)?
         };
+        let conditions = if row.conditions_json.trim().is_empty() {
+            openresponsor_core::RouteTargetConditions::default()
+        } else {
+            serde_json::from_str(&row.conditions_json)?
+        };
         Ok(Self {
             id: row.id,
             virtual_model_id: row.virtual_model_id,
@@ -2234,6 +2243,7 @@ impl TryFrom<RouteTargetRow> for RouteTarget {
             weight: row.weight as u32,
             enabled: row.enabled,
             constraints,
+            conditions,
             created_at: row.created_at,
             updated_at: row.updated_at,
         })
@@ -3036,6 +3046,7 @@ mod tests {
             weight,
             enabled: true,
             constraints: RoutingConstraints::default(),
+            conditions: openresponsor_core::RouteTargetConditions::default(),
             created_at: ts,
             updated_at: ts,
         }
@@ -3076,6 +3087,12 @@ mod tests {
         let mut low = sample_target("coding", "openai-main/gpt-4.1", 5, 1);
         low.constraints.provider_allow = Some(vec!["mock".to_string()]);
         low.constraints.min_context_window = Some(8_192);
+        low.conditions = openresponsor_core::RouteTargetConditions {
+            user: Some("staff".to_string()),
+            max_tokens_min: Some(16),
+            context_window_max: Some(32_768),
+            ..openresponsor_core::RouteTargetConditions::default()
+        };
         let high = sample_target("coding", "openai-main/gpt-4.1", 1, 3);
         // Unique (virtual_model_id, model_id) constraint rejects the duplicate target.
         store.insert_route_target(&low).await.expect("target low");
@@ -3085,9 +3102,17 @@ mod tests {
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].priority, 5);
         assert_eq!(targets[0].constraints, low.constraints);
+        assert_eq!(targets[0].conditions, low.conditions);
 
         assert!(store
-            .update_route_target(&low.id, 1, 4, false, &RoutingConstraints::default())
+            .update_route_target(
+                &low.id,
+                1,
+                4,
+                false,
+                &RoutingConstraints::default(),
+                &openresponsor_core::RouteTargetConditions::default(),
+            )
             .await
             .expect("update"));
         let updated = store
