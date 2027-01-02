@@ -6,10 +6,10 @@ A local-first, cross-platform model API gateway and centralized model manager wr
 
 > 当前版本：`0.1.0`。版本唯一来源是根 `Cargo.toml` 的 `[workspace.package] version`；CLI `--version`/`about`、`/api/v1/status` 和 Settings 页面都读取同一版本。
 >
-> 当前进度：M0 工程底座 + M1 OpenAI-compatible 代理闭环 + M2 多提供商/多协议与虚拟模型路由 + M3 配额、管理 API 与可观测性 + M4 内嵌管理 Web UI 管理闭环 + M5 Responses、Gemini Provider、Azure OpenAI、Embeddings、Images、Audio Transcriptions、Audio Speech、Images edit/variations 与 Playground 第一切片 + M6 输入边界、日志脱敏、取消回归、保留清理、发布和升级校验。
-> 桌面端与更完整的协议语义等后续范围见会话规划 `plan.md` 与下文「当前范围」。
+> 当前进度：M0 工程底座 + M1 OpenAI-compatible 代理闭环 + M2 多提供商/多协议与虚拟模型路由 + M3 配额、管理 API 与可观测性 + M4 内嵌管理 Web UI 管理闭环 + M5 Responses、Gemini Provider、Azure OpenAI、Embeddings、Images、Audio Transcriptions、Audio Speech、Images edit/variations 与 Playground 第一切片 + M6 输入边界、日志脱敏、取消回归、保留清理、发布和升级校验 + M7 纯 Rust 桌面控制窗口。
+> 更完整的协议语义与云端控制面能力等后续范围见会话规划 `plan.md` 与下文「当前范围」。
 
-## 特性（M0–M5）
+## 特性（M0–M7）
 
 - **单一二进制 CLI**：`openresponsor init / doctor / serve / provider / model / virtual-model / key / usage`
 - **协议入口**：
@@ -40,6 +40,7 @@ A local-first, cross-platform model API gateway and centralized model manager wr
 - **Gemini 适配**：原生 `generateContent`/`streamGenerateContent`、文本/多轮消息、system instruction、函数声明、usage metadata 和上游错误映射；模型同步读取 Gemini `models` API 并保存为 `<provider>/<model>` 规范 ID
 - **内嵌管理 Web UI（M4 管理闭环）**：仪表盘、首次向导、Provider 测试/同步/启停、凭据添加/删除与优先级/启停/过期编辑、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 限额/预算/过期编辑与吊销、用量/日志/审计、控制面导出/导入、观测数据清理、运行配置摘要；静态资源直接嵌入 Rust 二进制
 - **内嵌 Playground（M5 第一切片）**：当前 tab 的客户端 API Key、`/v1/models` 模型选择、Chat Completions/Responses/Anthropic Messages 非流式与基本 SSE 流式请求、Images generations/edits/variations、Audio transcriptions/speech、工具定义与调用参数、请求预览、usage/耗时与鉴权/限流/unsupported 错误提示
+- **桌面控制窗口（M7 最小部署闭环）**：纯 Rust `openresponsor-desktop` 窗口提供 data-dir、服务地址/端口、admin token 和服务二进制路径配置，可初始化数据目录、启动/停止本地 `serve`、连接已运行服务、查看健康/status，并打开内嵌管理 UI 或 Playground
 - **可观测性**：管理 API 变更写入审计日志；`/metrics` 可选导出 Prometheus 指标；请求日志、用量与 Responses 状态支持查询和按保留天数清理；后台清理任务默认关闭，启用后不会清理审计日志
 
 内置模型目录版本为 `builtin-1`，随二进制发布，不访问在线价格服务。它覆盖常见 OpenAI、Anthropic、Gemini 模型族以及严格按已知部署名匹配的 Azure OpenAI 条目；价格字段的单位是货币单位/百万 Token，当前目录只为少数明确价格写入 USD，其他条目标记为未知。目录应用只更新 `discovered`/`builtin` 模型，保留 `manual` 模型的全部修改。Azure deployment 名称通常是租户自定义值，未精确匹配目录时不会套用 OpenAI 价格或能力。
@@ -630,7 +631,7 @@ enabled = true
 - Gemini 原生 Provider：`models` 发现、`generateContent`/`streamGenerateContent`、文本/多轮/system instruction/函数工具转换、usage metadata、认证与错误映射
 - OpenAI Embeddings `/v1/embeddings` 最小适配：单字符串/字符串数组、encoding format、dimensions、usage、模型能力发现、鉴权/路由/限流/预算/凭据轮换与错误透传
 - OpenAI Images `/v1/images/generations`、`/v1/images/edits`、`/v1/images/variations` 最小适配：JSON 生成与 multipart 编辑/变体、mask、URL/base64 响应、模型能力发现、鉴权/路由/限流/预算/凭据轮换与错误透传
-- Azure OpenAI 上游适配：deployment URL、`api-version`、`api-key` header，以及 chat/embeddings/images/audio 的 OpenAI-compatible 调用；Azure 模型目录要求手动添加 deployment
+- Azure OpenAI 上游适配与本地 deployment 管理：deployment URL、`api-version`、`api-key` header，以及 chat/embeddings/images/audio 的 OpenAI-compatible 调用；Azure deployment 在本地控制面持久化并要求手动添加
 - 同协议透传、OpenAI ↔ Anthropic 请求/响应/SSE 双向转换（含工具调用、图片、用量映射）
 - 虚拟模型与目标管理；failover/weighted/round_robin；跨模型/提供商/协议故障转移；目标级熔断；凭据轮换与冷却
 - 能力检查与目标过滤；模型目录同步、手动添加/更新与价格元数据；用量/成本/请求日志
@@ -638,16 +639,17 @@ enabled = true
 - Admin API CRUD、admin token 鉴权、管理审计、请求日志/用量查询、保留期清理
 - 控制面 JSON 导出/导入与 Prometheus 指标端点
 - 本地注册工具元数据、按 API Key 隔离的 Responses 工具审批运行、管理员/受信任 callback output 提交与过期/拒绝状态；不自动执行任意代码
+- 路由约束与参数级策略：最小上下文窗口、Provider allow/deny，以及虚拟模型/API Key 的 `max_tokens`、temperature/top-p 边界；违反策略时明确拒绝，不静默改写请求
+- 纯 Rust 桌面控制窗口：本地 serve 启停、已运行服务连接、健康/status 检查和管理 UI/Playground 打开
 - 内嵌管理 Web UI 静态壳、仪表盘、首次向导、Provider 测试/同步/启停、凭据添加/删除与控制项编辑、模型编辑/启停、虚拟模型与路由目标 CRUD、API Key 创建/编辑/吊销、用量/日志/审计、控制面导出/导入、观测数据清理、运行配置摘要与 admin token 连接状态提示
 - CLI、Mock 上游（OpenAI + Anthropic + Gemini 协议）、单元测试与端到端集成测试
 - M6 输入边界与凭据错误脱敏：请求 JSON 大小/嵌套深度限制、Admin 数值溢出拒绝、Provider 自定义敏感 header 脱敏、SSE 分块回归测试和客户端取消资源回收覆盖
 
-尚未实现（M5 后续切片及 M6+）：
+尚未实现（M8+）：
 
-- 桌面端
 - 自动执行器、审批策略编排和异步自动续接（当前只提供注册元数据、审批状态和受控 output 提交；客户端或受信任回调仍需显式续接）
-- 更完整的 Azure 专属能力发现与资源级 deployment 管理
-- 更复杂的路由条件（按请求参数/上下文窗口选择目标）与参数级策略
+- 更完整的 Azure 专属能力发现与 Azure 云端控制平面资源管理；当前 deployment 管理只修改本地配置和数据库
+- 更复杂的路由条件（按请求参数、用户或请求上下文动态选择目标）
 
 设计细节与里程碑计划见会话规划文件 `plan.md`（不在仓库中）。
 

@@ -101,6 +101,34 @@ build timestamp fields are only shown when the binary was built with
 `OPENRESPONSOR_BUILD_COMMIT` or `OPENRESPONSOR_BUILD_TIMESTAMP`; no secret is
 read or printed by these commands.
 
+## Desktop control window
+
+The repository includes a native Rust desktop control window in
+`openresponsor-desktop`. It is a local launcher and connection tool, not a
+second gateway implementation and not a cloud client. Package it beside the
+gateway binary so the default "Start local serve" action can find the sibling
+`openresponsor` executable:
+
+```text
+cargo build --locked --release --bin openresponsor --bin openresponsor-desktop
+```
+
+Run `target\release\openresponsor-desktop.exe` on Windows or the corresponding
+`target/release/openresponsor-desktop` binary on Linux/macOS. The window accepts
+the data directory, server address, port, admin token, and an optional explicit
+server binary path. `Initialize data dir` runs the local `openresponsor init`
+command and holds a newly generated admin token in memory. `Start local serve`
+and `Stop local serve` manage only the process started by this window; the
+window can also refresh health/status for an already running gateway. The
+management UI and Playground buttons open the embedded Web UI in the default
+browser.
+
+The desktop binary does not copy or reimplement the SPA, does not contact a
+cloud service, and does not persist the admin token. A packaged desktop
+distribution therefore contains two native executables plus the user's
+persistent data directory. Automatic tool execution and Azure cloud control
+plane operations remain outside this desktop slice.
+
 ## Network and TLS
 
 The default listen address is `127.0.0.1:8787`. A non-loopback address is
@@ -197,7 +225,7 @@ repository before packaging:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build --locked --release --bin openresponsor
+cargo build --locked --release --bin openresponsor --bin openresponsor-desktop
 node --check crates\openresponsor-gateway\web\app.js
 ```
 

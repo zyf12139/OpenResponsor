@@ -16,11 +16,12 @@
     usage: ["Usage & logs", "Review token usage, cost and recent requests."],
     settings: ["Settings", "Check access and local control-plane configuration."],
   };
+  const initialView = window.location.hash.slice(1);
 
   const state = {
     token: sessionStorage.getItem(TOKEN_STORAGE_KEY) || "",
     playgroundKey: sessionStorage.getItem(PLAYGROUND_KEY_STORAGE_KEY) || "",
-    view: "dashboard",
+    view: views[initialView] ? initialView : "dashboard",
     providers: [],
     models: [],
     virtualModels: [],
@@ -204,6 +205,9 @@
 
   async function loadView(view = state.view) {
     state.view = view;
+    if (window.location.hash !== `#${view}`) {
+      window.history.replaceState(null, "", `#${view}`);
+    }
     renderShell(view);
     if (view === "playground") {
       setConnection(state.token ? "connected" : "", state.token ? "Admin connected" : "Playground only");
