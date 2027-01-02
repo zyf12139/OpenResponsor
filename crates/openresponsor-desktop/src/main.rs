@@ -62,36 +62,57 @@ const UI_SCALE_PRESETS: [u16; 6] = [80, 90, 100, 110, 125, 150];
 const CJK_FONT_NAME: &str = "openresponsor-system-cjk";
 const MODEL_TEST_IMAGE_BYTES_LIMIT: usize = 5 * 1024 * 1024;
 
-fn default_sidebar_width() -> u16 {
-    244
-}
-
 fn default_nav_column_widths() -> [u16; 3] {
-    [200, 190, 220]
+    [184, 172, 192]
 }
 
-const NAV_RAIL_WIDTH: f32 = 64.0;
-const NAV_SIDEBAR_MIN_WIDTH: f32 = 220.0;
-const NAV_SIDEBAR_MAX_WIDTH: f32 = 320.0;
+fn default_nav_collapsed() -> [bool; 3] {
+    [false; 3]
+}
+
+const NAV_RAIL_WIDTH: f32 = 60.0;
+const NAV_COLUMN_MIN_WIDTHS: [f32; 3] = [156.0, 148.0, 160.0];
+const NAV_COLUMN_MAX_WIDTHS: [f32; 3] = [240.0, 230.0, 250.0];
+const NAV_RESIZE_HANDLE_WIDTH: f32 = 8.0;
+const NAV_CONTENT_GAP: f32 = 8.0;
 const NAV_COLLAPSE_THRESHOLD: f32 = 110.0;
 const NAV_MIN_MAIN_CONTENT_WIDTH: f32 = 600.0;
 
-fn calculate_sidebar_layout(
+fn calculate_navigation_layout(
     available_width: f32,
-    sidebar_width: f32,
-    sidebar_collapsed: bool,
-) -> (f32, f32, bool) {
-    let auto_collapsed = available_width - NAV_MIN_MAIN_CONTENT_WIDTH < NAV_SIDEBAR_MIN_WIDTH;
-    let collapsed = sidebar_collapsed || auto_collapsed;
-    let navigation_width = if collapsed {
-        NAV_RAIL_WIDTH
-    } else {
-        sidebar_width
-            .clamp(NAV_SIDEBAR_MIN_WIDTH, NAV_SIDEBAR_MAX_WIDTH)
-            .min((available_width - NAV_MIN_MAIN_CONTENT_WIDTH).max(NAV_SIDEBAR_MIN_WIDTH))
-    };
-    let content_width = (available_width - navigation_width - 8.0).max(NAV_MIN_MAIN_CONTENT_WIDTH);
-    (navigation_width, content_width, collapsed)
+    stored_widths: [f32; 3],
+    stored_collapsed: [bool; 3],
+) -> ([f32; 3], [bool; 3], f32) {
+    let mut collapsed = stored_collapsed;
+    let mut widths = std::array::from_fn(|index| {
+        if collapsed[index] {
+            NAV_RAIL_WIDTH
+        } else {
+            stored_widths[index].clamp(NAV_COLUMN_MIN_WIDTHS[index], NAV_COLUMN_MAX_WIDTHS[index])
+        }
+    });
+    let available_navigation_width = (available_width
+        - NAV_MIN_MAIN_CONTENT_WIDTH
+        - NAV_RESIZE_HANDLE_WIDTH * 3.0
+        - NAV_CONTENT_GAP)
+        .max(0.0);
+    let mut total_navigation_width: f32 = widths.iter().sum();
+    for index in (0..3).rev() {
+        if total_navigation_width <= available_navigation_width {
+            break;
+        }
+        if !collapsed[index] {
+            collapsed[index] = true;
+            total_navigation_width -= widths[index] - NAV_RAIL_WIDTH;
+            widths[index] = NAV_RAIL_WIDTH;
+        }
+    }
+    let content_width = (available_width
+        - total_navigation_width
+        - NAV_RESIZE_HANDLE_WIDTH * 3.0
+        - NAV_CONTENT_GAP)
+        .max(NAV_MIN_MAIN_CONTENT_WIDTH);
+    (widths, collapsed, content_width)
 }
 
 impl Language {
@@ -130,11 +151,10 @@ struct DesktopSettings {
     api_base_url: String,
     server_bin: String,
     allow_remote: bool,
-    sidebar_collapsed: bool,
-    #[serde(default = "default_sidebar_width")]
-    sidebar_width: u16,
     #[serde(default = "default_nav_column_widths")]
     nav_column_widths: [u16; 3],
+    #[serde(default = "default_nav_collapsed")]
+    nav_collapsed: [bool; 3],
 }
 
 impl Default for DesktopSettings {
@@ -150,9 +170,8 @@ impl Default for DesktopSettings {
             api_base_url: String::new(),
             server_bin: String::new(),
             allow_remote: false,
-            sidebar_collapsed: false,
-            sidebar_width: 244,
             nav_column_widths: default_nav_column_widths(),
+            nav_collapsed: default_nav_collapsed(),
         }
     }
 }
@@ -165,41 +184,6 @@ enum AppSection {
     Routing,
     ApiKeys,
     Playground,
-}
-
-impl AppSection {
-    fn label(self, language: Language) -> &'static str {
-        match self {
-            Self::Overview => translate(language, "Overview"),
-            Self::Providers => translate(language, "Providers"),
-            Self::Models => translate(language, "Models"),
-            Self::Routing => translate(language, "Routing"),
-            Self::ApiKeys => translate(language, "API Keys"),
-            Self::Playground => translate(language, "Model Testing"),
-        }
-    }
-
-    fn eyebrow(self, language: Language) -> &'static str {
-        match self {
-            Self::Overview => translate(language, "Workspace overview"),
-            Self::Providers => translate(language, "Upstream workspace"),
-            Self::Models => translate(language, "Model resources"),
-            Self::Routing => translate(language, "Routing orchestration"),
-            Self::ApiKeys => translate(language, "Client access"),
-            Self::Playground => translate(language, "Model connectivity and capability checks"),
-        }
-    }
-
-    fn icon(self) -> IconGlyph {
-        match self {
-            Self::Overview => IconGlyph::Overview,
-            Self::Providers => IconGlyph::Provider,
-            Self::Models => IconGlyph::Model,
-            Self::Routing => IconGlyph::Routing,
-            Self::ApiKeys => IconGlyph::Key,
-            Self::Playground => IconGlyph::Testing,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -357,7 +341,7 @@ impl NavSubsection {
             Self::ApiKeys => &[NavAction::CreateKey],
             Self::LogsUsage => &[NavAction::RecentRequests, NavAction::Usage],
             Self::Preferences => &[NavAction::OpenPreferences],
-            Self::Connection => &[NavAction::OpenConnection],
+            Self::Connection => &[NavAction::OpenConnection, NavAction::ToggleServe],
         }
     }
 }
@@ -382,6 +366,7 @@ enum NavAction {
     Usage,
     OpenPreferences,
     OpenConnection,
+    ToggleServe,
 }
 
 impl NavAction {
@@ -405,6 +390,7 @@ impl NavAction {
             Self::Usage => translate(language, "Usage"),
             Self::OpenPreferences => translate(language, "Open preferences"),
             Self::OpenConnection => translate(language, "Open gateway connection"),
+            Self::ToggleServe => translate(language, "Start or stop local serve"),
         }
     }
 
@@ -412,6 +398,7 @@ impl NavAction {
         match self {
             Self::RefreshDashboard | Self::SyncProviders | Self::SyncModels => IconGlyph::Refresh,
             Self::GatewayStatus | Self::OpenConnection => IconGlyph::Connection,
+            Self::ToggleServe => IconGlyph::Toggle,
             Self::ConnectionTest | Self::ChatTest | Self::ValidateRoutes => IconGlyph::Test,
             Self::AddProvider | Self::AddModel | Self::NewRoute | Self::CreateKey => IconGlyph::Add,
             Self::FilterProviders | Self::FilterModels => IconGlyph::Filter,
@@ -422,7 +409,7 @@ impl NavAction {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IconGlyph {
     Back,
     Collapse,
@@ -945,10 +932,11 @@ struct DesktopApp {
     api_busy: bool,
     api_rx: Option<Receiver<Result<ApiResult, String>>>,
     section: AppSection,
-    sidebar_collapsed: bool,
-    sidebar_width: f32,
+    nav_column_widths: [f32; 3],
+    nav_collapsed: [bool; 3],
     active_nav_group: NavGroup,
     active_nav_subsection: NavSubsection,
+    active_nav_action: Option<NavAction>,
     show_connection: bool,
     show_settings: bool,
     provider_logo_textures: HashMap<String, egui::TextureHandle>,
@@ -979,11 +967,10 @@ impl DesktopApp {
         }
         let message = settings_error
             .unwrap_or_else(|| "Connect to a gateway or start a local serve process.".to_string());
-        let sidebar_width = f32::from(
-            settings
-                .sidebar_width
-                .clamp(NAV_SIDEBAR_MIN_WIDTH as u16, NAV_SIDEBAR_MAX_WIDTH as u16),
-        );
+        let nav_column_widths = std::array::from_fn(|index| {
+            f32::from(settings.nav_column_widths[index])
+                .clamp(NAV_COLUMN_MIN_WIDTHS[index], NAV_COLUMN_MAX_WIDTHS[index])
+        });
         let saved_settings = settings.clone();
         Self {
             settings_path,
@@ -1002,10 +989,11 @@ impl DesktopApp {
             api_busy: false,
             api_rx: None,
             section: AppSection::Overview,
-            sidebar_collapsed: settings.sidebar_collapsed,
-            sidebar_width,
+            nav_column_widths,
+            nav_collapsed: settings.nav_collapsed,
             active_nav_group: NavGroup::Workbench,
             active_nav_subsection: NavSubsection::Overview,
+            active_nav_action: None,
             show_connection: false,
             show_settings: false,
             provider_logo_textures: HashMap::new(),
@@ -1046,13 +1034,10 @@ impl DesktopApp {
             api_base_url: self.api_base_url.clone(),
             server_bin: self.server_bin.clone(),
             allow_remote: self.allow_remote,
-            sidebar_collapsed: self.sidebar_collapsed,
-            sidebar_width: self
-                .sidebar_width
-                .round()
-                .clamp(NAV_SIDEBAR_MIN_WIDTH, NAV_SIDEBAR_MAX_WIDTH)
-                as u16,
-            nav_column_widths: [self.sidebar_width.round() as u16; 3],
+            nav_column_widths: std::array::from_fn(|index| {
+                self.nav_column_widths[index].round() as u16
+            }),
+            nav_collapsed: self.nav_collapsed,
         }
     }
 
@@ -1806,127 +1791,152 @@ impl DesktopApp {
         }
     }
 
-    fn draw_sidebar(&mut self, ui: &mut egui::Ui, collapsed: bool) {
+    fn draw_navigation(&mut self, ui: &mut egui::Ui, widths: [f32; 3], collapsed: [bool; 3]) {
         let height = ui.available_height().max(160.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for index in 0..3 {
+                self.draw_nav_column(ui, index, widths[index], collapsed[index], height);
+                self.draw_nav_resize_handle(ui, index, collapsed[index], height);
+            }
+        });
+    }
+
+    fn draw_nav_column(
+        &mut self,
+        ui: &mut egui::Ui,
+        index: usize,
+        width: f32,
+        collapsed: bool,
+        height: f32,
+    ) {
         egui::Frame::new()
             .fill(egui::Color32::from_rgb(15, 24, 39))
             .stroke(egui::Stroke::new(
                 1.0_f32,
                 egui::Color32::from_rgb(46, 70, 98),
             ))
-            .inner_margin(egui::Margin::same(7))
+            .inner_margin(egui::Margin::same(6))
             .show(ui, |ui| {
-                if collapsed {
-                    self.draw_icon_rail(ui, height);
-                    return;
-                }
+                ui.set_min_width((width - 12.0).max(NAV_RAIL_WIDTH - 12.0));
+                ui.set_max_width((width - 12.0).max(NAV_RAIL_WIDTH - 12.0));
                 ui.horizontal(|ui| {
-                    ui.strong(
-                        egui::RichText::new(self.tr("Navigation"))
-                            .color(egui::Color32::from_rgb(240, 246, 255)),
-                    );
+                    if !collapsed {
+                        let title = match index {
+                            0 => self.tr("Categories"),
+                            1 => self.tr("Sections"),
+                            _ => self.tr("Detailed actions"),
+                        };
+                        ui.strong(
+                            egui::RichText::new(title)
+                                .color(egui::Color32::from_rgb(240, 246, 255)),
+                        );
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icon_button(ui, IconGlyph::Collapse, self.tr("Collapse navigation"))
-                            .clicked()
+                        let icon = if collapsed {
+                            IconGlyph::Expand
+                        } else {
+                            IconGlyph::Collapse
+                        };
+                        if icon_button(ui, icon, self.tr("Expand or collapse this rail")).clicked()
                         {
-                            self.sidebar_collapsed = true;
-                            self.sidebar_width = NAV_RAIL_WIDTH;
+                            self.nav_collapsed[index] = !collapsed;
+                            if !self.nav_collapsed[index] {
+                                self.nav_column_widths[index] = self.nav_column_widths[index]
+                                    .max(NAV_COLUMN_MIN_WIDTHS[index])
+                                    .min(NAV_COLUMN_MAX_WIDTHS[index]);
+                            }
                         }
                     });
                 });
                 ui.separator();
                 egui::ScrollArea::vertical()
-                    .id_salt("navigation-tree")
+                    .id_salt(("navigation-column", index))
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let language = self.settings.language;
-                        for group in NavGroup::ALL {
-                            let group_selected = self.active_nav_group == group;
-                            if self
-                                .draw_nav_tree_row(
-                                    ui,
-                                    &format!("nav-group-{}", group.index()),
-                                    group.label(language),
-                                    group.icon(),
-                                    0,
-                                    group_selected,
-                                )
-                                .clicked()
-                            {
-                                self.activate_nav_group(group);
+                    .max_height((height - 54.0).max(80.0))
+                    .show(ui, |ui| match index {
+                        0 => {
+                            for group in NavGroup::ALL {
+                                let selected = self.active_nav_group == group;
+                                let response = if collapsed {
+                                    self.draw_nav_rail_tile(
+                                        ui,
+                                        &format!("rail-group-{}", group.index()),
+                                        group.label(self.settings.language),
+                                        group.icon(),
+                                        selected,
+                                    )
+                                } else {
+                                    self.draw_nav_tree_row(
+                                        ui,
+                                        &format!("nav-group-{}", group.index()),
+                                        group.label(self.settings.language),
+                                        group.icon(),
+                                        0,
+                                        selected,
+                                    )
+                                };
+                                if response.clicked() {
+                                    self.activate_nav_group(group);
+                                }
                             }
-                            if group_selected {
-                                for subsection in group.subsections().iter().copied() {
-                                    let subsection_selected =
-                                        self.active_nav_subsection == subsection;
-                                    if self
-                                        .draw_nav_tree_row(
-                                            ui,
-                                            &format!("nav-subsection-{}", subsection.index()),
-                                            subsection.label(language),
-                                            subsection.icon(),
-                                            1,
-                                            subsection_selected,
-                                        )
-                                        .clicked()
-                                    {
-                                        self.select_nav_subsection(subsection);
-                                    }
-                                    if subsection_selected {
-                                        for action in subsection.actions().iter().copied() {
-                                            if self
-                                                .draw_nav_tree_row(
-                                                    ui,
-                                                    &format!(
-                                                        "nav-action-{}-{}",
-                                                        subsection.index(),
-                                                        action as u8
-                                                    ),
-                                                    action.label(language),
-                                                    action.icon(),
-                                                    2,
-                                                    false,
-                                                )
-                                                .clicked()
-                                            {
-                                                self.execute_nav_action(action);
-                                            }
-                                        }
-                                    }
+                        }
+                        1 => {
+                            let group = self.active_nav_group;
+                            for subsection in group.subsections().iter().copied() {
+                                let selected = self.active_nav_subsection == subsection;
+                                let response = if collapsed {
+                                    self.draw_nav_rail_tile(
+                                        ui,
+                                        &format!("rail-subsection-{}", subsection.index()),
+                                        subsection.label(self.settings.language),
+                                        subsection.icon(),
+                                        selected,
+                                    )
+                                } else {
+                                    self.draw_nav_tree_row(
+                                        ui,
+                                        &format!("nav-subsection-{}", subsection.index()),
+                                        subsection.label(self.settings.language),
+                                        subsection.icon(),
+                                        0,
+                                        selected,
+                                    )
+                                };
+                                if response.clicked() {
+                                    self.select_nav_subsection(subsection);
+                                }
+                            }
+                        }
+                        _ => {
+                            let subsection = self.active_nav_subsection;
+                            for action in subsection.actions().iter().copied() {
+                                let selected = self.active_nav_action == Some(action);
+                                let response = if collapsed {
+                                    self.draw_nav_rail_tile(
+                                        ui,
+                                        &format!("rail-action-{}", action as u8),
+                                        action.label(self.settings.language),
+                                        action.icon(),
+                                        selected,
+                                    )
+                                } else {
+                                    self.draw_nav_tree_row(
+                                        ui,
+                                        &format!("nav-action-{}", action as u8),
+                                        action.label(self.settings.language),
+                                        action.icon(),
+                                        0,
+                                        selected,
+                                    )
+                                };
+                                if response.clicked() {
+                                    self.execute_nav_action(action);
+                                    self.active_nav_action = Some(action);
                                 }
                             }
                         }
                     });
-            });
-    }
-
-    fn draw_icon_rail(&mut self, ui: &mut egui::Ui, height: f32) {
-        ui.horizontal(|ui| {
-            if icon_button(ui, IconGlyph::Expand, self.tr("Expand navigation")).clicked() {
-                self.sidebar_collapsed = false;
-                self.sidebar_width = NAV_SIDEBAR_MIN_WIDTH;
-            }
-        });
-        egui::ScrollArea::vertical()
-            .id_salt("navigation-icon-rail")
-            .max_height((height - 44.0).max(80.0))
-            .show(ui, |ui| {
-                for group in NavGroup::ALL {
-                    if self
-                        .draw_nav_rail_tile(
-                            ui,
-                            &format!("rail-group-{}", group.index()),
-                            group.label(self.settings.language),
-                            group.icon(),
-                            self.active_nav_group == group,
-                        )
-                        .clicked()
-                    {
-                        self.sidebar_collapsed = false;
-                        self.sidebar_width = NAV_SIDEBAR_MIN_WIDTH;
-                        self.activate_nav_group(group);
-                    }
-                }
             });
     }
 
@@ -1961,12 +1971,12 @@ impl DesktopApp {
             };
             if fill != egui::Color32::TRANSPARENT {
                 ui.painter()
-                    .rect_filled(rect.shrink(1.0), egui::CornerRadius::same(4), fill);
+                    .rect_filled(rect.shrink(1.0), egui::CornerRadius::same(0), fill);
             }
             if selected || focused {
                 ui.painter().rect_stroke(
                     rect.shrink(1.0),
-                    egui::CornerRadius::same(4),
+                    egui::CornerRadius::same(0),
                     egui::Stroke::new(
                         if focused { 2.0_f32 } else { 1.0_f32 },
                         if focused {
@@ -2032,7 +2042,7 @@ impl DesktopApp {
             let focused = response.has_focus();
             ui.painter().rect_filled(
                 rect.shrink(2.0),
-                egui::CornerRadius::same(4),
+                egui::CornerRadius::same(0),
                 if selected {
                     accent.gamma_multiply(0.32)
                 } else if hovered {
@@ -2044,7 +2054,7 @@ impl DesktopApp {
             if selected || hovered || focused {
                 ui.painter().rect_stroke(
                     rect.shrink(2.0),
-                    egui::CornerRadius::same(4),
+                    egui::CornerRadius::same(0),
                     egui::Stroke::new(
                         if focused { 2.0_f32 } else { 1.0_f32 },
                         if focused {
@@ -2067,8 +2077,17 @@ impl DesktopApp {
         .inner
     }
 
-    fn draw_sidebar_resize_handle(&mut self, ui: &mut egui::Ui, height: f32) {
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(8.0, height), egui::Sense::drag());
+    fn draw_nav_resize_handle(
+        &mut self,
+        ui: &mut egui::Ui,
+        index: usize,
+        collapsed: bool,
+        height: f32,
+    ) {
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(NAV_RESIZE_HANDLE_WIDTH, height),
+            egui::Sense::drag(),
+        );
         let hovered = response.hovered() || response.dragged();
         ui.painter().rect_filled(
             rect.shrink2(egui::vec2(2.0, 0.0)),
@@ -2081,24 +2100,31 @@ impl DesktopApp {
         );
         if response.dragged() {
             let delta = ui.input(|input| input.pointer.delta().x);
-            let next = if self.sidebar_collapsed {
-                NAV_RAIL_WIDTH + delta
+            let current = if collapsed {
+                NAV_RAIL_WIDTH
             } else {
-                self.sidebar_width + delta
+                self.nav_column_widths[index]
             };
+            let next = current + delta;
             if next <= NAV_COLLAPSE_THRESHOLD {
-                self.sidebar_collapsed = true;
-                self.sidebar_width = NAV_RAIL_WIDTH;
+                self.nav_collapsed[index] = true;
+                self.nav_column_widths[index] = self.nav_column_widths[index]
+                    .max(NAV_COLUMN_MIN_WIDTHS[index])
+                    .min(NAV_COLUMN_MAX_WIDTHS[index]);
             } else {
-                self.sidebar_collapsed = false;
-                self.sidebar_width = next.clamp(NAV_SIDEBAR_MIN_WIDTH, NAV_SIDEBAR_MAX_WIDTH);
+                self.nav_collapsed[index] = false;
+                self.nav_column_widths[index] =
+                    next.clamp(NAV_COLUMN_MIN_WIDTHS[index], NAV_COLUMN_MAX_WIDTHS[index]);
             }
         }
-        response.on_hover_text(self.tr("Drag to resize navigation"));
+        response.on_hover_text(self.tr("Drag to resize this rail"));
     }
 
     fn activate_nav_group(&mut self, group: NavGroup) {
         self.active_nav_group = group;
+        self.active_nav_action = None;
+        self.show_settings = false;
+        self.show_connection = false;
         if let Some(subsection) = group.subsections().first().copied() {
             self.active_nav_subsection = subsection;
             if let Some(section) = subsection.section() {
@@ -2119,6 +2145,9 @@ impl DesktopApp {
         };
         self.active_nav_group = group;
         self.active_nav_subsection = subsection;
+        self.active_nav_action = None;
+        self.show_settings = false;
+        self.show_connection = false;
         if section == AppSection::Routing {
             self.management.inspector = InspectorSelection::None;
         }
@@ -2126,6 +2155,9 @@ impl DesktopApp {
 
     fn select_nav_subsection(&mut self, subsection: NavSubsection) {
         self.active_nav_subsection = subsection;
+        self.active_nav_action = None;
+        self.show_settings = false;
+        self.show_connection = false;
         for group in NavGroup::ALL {
             if group.subsections().contains(&subsection) {
                 self.active_nav_group = group;
@@ -2135,18 +2167,11 @@ impl DesktopApp {
         if let Some(section) = subsection.section() {
             self.select_section(section);
         }
-        match subsection {
-            NavSubsection::Preferences => {
-                self.show_settings = true;
-                self.show_connection = false;
-                self.management.inspector = InspectorSelection::None;
-            }
-            NavSubsection::Connection => {
-                self.show_connection = true;
-                self.show_settings = false;
-                self.management.inspector = InspectorSelection::None;
-            }
-            _ => {}
+        if matches!(
+            subsection,
+            NavSubsection::Preferences | NavSubsection::Connection
+        ) {
+            self.management.inspector = InspectorSelection::None;
         }
     }
 
@@ -2213,25 +2238,29 @@ impl DesktopApp {
             }
             NavAction::OpenPreferences => {
                 self.select_nav_subsection(NavSubsection::Preferences);
+                self.show_settings = true;
+                self.show_connection = false;
             }
             NavAction::OpenConnection => {
                 self.select_nav_subsection(NavSubsection::Connection);
+                self.show_connection = true;
+                self.show_settings = false;
+            }
+            NavAction::ToggleServe => {
+                if self.child.is_some() {
+                    self.stop_server();
+                } else {
+                    self.start_server();
+                }
             }
         }
     }
 
     fn draw_topbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            draw_icon(ui, self.section.icon(), 18.0);
             ui.strong(
-                egui::RichText::new(self.section.label(self.settings.language))
-                    .color(egui::Color32::from_rgb(238, 244, 255)),
+                egui::RichText::new("OpenResponsor").color(egui::Color32::from_rgb(238, 244, 255)),
             );
-            ui.small(
-                egui::RichText::new(self.section.eyebrow(self.settings.language))
-                    .color(egui::Color32::from_rgb(147, 166, 191)),
-            );
-            ui.separator();
             let health_text = self
                 .snapshot
                 .as_ref()
@@ -2248,42 +2277,23 @@ impl DesktopApp {
                     }
                 });
             ui.colored_label(health_color, health_text);
-            ui.small(
-                egui::RichText::new(format!(
-                    "{} · {} {}",
-                    if self.child.is_some() {
-                        self.tr("Local serve running")
-                    } else {
-                        self.tr("Connected service")
-                    },
-                    self.tr("admin"),
-                    self.snapshot
-                        .as_ref()
-                        .map(|snapshot| snapshot.admin_status.as_str())
-                        .unwrap_or("not checked")
-                ))
-                .color(egui::Color32::from_rgb(177, 193, 214)),
-            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icon_button(
-                    ui,
-                    IconGlyph::Connection,
-                    self.tr("Open gateway connection"),
-                )
-                .clicked()
-                {
-                    self.show_connection = !self.show_connection;
-                }
-                if icon_button(ui, IconGlyph::Refresh, self.tr("Refresh status")).clicked() {
-                    self.refresh_status();
-                }
-                if self.child.is_some() {
-                    if icon_button(ui, IconGlyph::Toggle, self.tr("Stop serve")).clicked() {
-                        self.stop_server();
-                    }
-                } else if icon_button(ui, IconGlyph::Toggle, self.tr("Start serve")).clicked() {
-                    self.start_server();
-                }
+                ui.small(
+                    egui::RichText::new(format!(
+                        "{} · {} {}",
+                        if self.child.is_some() {
+                            self.tr("Local serve running")
+                        } else {
+                            self.tr("Connected service")
+                        },
+                        self.tr("admin"),
+                        self.snapshot
+                            .as_ref()
+                            .map(|snapshot| snapshot.admin_status.as_str())
+                            .unwrap_or("not checked")
+                    ))
+                    .color(egui::Color32::from_rgb(177, 193, 214)),
+                );
             });
         });
     }
@@ -5083,22 +5093,6 @@ impl eframe::App for DesktopApp {
                     }
                     ui.label(&self.message);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let settings_label = self.tr("Settings");
-                        let settings_clicked = ui
-                            .horizontal(|ui| {
-                                let clicked =
-                                    icon_button(ui, IconGlyph::Gear, settings_label).clicked();
-                                ui.small(settings_label);
-                                clicked
-                            })
-                            .inner;
-                        if settings_clicked {
-                            self.show_settings = !self.show_settings;
-                            if self.show_settings {
-                                self.management.inspector = InspectorSelection::None;
-                                self.show_connection = false;
-                            }
-                        }
                         ui.small(if self.child.is_some() {
                             "local serve"
                         } else {
@@ -5111,22 +5105,17 @@ impl eframe::App for DesktopApp {
             .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(12)))
             .show(context, |ui| {
                 let available = ui.available_size();
-                let (navigation_width, content_width, collapsed) = calculate_sidebar_layout(
+                let (navigation_widths, collapsed, content_width) = calculate_navigation_layout(
                     available.x,
-                    self.sidebar_width,
-                    self.sidebar_collapsed,
+                    self.nav_column_widths,
+                    self.nav_collapsed,
                 );
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    self.draw_navigation(ui, navigation_widths, collapsed);
+                    ui.add_space(NAV_CONTENT_GAP);
                     ui.allocate_ui_with_layout(
-                        egui::vec2(navigation_width, available.y),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |navigation_ui| {
-                            self.draw_sidebar(navigation_ui, collapsed);
-                        },
-                    );
-                    self.draw_sidebar_resize_handle(ui, available.y);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(content_width, available.y),
+                        egui::vec2(content_width.max(NAV_MIN_MAIN_CONTENT_WIDTH), available.y),
                         egui::Layout::top_down(egui::Align::Min),
                         |content_ui| self.draw_center(content_ui),
                     );
@@ -5641,9 +5630,15 @@ fn translate(language: Language, english: &'static str) -> &'static str {
         "Route rules" => "路由规则",
         "Logs and usage" => "日志与用量",
         "Gateway connection" => "网关连接",
+        "Start or stop local serve" => "启动或停止本地服务",
+        "Categories" => "功能大类",
+        "Sections" => "功能小类",
+        "Detailed actions" => "详细功能",
         "Expand this workspace category." => "展开或收起此功能大类。",
         "Expand or collapse this workspace category." => "展开或收起此功能大类。",
         "Expand or collapse this function group." => "展开或收起此功能小类。",
+        "Expand or collapse this rail" => "展开或收起此竖向栏",
+        "Drag to resize this rail" => "拖动调整此竖向栏宽度",
         "Reload overview data from the Admin API." => "从管理 API 重新加载总览数据。",
         "Check health, readiness, and admin status." => "检查健康、就绪和管理员状态。",
         "Open model testing with a minimal-token request." => "打开最小 Token 连接测试。",
@@ -5670,12 +5665,12 @@ fn load_desktop_settings() -> (PathBuf, DesktopSettings, Option<String>) {
         Ok(bytes) => match serde_json::from_slice::<DesktopSettings>(&bytes) {
             Ok(mut settings) => {
                 settings.scale_percent = normalize_scale_percent(settings.scale_percent);
-                settings.sidebar_width = settings
-                    .sidebar_width
-                    .clamp(NAV_SIDEBAR_MIN_WIDTH as u16, NAV_SIDEBAR_MAX_WIDTH as u16);
-                settings.nav_column_widths = settings.nav_column_widths.map(|width| {
-                    width.clamp(NAV_SIDEBAR_MIN_WIDTH as u16, NAV_SIDEBAR_MAX_WIDTH as u16)
-                });
+                let stored_widths = settings.nav_column_widths;
+                if stored_widths.iter().all(|width| *width == 0) {
+                    settings.nav_column_widths = default_nav_column_widths();
+                } else {
+                    settings.nav_column_widths = stored_widths.map(|width| width.clamp(120, 250));
+                }
                 (path, settings, None)
             }
             Err(error) => (
@@ -5825,17 +5820,16 @@ fn capability_label(capability: &str) -> &'static str {
 
 fn icon_color(icon: IconGlyph) -> egui::Color32 {
     match icon {
-        IconGlyph::Provider => egui::Color32::from_rgb(112, 126, 255),
-        IconGlyph::Model => egui::Color32::from_rgb(88, 206, 180),
+        IconGlyph::Provider => egui::Color32::from_rgb(99, 145, 255),
+        IconGlyph::Model => egui::Color32::from_rgb(36, 224, 207),
         IconGlyph::Routing => egui::Color32::from_rgb(244, 174, 70),
-        IconGlyph::Key => egui::Color32::from_rgb(243, 126, 205),
-        IconGlyph::Testing => egui::Color32::from_rgb(246, 207, 80),
+        IconGlyph::Key => egui::Color32::from_rgb(239, 106, 207),
+        IconGlyph::Testing | IconGlyph::Test => egui::Color32::from_rgb(255, 211, 64),
         IconGlyph::Language => egui::Color32::from_rgb(86, 190, 238),
         IconGlyph::Add => egui::Color32::from_rgb(68, 195, 132),
         IconGlyph::Refresh => egui::Color32::from_rgb(86, 164, 236),
-        IconGlyph::Edit => egui::Color32::from_rgb(143, 157, 224),
+        IconGlyph::Edit => egui::Color32::from_rgb(170, 128, 255),
         IconGlyph::Delete => egui::Color32::from_rgb(224, 92, 102),
-        IconGlyph::Test => egui::Color32::from_rgb(92, 199, 146),
         IconGlyph::Sync => egui::Color32::from_rgb(83, 172, 230),
         IconGlyph::Toggle => egui::Color32::from_rgb(234, 169, 69),
         IconGlyph::Connection => egui::Color32::from_rgb(62, 207, 133),
@@ -5845,11 +5839,11 @@ fn icon_color(icon: IconGlyph) -> egui::Color32 {
         IconGlyph::Image => egui::Color32::from_rgb(224, 144, 75),
         IconGlyph::Clear => egui::Color32::from_rgb(175, 145, 200),
         IconGlyph::Remove => egui::Color32::from_rgb(224, 92, 102),
-        IconGlyph::Gear => egui::Color32::from_rgb(160, 174, 194),
+        IconGlyph::Gear => egui::Color32::from_rgb(168, 190, 218),
         IconGlyph::Audio => egui::Color32::from_rgb(229, 120, 181),
         IconGlyph::Monitor => egui::Color32::from_rgb(79, 184, 255),
-        IconGlyph::Database => egui::Color32::from_rgb(115, 216, 184),
-        IconGlyph::Logs => egui::Color32::from_rgb(194, 151, 255),
+        IconGlyph::Database => egui::Color32::from_rgb(36, 224, 207),
+        IconGlyph::Logs => egui::Color32::from_rgb(73, 220, 145),
         IconGlyph::Filter => egui::Color32::from_rgb(255, 184, 88),
         _ => egui::Color32::from_rgb(180, 190, 210),
     }
@@ -5894,14 +5888,14 @@ fn icon_button(ui: &mut egui::Ui, icon: IconGlyph, label: &str) -> egui::Respons
     if response.hovered() {
         ui.painter().rect_filled(
             rect,
-            egui::CornerRadius::same(5),
+            egui::CornerRadius::same(0),
             egui::Color32::from_rgb(37, 76, 112),
         );
     }
     if response.hovered() || response.has_focus() {
         ui.painter().rect_stroke(
             rect.shrink(1.0),
-            egui::CornerRadius::same(5),
+            egui::CornerRadius::same(0),
             egui::Stroke::new(
                 if response.has_focus() {
                     2.0_f32
@@ -5973,7 +5967,7 @@ fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: IconGlyph, color:
             );
             painter.rect_stroke(
                 screen,
-                egui::CornerRadius::same(2),
+                egui::CornerRadius::same(0),
                 stroke,
                 egui::StrokeKind::Middle,
             );
@@ -5994,12 +5988,12 @@ fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: IconGlyph, color:
                 );
                 painter.rect_filled(
                     body,
-                    egui::CornerRadius::same(3),
+                    egui::CornerRadius::same(0),
                     color.gamma_multiply(0.16),
                 );
                 painter.rect_stroke(
                     body,
-                    egui::CornerRadius::same(3),
+                    egui::CornerRadius::same(0),
                     stroke,
                     egui::StrokeKind::Middle,
                 );
@@ -6021,7 +6015,7 @@ fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: IconGlyph, color:
                 );
                 painter.rect_stroke(
                     box_rect,
-                    egui::CornerRadius::same(2),
+                    egui::CornerRadius::same(0),
                     stroke,
                     egui::StrokeKind::Middle,
                 );
@@ -6040,7 +6034,7 @@ fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: IconGlyph, color:
                 egui::Rect::from_center_size(center, egui::vec2(radius * 1.65, radius * 1.65));
             painter.rect_stroke(
                 box_rect,
-                egui::CornerRadius::same(3),
+                egui::CornerRadius::same(0),
                 stroke,
                 egui::StrokeKind::Middle,
             );
@@ -6064,7 +6058,7 @@ fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: IconGlyph, color:
             for point in points {
                 painter.rect_filled(
                     egui::Rect::from_center_size(point, egui::vec2(radius * 0.42, radius * 0.42)),
-                    egui::CornerRadius::same(1),
+                    egui::CornerRadius::same(0),
                     color,
                 );
             }
@@ -6075,7 +6069,7 @@ fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: IconGlyph, color:
                     egui::pos2(left + radius * 0.55, center.y),
                     egui::vec2(radius * 0.78, radius * 0.78),
                 ),
-                egui::CornerRadius::same(1),
+                egui::CornerRadius::same(0),
                 stroke,
                 egui::StrokeKind::Middle,
             );
@@ -6091,7 +6085,7 @@ fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: IconGlyph, color:
         IconGlyph::Testing | IconGlyph::Test => {
             painter.rect_stroke(
                 egui::Rect::from_center_size(center, egui::vec2(radius * 1.7, radius * 1.7)),
-                egui::CornerRadius::same(2),
+                egui::CornerRadius::same(0),
                 stroke,
                 egui::StrokeKind::Middle,
             );
@@ -6109,7 +6103,7 @@ fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: IconGlyph, color:
         IconGlyph::Gear => {
             painter.rect_stroke(
                 egui::Rect::from_center_size(center, egui::vec2(radius * 1.2, radius * 1.2)),
-                egui::CornerRadius::same(1),
+                egui::CornerRadius::same(0),
                 stroke,
                 egui::StrokeKind::Middle,
             );
@@ -6130,7 +6124,7 @@ fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: IconGlyph, color:
         IconGlyph::Language => {
             painter.rect_stroke(
                 egui::Rect::from_center_size(center, egui::vec2(radius * 1.9, radius * 1.9)),
-                egui::CornerRadius::same(1),
+                egui::CornerRadius::same(0),
                 stroke,
                 egui::StrokeKind::Middle,
             );
@@ -6158,7 +6152,7 @@ fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: IconGlyph, color:
         IconGlyph::Refresh | IconGlyph::Sync => {
             painter.rect_stroke(
                 egui::Rect::from_center_size(center, egui::vec2(radius * 1.55, radius * 1.55)),
-                egui::CornerRadius::same(1),
+                egui::CornerRadius::same(0),
                 stroke,
                 egui::StrokeKind::Middle,
             );
@@ -6193,7 +6187,7 @@ fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: IconGlyph, color:
                     egui::pos2(left + radius * 0.2, top + radius * 0.35),
                     egui::pos2(right - radius * 0.2, bottom),
                 ),
-                egui::CornerRadius::same(2),
+                egui::CornerRadius::same(0),
                 stroke,
                 egui::StrokeKind::Middle,
             );
@@ -6209,7 +6203,7 @@ fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: IconGlyph, color:
         IconGlyph::Toggle => {
             painter.rect_stroke(
                 egui::Rect::from_center_size(center, egui::vec2(radius * 1.55, radius * 1.55)),
-                egui::CornerRadius::same(1),
+                egui::CornerRadius::same(0),
                 stroke,
                 egui::StrokeKind::Middle,
             );
@@ -6225,7 +6219,7 @@ fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: IconGlyph, color:
             );
             painter.rect_stroke(
                 paper,
-                egui::CornerRadius::same(2),
+                egui::CornerRadius::same(0),
                 stroke,
                 egui::StrokeKind::Middle,
             );
@@ -6267,7 +6261,7 @@ fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: IconGlyph, color:
                 egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom));
             painter.rect_stroke(
                 image_rect,
-                egui::CornerRadius::same(2),
+                egui::CornerRadius::same(0),
                 stroke,
                 egui::StrokeKind::Middle,
             );
@@ -6301,7 +6295,7 @@ fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: IconGlyph, color:
         IconGlyph::Clear => {
             painter.rect_stroke(
                 egui::Rect::from_center_size(center, egui::vec2(radius * 1.55, radius * 1.55)),
-                egui::CornerRadius::same(1),
+                egui::CornerRadius::same(0),
                 stroke,
                 egui::StrokeKind::Middle,
             );
@@ -6330,12 +6324,12 @@ fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: IconGlyph, color:
             );
             painter.rect_filled(
                 screen,
-                egui::CornerRadius::same(3),
+                egui::CornerRadius::same(0),
                 color.gamma_multiply(0.14),
             );
             painter.rect_stroke(
                 screen,
-                egui::CornerRadius::same(3),
+                egui::CornerRadius::same(0),
                 stroke,
                 egui::StrokeKind::Middle,
             );
@@ -6355,12 +6349,12 @@ fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: IconGlyph, color:
             );
             painter.rect_filled(
                 paper,
-                egui::CornerRadius::same(2),
+                egui::CornerRadius::same(0),
                 color.gamma_multiply(0.12),
             );
             painter.rect_stroke(
                 paper,
-                egui::CornerRadius::same(2),
+                egui::CornerRadius::same(0),
                 stroke,
                 egui::StrokeKind::Middle,
             );
@@ -6979,7 +6973,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([1080.0, 700.0]),
+            .with_min_inner_size([840.0, 700.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -6999,7 +6993,7 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_chat_request, build_connection_test_request, calculate_sidebar_layout,
+        build_chat_request, build_connection_test_request, calculate_navigation_layout,
         default_server_binary, egui, encode_path, font_definitions_with_cjk_fallback,
         has_supported_font_signature, image_data_url, model_capabilities, model_connection,
         model_owner, model_protocol, normalize_scale_percent, protocol_badge, provider_brand,
@@ -7007,8 +7001,8 @@ mod tests {
         validate_route_graph, DesktopSettings, IconGlyph, ImagePayload, Language, ModelTestingMode,
         NavAction, NavGroup, NavSubsection, PlaygroundProtocol, ANTHROPIC_LOGO, AWS_LOGO,
         AZURE_LOGO, BEDROCK_LOGO, DEEPSEEK_LOGO, GOOGLE_GEMINI_LOGO, GROQ_LOGO, MISTRAL_LOGO,
-        NAV_MIN_MAIN_CONTENT_WIDTH, NAV_RAIL_WIDTH, OLLAMA_LOGO, OPENAI_LOGO, OPENROUTER_LOGO,
-        QWEN_LOGO, UI_SCALE_PRESETS, ZHIPU_LOGO,
+        NAV_COLUMN_MIN_WIDTHS, NAV_MIN_MAIN_CONTENT_WIDTH, NAV_RAIL_WIDTH, OLLAMA_LOGO,
+        OPENAI_LOGO, OPENROUTER_LOGO, QWEN_LOGO, UI_SCALE_PRESETS, ZHIPU_LOGO,
     };
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use serde_json::json;
@@ -7060,10 +7054,9 @@ mod tests {
     fn settings_defaults_are_non_sensitive_and_have_scale() {
         let settings = DesktopSettings::default();
         assert_eq!(settings.scale_percent, 100);
-        assert_eq!(settings.sidebar_width, 244);
         assert!(settings.prefer_graphic_mode);
-        assert_eq!(settings.nav_column_widths, [200, 190, 220]);
-        assert!(!settings.sidebar_collapsed);
+        assert_eq!(settings.nav_column_widths, [184, 172, 192]);
+        assert_eq!(settings.nav_collapsed, [false; 3]);
         assert_eq!(UI_SCALE_PRESETS, [80, 90, 100, 110, 125, 150]);
         assert!(!settings.allow_remote);
         let encoded = serde_json::to_string(&settings).expect("settings json");
@@ -7075,16 +7068,15 @@ mod tests {
     #[test]
     fn three_level_navigation_has_real_actions_and_persists_width() {
         let settings = DesktopSettings {
-            sidebar_width: 312,
             nav_column_widths: [240, 280, 320],
+            nav_collapsed: [true, false, true],
             ..DesktopSettings::default()
         };
         let encoded = serde_json::to_string(&settings).expect("settings json");
         let decoded =
             serde_json::from_str::<DesktopSettings>(&encoded).expect("settings deserialize");
-        assert_eq!(decoded.sidebar_width, 312);
         assert_eq!(decoded.nav_column_widths, [240, 280, 320]);
-        assert!(!decoded.sidebar_collapsed);
+        assert_eq!(decoded.nav_collapsed, [true, false, true]);
         assert_eq!(NavGroup::ALL.len(), 6);
         assert!(NavGroup::ALL
             .iter()
@@ -7104,31 +7096,122 @@ mod tests {
         assert!(!source.contains(&format!("{}{}", "Provider card ", "preview")));
         assert!(!source.contains(&format!("{}{}", "Create a provider ", "connection")));
         assert!(source.contains("draw_nav_tree_row"));
-        assert!(source.contains("draw_sidebar_resize_handle"));
+        assert!(source.contains("draw_nav_resize_handle"));
+        assert!(source.contains("draw_nav_column"));
     }
 
     #[test]
-    fn navigation_layout_applies_sidebar_width_and_preserves_main_content() {
-        let (navigation, content, collapsed) = calculate_sidebar_layout(1280.0, 244.0, false);
-        assert!(!collapsed);
-        assert_eq!(navigation, 244.0);
+    fn navigation_layout_applies_independent_widths_and_preserves_main_content() {
+        let widths = [184.0, 172.0, 192.0];
+        let (navigation, collapsed, content) =
+            calculate_navigation_layout(1280.0, widths, [false; 3]);
+        assert_eq!(navigation, widths);
+        assert_eq!(collapsed, [false; 3]);
         assert!(content >= NAV_MIN_MAIN_CONTENT_WIDTH);
 
-        let (rail, narrow_content, collapsed) = calculate_sidebar_layout(780.0, 244.0, false);
-        assert!(collapsed);
-        assert_eq!(rail, NAV_RAIL_WIDTH);
+        let (narrow_navigation, narrow_collapsed, narrow_content) =
+            calculate_navigation_layout(1_080.0, widths, [false; 3]);
+        assert_eq!(narrow_navigation[2], NAV_RAIL_WIDTH);
+        assert!(narrow_collapsed[2]);
+        assert!(!narrow_collapsed[0]);
         assert!(narrow_content >= NAV_MIN_MAIN_CONTENT_WIDTH);
     }
 
     #[test]
-    fn navigation_collapse_changes_applied_width() {
-        let (expanded, _, expanded_state) = calculate_sidebar_layout(1280.0, 244.0, false);
-        let (collapsed, _, collapsed_state) = calculate_sidebar_layout(1280.0, 244.0, true);
-        assert!(!expanded_state);
-        assert!(collapsed_state);
-        assert_eq!(expanded, 244.0);
-        assert_eq!(collapsed, NAV_RAIL_WIDTH);
-        assert!(collapsed < expanded);
+    fn navigation_collapse_changes_applied_width_and_has_priority() {
+        let widths = [184.0, 172.0, 192.0];
+        let (expanded, expanded_state, _) = calculate_navigation_layout(1280.0, widths, [false; 3]);
+        let (collapsed, collapsed_state, _) =
+            calculate_navigation_layout(1280.0, widths, [false, false, true]);
+        assert_eq!(expanded_state, [false; 3]);
+        assert_eq!(collapsed_state, [false, false, true]);
+        assert_eq!(expanded, widths);
+        assert_eq!(collapsed[2], NAV_RAIL_WIDTH);
+        assert!(collapsed[2] < expanded[2]);
+
+        let (_, auto_collapsed, _) = calculate_navigation_layout(700.0, widths, [false; 3]);
+        assert_eq!(auto_collapsed, [true; 3]);
+    }
+
+    #[test]
+    fn navigation_minimum_widths_keep_expanded_labels_readable() {
+        assert_eq!(NAV_COLUMN_MIN_WIDTHS, [156.0, 148.0, 160.0]);
+        let (widths, collapsed, _) =
+            calculate_navigation_layout(1280.0, [1.0, 1.0, 1.0], [false; 3]);
+        assert_eq!(collapsed, [false; 3]);
+        assert_eq!(widths, NAV_COLUMN_MIN_WIDTHS);
+
+        let (minimum_window_widths, minimum_window_collapsed, content) =
+            calculate_navigation_layout(816.0, [184.0, 172.0, 192.0], [false; 3]);
+        assert_eq!(minimum_window_widths, [NAV_RAIL_WIDTH; 3]);
+        assert_eq!(minimum_window_collapsed, [true; 3]);
+        assert_eq!(content, 604.0);
+    }
+
+    #[test]
+    fn navigation_hierarchy_and_icon_semantics_are_distinct() {
+        assert_eq!(NavGroup::Workbench.icon(), IconGlyph::Monitor);
+        assert_eq!(NavGroup::ModelResources.icon(), IconGlyph::Database);
+        assert_eq!(NavGroup::Routing.icon(), IconGlyph::Routing);
+        assert_eq!(NavGroup::AccessControl.icon(), IconGlyph::Key);
+        assert_eq!(NavGroup::Observability.icon(), IconGlyph::Logs);
+        assert_eq!(NavGroup::System.icon(), IconGlyph::Gear);
+        assert_eq!(NavAction::ConnectionTest.icon(), IconGlyph::Test);
+        assert_eq!(NavAction::SyncModels.icon(), IconGlyph::Refresh);
+        assert_eq!(NavAction::ToggleServe.icon(), IconGlyph::Toggle);
+
+        let subsections = [
+            NavSubsection::Overview,
+            NavSubsection::ModelTesting,
+            NavSubsection::Providers,
+            NavSubsection::Models,
+            NavSubsection::RouteRules,
+            NavSubsection::ApiKeys,
+            NavSubsection::LogsUsage,
+            NavSubsection::Preferences,
+            NavSubsection::Connection,
+        ];
+        for subsection in subsections {
+            let owners = NavGroup::ALL
+                .iter()
+                .filter(|group| group.subsections().contains(&subsection))
+                .count();
+            assert_eq!(owners, 1, "{subsection:?} must have exactly one category");
+            assert!(!subsection.actions().is_empty());
+        }
+        assert!(NavSubsection::Preferences
+            .actions()
+            .contains(&NavAction::OpenPreferences));
+        assert!(NavSubsection::Connection
+            .actions()
+            .contains(&NavAction::ToggleServe));
+
+        let monitor = super::icon_color(IconGlyph::Monitor).to_array();
+        let model = super::icon_color(IconGlyph::Database).to_array();
+        let route = super::icon_color(IconGlyph::Routing).to_array();
+        let key = super::icon_color(IconGlyph::Key).to_array();
+        let logs = super::icon_color(IconGlyph::Logs).to_array();
+        assert!(monitor[2] > monitor[1]);
+        assert!(model[1] > model[0]);
+        assert!(route[0] > route[2]);
+        assert!(key[0] > key[1] && key[2] > key[1]);
+        assert!(logs[1] > logs[0]);
+        assert_ne!(monitor, model);
+        assert_ne!(model, route);
+        assert_ne!(route, key);
+        assert_ne!(key, logs);
+    }
+
+    #[test]
+    fn topbar_only_displays_application_and_service_status() {
+        let source = include_str!("main.rs");
+        let topbar = source
+            .split("fn draw_topbar")
+            .nth(1)
+            .and_then(|body| body.split("fn draw_connection_panel").next())
+            .expect("topbar source");
+        assert!(!topbar.contains("icon_button"));
+        assert!(!topbar.contains("Settings"));
     }
 
     #[test]
