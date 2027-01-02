@@ -507,12 +507,15 @@ Model Testing 提供 `Connection test · minimal tokens` 和 `Text and image cha
 HTTP 状态、错误、耗时和上游返回的 usage；图文聊天可选择 PNG/JPEG/GIF/WebP 文件，
 单图限制 5 MiB、请求 JSON 限制 8 MiB，桌面端会验证格式并显示预览后再发送 data URL。
 
-Provider 卡片会按提供商类型、名称或 API 地址选择本地绘制的彩色厂商字标；
+Provider 卡片会按提供商类型、名称或 API 地址选择本地内置的彩色厂商 Logo；
 支持 OpenAI、Anthropic、Google/Gemini、Azure、AWS/Bedrock、Mistral、Groq、
 DeepSeek、阿里/通义、智谱、Ollama 和 OpenRouter，未知厂商使用 Provider 通用字标。
-仓库当前不包含有许可证依据的第三方 Logo 素材，因此图形模式使用官方名称字标和
-egui 本地矢量图标；所有厂商字标使用同一字体、字号、字重和装饰线，只改变名称及
-品牌色。不下载 Logo 图片、不使用 WebView，也不伪造数字或缩写标志。卡片显示连接健康、
+已识别厂商使用仓库内可审计、可离线渲染的 SVG 资源：`logos` 集合来自
+`@iconify-json/logos` 1.2.21（CC0-1.0），智谱 Logo 来自
+`@iconify-json/thesvg` 1.2.28（MIT）；来源和许可证记录在
+`crates/openresponsor-desktop/assets/provider-logos/SOURCES.md`。SVG 通过
+`egui_extras` 在本地加载，不下载 Logo、不使用 WebView；未知厂商回退到本地
+Provider 图标和品牌色字标。卡片显示连接健康、
 API 地址、凭据/模型数量、最近测试或同步结果，并提供编辑、测试、同步、启停
 和添加模型操作。添加模型先从某个 Provider 卡片进入或在 Models 页选择 Provider，
 再填写上游模型/部署 ID 和可选显示名称；保存通过既有 Admin API。

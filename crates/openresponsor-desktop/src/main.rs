@@ -697,6 +697,7 @@ struct DesktopApp {
     sidebar_collapsed: bool,
     show_connection: bool,
     show_settings: bool,
+    provider_logo_textures: HashMap<String, egui::TextureHandle>,
     management: ManagementState,
     playground: PlaygroundState,
     message: String,
@@ -746,6 +747,7 @@ impl DesktopApp {
             sidebar_collapsed,
             show_connection: false,
             show_settings: false,
+            provider_logo_textures: HashMap::new(),
             management: ManagementState::default(),
             playground: PlaygroundState::default(),
             message,
@@ -1434,6 +1436,79 @@ impl DesktopApp {
             .map_or(0, Vec::len)
     }
 
+    fn draw_provider_mark(
+        &mut self,
+        ui: &mut egui::Ui,
+        brand: ProviderBrand,
+        label: &str,
+        graphic_mode: bool,
+    ) {
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(118.0, 38.0), egui::Sense::hover());
+        let painter = ui.painter();
+        let inner = rect.shrink(2.0);
+        painter.rect_filled(
+            inner,
+            egui::CornerRadius::same(7),
+            brand.color.gamma_multiply(0.10),
+        );
+        painter.rect_stroke(
+            inner,
+            egui::CornerRadius::same(7),
+            egui::Stroke::new(1.0_f32, brand.color.gamma_multiply(0.45)),
+            egui::StrokeKind::Middle,
+        );
+        if let Some(svg) = brand.logo {
+            let texture = if let Some(texture) = self.provider_logo_textures.get(brand.wordmark) {
+                Some(texture.clone())
+            } else {
+                match egui_extras::image::load_svg_bytes(svg) {
+                    Ok(image) => {
+                        let texture = ui.ctx().load_texture(
+                            format!("provider-logo-{}", brand.wordmark),
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        self.provider_logo_textures
+                            .insert(brand.wordmark.to_string(), texture.clone());
+                        Some(texture)
+                    }
+                    Err(error) => {
+                        self.message = format!("Could not load {} logo: {error}", brand.wordmark);
+                        None
+                    }
+                }
+            };
+            if let Some(texture) = texture {
+                let source_size = texture.size_vec2();
+                let scale = (inner.width() * 0.88 / source_size.x)
+                    .min(inner.height() * 0.78 / source_size.y);
+                let image_size = source_size * scale;
+                let image_rect = egui::Rect::from_center_size(inner.center(), image_size);
+                painter.image(
+                    texture.id(),
+                    image_rect,
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            } else {
+                paint_icon(painter, inner.shrink(8.0), IconGlyph::Provider, brand.color);
+            }
+        } else {
+            paint_icon(painter, inner.shrink(8.0), IconGlyph::Provider, brand.color);
+            if !graphic_mode {
+                painter.text(
+                    egui::pos2(inner.center().x, inner.bottom() - 5.0),
+                    egui::Align2::CENTER_CENTER,
+                    brand.wordmark,
+                    egui::FontId::proportional(8.0),
+                    brand.color,
+                );
+            }
+        }
+        response.on_hover_text(format!("{label} · {}", brand.wordmark));
+    }
+
     fn draw_sidebar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let collapse_label = if self.sidebar_collapsed {
@@ -1748,19 +1823,16 @@ impl DesktopApp {
             &self.management.provider_kind,
             &self.management.provider_base_url,
         );
+        let provider_name = self.management.provider_name.clone();
+        let graphic_mode = self.graphic_mode();
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
-                draw_provider_mark(
-                    ui,
-                    brand,
-                    &self.management.provider_name,
-                    self.graphic_mode(),
-                );
+                self.draw_provider_mark(ui, brand, &provider_name, graphic_mode);
                 ui.vertical(|ui| {
-                    ui.strong(if self.management.provider_name.is_empty() {
+                    ui.strong(if provider_name.is_empty() {
                         self.tr("Provider card preview")
                     } else {
-                        &self.management.provider_name
+                        &provider_name
                     });
                     protocol_pill(
                         ui,
@@ -1769,7 +1841,7 @@ impl DesktopApp {
                             &self.management.provider_name,
                             &self.management.provider_base_url,
                         ),
-                        self.graphic_mode(),
+                        graphic_mode,
                     );
                 });
             });
@@ -1855,7 +1927,7 @@ impl DesktopApp {
                 &string_field(&provider, "base_url"),
             );
             ui.horizontal(|ui| {
-                draw_provider_mark(ui, brand, &name, self.graphic_mode());
+                self.draw_provider_mark(ui, brand, &name, self.graphic_mode());
                 ui.vertical(|ui| {
                     ui.strong(&name);
                     ui.small(string_field(&provider, "base_url"));
@@ -1956,7 +2028,7 @@ impl DesktopApp {
         let base_url = string_field(&provider, "base_url");
         let brand = provider_brand(name, &kind, &base_url);
         ui.horizontal(|ui| {
-            draw_provider_mark(ui, brand, name, self.graphic_mode());
+            self.draw_provider_mark(ui, brand, name, self.graphic_mode());
             ui.vertical(|ui| {
                 ui.heading(name);
                 protocol_pill(
@@ -2707,7 +2779,7 @@ impl DesktopApp {
         let protocol = protocol_badge(&kind, &name, &base_url);
         let card = egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
-                draw_provider_mark(ui, brand, &name, graphic_mode);
+                self.draw_provider_mark(ui, brand, &name, graphic_mode);
                 let response = ui.selectable_label(
                     matches!(
                         &self.management.inspector,
@@ -3066,7 +3138,7 @@ impl DesktopApp {
                 let brand = provider_brand(&provider, &kind, &base_url);
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        draw_provider_mark(ui, brand, &provider, self.graphic_mode());
+                        self.draw_provider_mark(ui, brand, &provider, self.graphic_mode());
                         ui.heading(format!(
                             "{} · {} {}",
                             provider,
@@ -3433,7 +3505,7 @@ impl DesktopApp {
                             RouteDragPayload::Model(id.clone()),
                             |ui| {
                                 ui.horizontal(|ui| {
-                                    draw_provider_mark(
+                                    self.draw_provider_mark(
                                         ui,
                                         provider_brand(&provider_name, &kind, &base_url),
                                         &provider_name,
@@ -5574,7 +5646,22 @@ fn icon_badge(ui: &mut egui::Ui, icon: IconGlyph, label: &str, graphic_mode: boo
 struct ProviderBrand {
     wordmark: &'static str,
     color: egui::Color32,
+    logo: Option<&'static [u8]>,
 }
+
+const OPENAI_LOGO: &[u8] = include_bytes!("../assets/provider-logos/openai.svg");
+const ANTHROPIC_LOGO: &[u8] = include_bytes!("../assets/provider-logos/anthropic.svg");
+const GOOGLE_GEMINI_LOGO: &[u8] = include_bytes!("../assets/provider-logos/google_gemini.svg");
+const AZURE_LOGO: &[u8] = include_bytes!("../assets/provider-logos/azure.svg");
+const AWS_LOGO: &[u8] = include_bytes!("../assets/provider-logos/aws.svg");
+const BEDROCK_LOGO: &[u8] = include_bytes!("../assets/provider-logos/bedrock.svg");
+const MISTRAL_LOGO: &[u8] = include_bytes!("../assets/provider-logos/mistral.svg");
+const GROQ_LOGO: &[u8] = include_bytes!("../assets/provider-logos/groq.svg");
+const DEEPSEEK_LOGO: &[u8] = include_bytes!("../assets/provider-logos/deepseek.svg");
+const QWEN_LOGO: &[u8] = include_bytes!("../assets/provider-logos/qwen.svg");
+const ZHIPU_LOGO: &[u8] = include_bytes!("../assets/provider-logos/zhipu.svg");
+const OLLAMA_LOGO: &[u8] = include_bytes!("../assets/provider-logos/ollama.svg");
+const OPENROUTER_LOGO: &[u8] = include_bytes!("../assets/provider-logos/openrouter.svg");
 
 fn provider_brand(name: &str, kind: &str, base_url: &str) -> ProviderBrand {
     let value = format!("{name} {kind} {base_url}").to_ascii_lowercase();
@@ -5582,36 +5669,49 @@ fn provider_brand(name: &str, kind: &str, base_url: &str) -> ProviderBrand {
         ProviderBrand {
             wordmark: "Anthropic",
             color: egui::Color32::from_rgb(224, 132, 84),
+            logo: Some(ANTHROPIC_LOGO),
         }
     } else if value.contains("gemini") || value.contains("google") {
         ProviderBrand {
-            wordmark: "Google",
+            wordmark: "Google Gemini",
             color: egui::Color32::from_rgb(76, 155, 240),
+            logo: Some(GOOGLE_GEMINI_LOGO),
         }
     } else if value.contains("azure") {
         ProviderBrand {
             wordmark: "Azure",
             color: egui::Color32::from_rgb(48, 153, 235),
+            logo: Some(AZURE_LOGO),
         }
-    } else if value.contains("bedrock") || value.contains("aws") {
+    } else if value.contains("bedrock") {
+        ProviderBrand {
+            wordmark: "Amazon Bedrock",
+            color: egui::Color32::from_rgb(241, 165, 66),
+            logo: Some(BEDROCK_LOGO),
+        }
+    } else if value.contains("aws") {
         ProviderBrand {
             wordmark: "AWS",
             color: egui::Color32::from_rgb(241, 165, 66),
+            logo: Some(AWS_LOGO),
         }
     } else if value.contains("mistral") {
         ProviderBrand {
             wordmark: "Mistral",
             color: egui::Color32::from_rgb(235, 115, 78),
+            logo: Some(MISTRAL_LOGO),
         }
     } else if value.contains("groq") {
         ProviderBrand {
             wordmark: "Groq",
             color: egui::Color32::from_rgb(218, 90, 156),
+            logo: Some(GROQ_LOGO),
         }
     } else if value.contains("deepseek") {
         ProviderBrand {
             wordmark: "DeepSeek",
             color: egui::Color32::from_rgb(70, 150, 225),
+            logo: Some(DEEPSEEK_LOGO),
         }
     } else if value.contains("qwen")
         || value.contains("aliyun")
@@ -5622,84 +5722,39 @@ fn provider_brand(name: &str, kind: &str, base_url: &str) -> ProviderBrand {
         ProviderBrand {
             wordmark: "Qwen",
             color: egui::Color32::from_rgb(102, 108, 226),
+            logo: Some(QWEN_LOGO),
         }
     } else if value.contains("zhipu") || value.contains("glm") || value.contains("智谱") {
         ProviderBrand {
             wordmark: "Zhipu",
             color: egui::Color32::from_rgb(79, 178, 154),
+            logo: Some(ZHIPU_LOGO),
         }
     } else if value.contains("ollama") {
         ProviderBrand {
             wordmark: "Ollama",
             color: egui::Color32::from_rgb(114, 192, 128),
+            logo: Some(OLLAMA_LOGO),
         }
     } else if value.contains("openrouter") {
         ProviderBrand {
             wordmark: "OpenRouter",
             color: egui::Color32::from_rgb(160, 126, 235),
+            logo: Some(OPENROUTER_LOGO),
         }
     } else if value.contains("openai") {
         ProviderBrand {
             wordmark: "OpenAI",
             color: egui::Color32::from_rgb(78, 194, 154),
+            logo: Some(OPENAI_LOGO),
         }
     } else {
         ProviderBrand {
             wordmark: "Provider",
             color: egui::Color32::from_rgb(140, 151, 173),
+            logo: None,
         }
     }
-}
-
-fn draw_provider_mark(ui: &mut egui::Ui, brand: ProviderBrand, label: &str, _graphic_mode: bool) {
-    let text = brand.wordmark;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(112.0, 34.0), egui::Sense::hover());
-    let painter = ui.painter();
-    let inner = rect.shrink(2.0);
-    painter.rect_filled(
-        inner,
-        egui::CornerRadius::same(7),
-        brand.color.gamma_multiply(0.12),
-    );
-    painter.rect_stroke(
-        inner,
-        egui::CornerRadius::same(7),
-        egui::Stroke::new(1.0_f32, brand.color.gamma_multiply(0.55)),
-        egui::StrokeKind::Middle,
-    );
-    let galley = painter.layout_no_wrap(
-        text.to_string(),
-        egui::FontId::proportional(12.5),
-        brand.color,
-    );
-    painter.galley(
-        egui::pos2(
-            inner.center().x - galley.size().x / 2.0,
-            inner.center().y - galley.size().y / 2.0 - 1.0,
-        ),
-        galley,
-        brand.color,
-    );
-    let underline_width = (inner.width() * 0.42).min(48.0);
-    painter.line_segment(
-        [
-            egui::pos2(
-                inner.center().x - underline_width / 2.0,
-                inner.bottom() - 5.0,
-            ),
-            egui::pos2(
-                inner.center().x + underline_width / 2.0,
-                inner.bottom() - 5.0,
-            ),
-        ],
-        egui::Stroke::new(2.0_f32, brand.color),
-    );
-    painter.circle_filled(
-        egui::pos2(inner.left() + 8.0, inner.top() + 8.0),
-        2.0,
-        brand.color,
-    );
-    response.on_hover_text(format!("{label} · {}", brand.wordmark));
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -6062,7 +6117,10 @@ mod tests {
         image_data_url, model_capabilities, model_connection, model_owner, model_protocol,
         normalize_scale_percent, protocol_badge, provider_brand, system_cjk_font_candidates,
         translate, validate_api_base_url, validate_host, validate_route_graph, DesktopSettings,
-        IconGlyph, ImagePayload, Language, ModelTestingMode, PlaygroundProtocol, UI_SCALE_PRESETS,
+        IconGlyph, ImagePayload, Language, ModelTestingMode, PlaygroundProtocol, ANTHROPIC_LOGO,
+        AWS_LOGO, AZURE_LOGO, BEDROCK_LOGO, DEEPSEEK_LOGO, GOOGLE_GEMINI_LOGO, GROQ_LOGO,
+        MISTRAL_LOGO, OLLAMA_LOGO, OPENAI_LOGO, OPENROUTER_LOGO, QWEN_LOGO, UI_SCALE_PRESETS,
+        ZHIPU_LOGO,
     };
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use serde_json::json;
@@ -6206,6 +6264,28 @@ mod tests {
             "OpenAI"
         );
         assert!(icons.len() >= 25);
+    }
+
+    #[test]
+    fn bundled_provider_logos_are_valid_svg() {
+        let logos = [
+            OPENAI_LOGO,
+            ANTHROPIC_LOGO,
+            GOOGLE_GEMINI_LOGO,
+            AZURE_LOGO,
+            AWS_LOGO,
+            BEDROCK_LOGO,
+            MISTRAL_LOGO,
+            GROQ_LOGO,
+            DEEPSEEK_LOGO,
+            QWEN_LOGO,
+            ZHIPU_LOGO,
+            OLLAMA_LOGO,
+            OPENROUTER_LOGO,
+        ];
+        for logo in logos {
+            assert!(egui_extras::image::load_svg_bytes(logo).is_ok());
+        }
     }
 
     #[test]

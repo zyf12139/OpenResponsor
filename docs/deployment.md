@@ -159,20 +159,20 @@ The desktop persists only language, scale, connection metadata and layout
 preferences in the operating system user configuration directory. Admin tokens,
 client keys, and provider secrets are never included in that file.
 
-Provider cards use locally drawn colored vendor wordmarks, with brand colors
-selected from provider kind, name, or API URL. Common mappings include OpenAI,
-Anthropic, Google/Gemini, Azure, AWS/Bedrock, Mistral, Groq, DeepSeek, Qwen,
-Zhipu, Ollama, and OpenRouter; unknown providers get a generic `Provider`
-wordmark. The repository currently has no third-party logo assets with an
-auditable redistribution license, so graphic mode uses official vendor names
-and locally painted egui vector icons. The desktop does not download logo
-images, bundle unlicensed logo assets, use a WebView, or invent numeric marks.
-All vendor wordmarks use the same typeface, size, weight, capsule, and accent
-line; only the brand name and brand color vary. Cards show connection health,
-endpoint, credential/model counts, recent test or sync
-activity, and edit, test, sync, enable, and add-model actions. Adding a model
-starts from a provider connection and submits the entered upstream model ID
-through the existing Admin API.
+Provider cards use bundled, locally rendered vendor logos selected from the
+provider kind, name, or API URL. Common mappings include OpenAI, Anthropic,
+Google/Gemini, Azure, AWS/Bedrock, Mistral, Groq, DeepSeek, Qwen, Zhipu,
+Ollama, and OpenRouter; unknown providers get a generic `Provider` icon and
+wordmark. The `logos` assets come from the pinned
+`@iconify-json/logos` 1.2.21 package and its CC0-1.0 collection license.
+Zhipu comes from the pinned `@iconify-json/thesvg` 1.2.28 package and its MIT
+license. The extracted SVGs and source records are in
+`crates/openresponsor-desktop/assets/provider-logos/`. `egui_extras` rasterizes
+them locally, so the desktop does not download logo images, use a WebView, or
+invent numeric marks. Cards show connection health, endpoint, credential/model
+counts, recent test or sync activity, and edit, test, sync, enable, and
+add-model actions. Adding a model starts from a provider connection and submits
+the entered upstream model ID through the existing Admin API.
 
 The Models view folds resources through **provider → API/connection → model
 owner → protocol → model**. Each level shows counts; search and sorting are
