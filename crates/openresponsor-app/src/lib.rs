@@ -6,8 +6,8 @@ use openresponsor_config::{BootstrapConfig, ConfigError, LoadedConfig};
 use openresponsor_core::{
     find_model_preset, new_id, now, ApiKey, AuditLog, AuthType, Budget, Capabilities, Credential,
     MasterKeySource, Model, ModelPreset, ModelSource, Pricing, Provider, ProviderKind,
-    ProviderSettings, RequestLog, RouteTarget, RoutingStrategy, UsageSummary, VirtualModel,
-    MODEL_CATALOG_VERSION,
+    ProviderSettings, RequestLog, RouteTarget, RoutingConstraints, RoutingStrategy, UsageSummary,
+    VirtualModel, MODEL_CATALOG_VERSION,
 };
 use openresponsor_provider::{ProviderClient, ProviderError, UpstreamTimeouts};
 use openresponsor_secrets::{
@@ -15,6 +15,7 @@ use openresponsor_secrets::{
     load_vault, KeyLocation, SecretError, Vault,
 };
 use openresponsor_store::{PruneStats, RequestLogFilter, Store, StoreError, UsageBreakdownRow};
+use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use thiserror::Error;
 
@@ -1097,6 +1098,7 @@ impl App {
                     "description": virtual_model.description,
                     "strategy": virtual_model.strategy.as_str(),
                     "enabled": virtual_model.enabled,
+                    "constraints": virtual_model.constraints,
                     "metadata": virtual_model.metadata,
                 })
             })
@@ -1112,6 +1114,7 @@ impl App {
                     "priority": target.priority,
                     "weight": target.weight,
                     "enabled": target.enabled,
+                    "constraints": target.constraints,
                 })
             })
             .collect();
@@ -1385,6 +1388,8 @@ impl App {
                 .and_then(Value::as_str)
                 .and_then(|value| value.parse::<RoutingStrategy>().ok())
                 .unwrap_or(RoutingStrategy::Failover);
+            let constraints = parse_policy_value::<RoutingConstraints>(&entry, "constraints")?;
+            constraints.validate().map_err(AppError::InvalidInput)?;
             match self
                 .add_virtual_model(AddVirtualModelInput {
                     name: name.to_string(),
@@ -1397,6 +1402,7 @@ impl App {
                         .and_then(Value::as_str)
                         .map(ToString::to_string),
                     strategy,
+                    constraints,
                 })
                 .await
             {
@@ -1424,12 +1430,15 @@ impl App {
             };
             let priority = entry.get("priority").and_then(Value::as_i64).unwrap_or(1) as i32;
             let weight = entry.get("weight").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let constraints = parse_policy_value::<RoutingConstraints>(&entry, "constraints")?;
+            constraints.validate().map_err(AppError::InvalidInput)?;
             match self
                 .add_route_target(AddRouteTargetInput {
                     virtual_model: virtual_model.to_string(),
                     model_id: model_id.to_string(),
                     priority,
                     weight: weight.max(1),
+                    constraints,
                 })
                 .await
             {
@@ -1574,6 +1583,10 @@ impl App {
                 "a canonical model with id '{name}' already exists"
             )));
         }
+        input
+            .constraints
+            .validate()
+            .map_err(AppError::InvalidInput)?;
         let ts = now();
         let virtual_model = VirtualModel {
             id: name.clone(),
@@ -1581,6 +1594,7 @@ impl App {
             description: input.description,
             strategy: input.strategy,
             enabled: true,
+            constraints: input.constraints,
             metadata: Value::Object(Default::default()),
             created_at: ts,
             updated_at: ts,
@@ -1623,6 +1637,10 @@ impl App {
         }
         if let Some(enabled) = input.enabled {
             virtual_model.enabled = enabled;
+        }
+        if let Some(constraints) = input.constraints {
+            constraints.validate().map_err(AppError::InvalidInput)?;
+            virtual_model.constraints = constraints;
         }
         if !self.store.update_virtual_model(&virtual_model).await? {
             return Err(AppError::NotFound(format!(
@@ -1676,6 +1694,10 @@ impl App {
                 "route target weight must be greater than 0".to_string(),
             ));
         }
+        input
+            .constraints
+            .validate()
+            .map_err(AppError::InvalidInput)?;
         let existing = self.store.list_route_targets(&virtual_model.id).await?;
         if existing.iter().any(|target| target.model_id == model.id) {
             return Err(AppError::AlreadyExists(format!(
@@ -1691,6 +1713,7 @@ impl App {
             priority: input.priority,
             weight: input.weight,
             enabled: true,
+            constraints: input.constraints,
             created_at: ts,
             updated_at: ts,
         };
@@ -1731,6 +1754,7 @@ impl App {
         priority: Option<i32>,
         weight: Option<u32>,
         enabled: Option<bool>,
+        constraints: Option<RoutingConstraints>,
     ) -> Result<RouteTarget, AppError> {
         let target = self
             .store
@@ -1745,8 +1769,10 @@ impl App {
         }
         let priority = priority.unwrap_or(target.priority);
         let enabled = enabled.unwrap_or(target.enabled);
+        let constraints = constraints.unwrap_or(target.constraints);
+        constraints.validate().map_err(AppError::InvalidInput)?;
         self.store
-            .update_route_target(&target.id, priority, weight, enabled)
+            .update_route_target(&target.id, priority, weight, enabled, &constraints)
             .await?;
         self.store
             .get_route_target(&target.id)
@@ -1946,6 +1972,7 @@ pub struct AddVirtualModelInput {
     pub display_name: Option<String>,
     pub description: Option<String>,
     pub strategy: RoutingStrategy,
+    pub constraints: RoutingConstraints,
 }
 
 pub struct UpdateVirtualModelInput {
@@ -1954,6 +1981,7 @@ pub struct UpdateVirtualModelInput {
     pub description: Option<String>,
     pub strategy: Option<RoutingStrategy>,
     pub enabled: Option<bool>,
+    pub constraints: Option<RoutingConstraints>,
 }
 
 pub struct AddRouteTargetInput {
@@ -1961,6 +1989,7 @@ pub struct AddRouteTargetInput {
     pub model_id: String,
     pub priority: i32,
     pub weight: u32,
+    pub constraints: RoutingConstraints,
 }
 
 pub struct UpdateModelInput {
@@ -2010,6 +2039,20 @@ fn build_pricing(
         output_per_million: output_price,
         cached_input_per_million: cached,
     })
+}
+
+fn parse_policy_value<T>(entry: &Value, field: &str) -> Result<T, AppError>
+where
+    T: DeserializeOwned + Default,
+{
+    let value = entry
+        .get(field)
+        .cloned()
+        .filter(|value| !value.is_null())
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|err| AppError::InvalidInput(format!("invalid {field}: {err}")))?;
+    Ok(value.unwrap_or_default())
 }
 
 fn validate_virtual_model_name(name: &str) -> Result<(), AppError> {
@@ -2544,10 +2587,29 @@ mod tests {
                 display_name: Some("Coding".to_string()),
                 description: None,
                 strategy: RoutingStrategy::Failover,
+                constraints: RoutingConstraints::default(),
             })
             .await
             .expect("add virtual");
         assert_eq!(virtual_model.id, "coding");
+        assert_eq!(virtual_model.constraints, RoutingConstraints::default());
+
+        let constrained = app
+            .update_virtual_model(UpdateVirtualModelInput {
+                name: "coding".to_string(),
+                display_name: None,
+                description: None,
+                strategy: None,
+                enabled: None,
+                constraints: Some(RoutingConstraints {
+                    min_context_window: Some(8_192),
+                    provider_allow: Some(vec!["anthropic-main".to_string()]),
+                    provider_deny: vec![],
+                }),
+            })
+            .await
+            .expect("update virtual constraints");
+        assert_eq!(constrained.constraints.min_context_window, Some(8_192));
 
         let duplicate = app
             .add_virtual_model(AddVirtualModelInput {
@@ -2555,6 +2617,7 @@ mod tests {
                 display_name: None,
                 description: None,
                 strategy: RoutingStrategy::Failover,
+                constraints: RoutingConstraints::default(),
             })
             .await;
         assert!(matches!(duplicate, Err(AppError::AlreadyExists(_))));
@@ -2565,6 +2628,7 @@ mod tests {
                 display_name: None,
                 description: None,
                 strategy: RoutingStrategy::Failover,
+                constraints: RoutingConstraints::default(),
             })
             .await;
         assert!(matches!(invalid, Err(AppError::InvalidInput(_))));
@@ -2575,6 +2639,7 @@ mod tests {
                 model_id: "anthropic-main/claude-sonnet-4-5".to_string(),
                 priority: 1,
                 weight: 1,
+                constraints: RoutingConstraints::default(),
             })
             .await
             .expect("primary target");
@@ -2584,6 +2649,7 @@ mod tests {
                 model_id: "openai-main/gpt-4.1".to_string(),
                 priority: 2,
                 weight: 2,
+                constraints: RoutingConstraints::default(),
             })
             .await
             .expect("secondary target");
@@ -2594,6 +2660,7 @@ mod tests {
                 model_id: "openai-main/gpt-4.1".to_string(),
                 priority: 1,
                 weight: 1,
+                constraints: RoutingConstraints::default(),
             })
             .await;
         assert!(matches!(duplicate_target, Err(AppError::AlreadyExists(_))));
@@ -2604,6 +2671,7 @@ mod tests {
                 model_id: "openai-main/missing".to_string(),
                 priority: 1,
                 weight: 1,
+                constraints: RoutingConstraints::default(),
             })
             .await;
         assert!(matches!(missing_model, Err(AppError::NotFound(_))));
@@ -2614,6 +2682,7 @@ mod tests {
                 model_id: "openai-main/gpt-4.1".to_string(),
                 priority: 1,
                 weight: 0,
+                constraints: RoutingConstraints::default(),
             })
             .await;
         assert!(matches!(
@@ -2626,11 +2695,22 @@ mod tests {
         assert_eq!(targets[0].model_id, "anthropic-main/claude-sonnet-4-5");
 
         let updated = app
-            .update_route_target(&secondary.id, Some(1), Some(5), None)
+            .update_route_target(
+                &secondary.id,
+                Some(1),
+                Some(5),
+                None,
+                Some(RoutingConstraints {
+                    min_context_window: Some(16_384),
+                    provider_allow: Some(vec!["openai-main".to_string()]),
+                    provider_deny: vec![],
+                }),
+            )
             .await
             .expect("update target");
         assert_eq!(updated.weight, 5);
         assert_eq!(updated.priority, 1);
+        assert_eq!(updated.constraints.min_context_window, Some(16_384));
 
         app.remove_route_target("coding", "openai-main/gpt-4.1")
             .await

@@ -263,6 +263,30 @@ impl FromStr for RoutingStrategy {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoutingConstraints {
+    pub min_context_window: Option<u32>,
+    pub provider_allow: Option<Vec<String>>,
+    pub provider_deny: Vec<String>,
+}
+
+impl RoutingConstraints {
+    pub fn validate(&self) -> Result<(), String> {
+        for provider in self
+            .provider_allow
+            .iter()
+            .flatten()
+            .chain(self.provider_deny.iter())
+        {
+            if provider.trim().is_empty() {
+                return Err("provider constraints must not contain empty names".to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VirtualModel {
     /// Public model name exposed to clients (e.g. `coding`).
@@ -271,6 +295,8 @@ pub struct VirtualModel {
     pub description: Option<String>,
     pub strategy: RoutingStrategy,
     pub enabled: bool,
+    #[serde(default)]
+    pub constraints: RoutingConstraints,
     pub metadata: Value,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -287,6 +313,8 @@ pub struct RouteTarget {
     /// Relative selection weight within the same priority (failover) or overall (weighted).
     pub weight: u32,
     pub enabled: bool,
+    #[serde(default)]
+    pub constraints: RoutingConstraints,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -481,4 +509,33 @@ pub struct AuditLog {
     pub before: Option<Value>,
     pub after: Option<Value>,
     pub ip: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RoutingConstraints;
+
+    #[test]
+    fn routing_constraints_validate_provider_names() {
+        let valid = RoutingConstraints {
+            min_context_window: Some(8_192),
+            provider_allow: Some(vec!["openai".to_string()]),
+            provider_deny: vec!["legacy".to_string()],
+        };
+        assert!(valid.validate().is_ok());
+
+        let invalid = RoutingConstraints {
+            provider_allow: Some(vec![String::new()]),
+            ..RoutingConstraints::default()
+        };
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn routing_constraints_default_preserves_legacy_behavior() {
+        let constraints = RoutingConstraints::default();
+        assert_eq!(constraints.min_context_window, None);
+        assert_eq!(constraints.provider_allow, None);
+        assert!(constraints.provider_deny.is_empty());
+    }
 }

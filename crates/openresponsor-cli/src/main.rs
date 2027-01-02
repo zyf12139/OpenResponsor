@@ -10,7 +10,7 @@ use openresponsor_app::{
 use openresponsor_config::{LoadedConfig, LogFormat};
 use openresponsor_core::{
     ApiKey, AuditLog, AuthType, Budget, Model, ProviderKind, RequestLog, RouteTarget,
-    RoutingStrategy,
+    RoutingConstraints, RoutingStrategy,
 };
 use openresponsor_store::{RequestLogFilter, UsageBreakdownRow};
 use serde::Serialize;
@@ -1098,6 +1098,7 @@ async fn cmd_virtual_model(
                     display_name,
                     description,
                     strategy,
+                    constraints: RoutingConstraints::default(),
                 })
                 .await?;
             if json {
@@ -1151,6 +1152,7 @@ async fn cmd_virtual_model(
                     model_id: model,
                     priority,
                     weight,
+                    constraints: RoutingConstraints::default(),
                 })
                 .await?;
             if json {
@@ -1194,7 +1196,7 @@ async fn cmd_virtual_model(
             enabled,
         } => {
             let target = app
-                .update_route_target(&id, priority, weight, enabled)
+                .update_route_target(&id, priority, weight, enabled, None)
                 .await?;
             if json {
                 print_json(&target)?;

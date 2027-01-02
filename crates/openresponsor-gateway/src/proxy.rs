@@ -9,7 +9,7 @@ use axum::response::Response;
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 use openresponsor_core::{
     json_exceeds_nesting_depth, new_id, now, AuthType, Credential, ErrorClass, Model, Provider,
-    RequestLog, RouteTarget, TokenUsage, UsageRecord, MAX_JSON_NESTING_DEPTH,
+    RequestLog, RouteTarget, RoutingConstraints, TokenUsage, UsageRecord, MAX_JSON_NESTING_DEPTH,
 };
 use openresponsor_protocol::{
     anthropic, audio, convert, embeddings, images, openai, speech, AnthropicPassthroughTracker,
@@ -509,6 +509,39 @@ fn capability_violation(model: &Model, requirements: &Requirements) -> Option<&'
     None
 }
 
+fn route_constraint_violation(
+    constraints: &RoutingConstraints,
+    model: &Model,
+    provider: &Provider,
+) -> Option<String> {
+    if let Some(minimum) = constraints.min_context_window {
+        if model.context_window.unwrap_or(0) < minimum {
+            return Some(format!(
+                "context window is below the required {minimum} tokens"
+            ));
+        }
+    }
+    if let Some(allowed) = &constraints.provider_allow {
+        if !allowed
+            .iter()
+            .any(|name| name == &provider.name || name == &provider.id)
+        {
+            return Some(format!(
+                "provider '{}' is not in the allow list",
+                provider.name
+            ));
+        }
+    }
+    if constraints
+        .provider_deny
+        .iter()
+        .any(|name| name == &provider.name || name == &provider.id)
+    {
+        return Some(format!("provider '{}' is denied", provider.name));
+    }
+    None
+}
+
 async fn resolve_candidates(
     state: &GatewayState,
     protocol: IngressProtocol,
@@ -617,9 +650,25 @@ async fn resolve_candidates(
                 ),
             ));
         }
+        let constrained: Vec<_> = capable
+            .into_iter()
+            .filter(|(target, model, provider)| {
+                route_constraint_violation(&virtual_model.constraints, model, provider).is_none()
+                    && route_constraint_violation(&target.constraints, model, provider).is_none()
+            })
+            .collect();
+        if constrained.is_empty() {
+            return Err(ApiFailure::custom(
+                protocol,
+                400,
+                "invalid_request_error",
+                "routing_constraints_no_match",
+                format!("No route target for virtual model '{requested}' satisfies its routing constraints."),
+            ));
+        }
         let mut by_target: HashMap<String, (Model, Provider)> = HashMap::new();
         let mut routing_candidates = Vec::new();
-        for (target, model, provider) in capable {
+        for (target, model, provider) in constrained {
             routing_candidates.push(RouteCandidate {
                 id: target.id.clone(),
                 priority: target.priority,

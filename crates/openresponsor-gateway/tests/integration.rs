@@ -4,8 +4,8 @@ use std::time::Duration;
 use openresponsor_config::BootstrapConfig;
 use openresponsor_core::{
     new_id, now, ApiKey, AuditLog, AuthType, Budget, Capabilities, Credential, Model, ModelSource,
-    Pricing, Provider, ProviderKind, ProviderSettings, RequestLog, RouteTarget, RoutingStrategy,
-    UsageRecord, VirtualModel,
+    Pricing, Provider, ProviderKind, ProviderSettings, RequestLog, RouteTarget, RoutingConstraints,
+    RoutingStrategy, UsageRecord, VirtualModel,
 };
 use openresponsor_gateway::{serve, GatewayState};
 use openresponsor_secrets::{generate_api_key, hash_secret, Vault};
@@ -384,6 +384,7 @@ impl Harness {
             description: None,
             strategy,
             enabled: true,
+            constraints: RoutingConstraints::default(),
             metadata: json!({}),
             created_at: ts,
             updated_at: ts,
@@ -400,6 +401,7 @@ impl Harness {
                 priority: *priority,
                 weight: *weight,
                 enabled: true,
+                constraints: RoutingConstraints::default(),
                 created_at: ts,
                 updated_at: ts,
             };
@@ -2988,6 +2990,116 @@ async fn capability_filtering_skips_or_rejects_incapable_models() {
 }
 
 #[tokio::test]
+async fn routing_constraints_filter_targets_before_ordering() {
+    let harness = Harness::start().await;
+    let (provider, mut small_model) = harness.seed_openai_provider(&["sk-good"], None).await;
+    let large_model = harness.add_model(&provider, "large-model", None).await;
+
+    small_model.context_window = Some(4_096);
+    harness
+        .store
+        .update_model(&small_model)
+        .await
+        .expect("update small model");
+    let mut large_model = harness
+        .store
+        .get_model(&large_model.id)
+        .await
+        .expect("get large model")
+        .expect("large model exists");
+    large_model.context_window = Some(16_384);
+    harness
+        .store
+        .update_model(&large_model)
+        .await
+        .expect("update large model");
+
+    harness
+        .add_virtual(
+            "constrained",
+            RoutingStrategy::Failover,
+            &[("mock/mock-model", 1, 1), ("mock/large-model", 2, 1)],
+        )
+        .await;
+    let mut virtual_model = harness
+        .store
+        .get_virtual_model("constrained")
+        .await
+        .expect("get virtual model")
+        .expect("virtual model exists");
+    virtual_model.constraints.provider_allow = Some(vec!["mock".to_string()]);
+    harness
+        .store
+        .update_virtual_model(&virtual_model)
+        .await
+        .expect("update virtual constraints");
+    let targets = harness
+        .store
+        .list_route_targets("constrained")
+        .await
+        .expect("list constrained targets");
+    let primary = targets
+        .iter()
+        .find(|target| target.model_id == "mock/mock-model")
+        .expect("primary target");
+    harness
+        .store
+        .update_route_target(
+            &primary.id,
+            primary.priority,
+            primary.weight,
+            primary.enabled,
+            &RoutingConstraints {
+                min_context_window: Some(12_000),
+                ..RoutingConstraints::default()
+            },
+        )
+        .await
+        .expect("update target constraints");
+
+    let (key, _) = harness.create_key(None).await;
+    let client = harness.client();
+    let response = post_chat(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": "constrained",
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let requests = harness.mock.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["model"], "large-model");
+
+    virtual_model.constraints.provider_allow = Some(vec!["blocked".to_string()]);
+    harness
+        .store
+        .update_virtual_model(&virtual_model)
+        .await
+        .expect("deny all providers");
+    harness.mock.clear_requests();
+    let response = post_chat(
+        &client,
+        &harness.base_url,
+        &key,
+        &json!({
+            "model": "constrained",
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+    let body: Value = response.json().await.expect("constraint error");
+    assert_eq!(body["error"]["code"], "routing_constraints_no_match");
+    assert!(harness.mock.requests().is_empty());
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn virtual_model_failover_across_protocols() {
     let harness = Harness::start().await;
     harness.seed_openai_provider(&["sk-openai"], None).await;
@@ -4774,6 +4886,8 @@ fn release_artifacts_and_upgrade_docs_are_self_consistent() {
     let migration_routing = include_str!("../../openresponsor-store/migrations/0002_routing.sql");
     let migration_responses =
         include_str!("../../openresponsor-store/migrations/0003_responses.sql");
+    let migration_policies =
+        include_str!("../../openresponsor-store/migrations/0004_routing_policies.sql");
     let app_js = include_str!("../web/app.js");
     let index_html = include_str!("../web/index.html");
 
@@ -4800,6 +4914,7 @@ fn release_artifacts_and_upgrade_docs_are_self_consistent() {
     assert!(migration_init.contains("CREATE TABLE IF NOT EXISTS providers"));
     assert!(migration_routing.contains("CREATE TABLE IF NOT EXISTS virtual_models"));
     assert!(migration_responses.contains("CREATE TABLE IF NOT EXISTS response_states"));
+    assert!(migration_policies.contains("ADD COLUMN constraints_json"));
     assert!(index_html.contains("id=\"configuration-info\""));
     assert!(app_js.contains("status.version"));
     assert!(app_js.contains("schema.compatible"));

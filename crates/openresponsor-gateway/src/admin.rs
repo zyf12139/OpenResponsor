@@ -12,7 +12,7 @@ use openresponsor_app::{
 };
 use openresponsor_core::{
     json_exceeds_nesting_depth, new_id, now, sanitize_credential_error, ApiKey, AuditLog, AuthType,
-    Budget, Credential, ErrorClass, Provider, ProviderKind, RoutingStrategy,
+    Budget, Credential, ErrorClass, Provider, ProviderKind, RoutingConstraints, RoutingStrategy,
     MAX_JSON_NESTING_DEPTH,
 };
 use openresponsor_provider::ProviderError;
@@ -195,9 +195,22 @@ fn route_target_view(target: &openresponsor_core::RouteTarget) -> Value {
         "priority": target.priority,
         "weight": target.weight,
         "enabled": target.enabled,
+        "constraints": target.constraints,
         "created_at": target.created_at,
         "updated_at": target.updated_at,
     })
+}
+
+fn parse_constraints(body: &Value) -> Result<Option<RoutingConstraints>, ApiFailure> {
+    let Some(value) = body.get("constraints").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let constraints: RoutingConstraints = serde_json::from_value(value.clone())
+        .map_err(|err| bad_request(format!("Invalid 'constraints': {err}")))?;
+    constraints
+        .validate()
+        .map_err(|err| bad_request(format!("Invalid 'constraints': {err}")))?;
+    Ok(Some(constraints))
 }
 
 fn opt_string(body: &Value, key: &str) -> Option<String> {
@@ -1190,6 +1203,7 @@ pub(crate) async fn list_virtual_models(
             "description": virtual_model.description,
             "strategy": virtual_model.strategy.as_str(),
             "enabled": virtual_model.enabled,
+            "constraints": virtual_model.constraints,
             "metadata": virtual_model.metadata,
             "created_at": virtual_model.created_at,
             "updated_at": virtual_model.updated_at,
@@ -1224,12 +1238,17 @@ pub(crate) async fn create_virtual_model(
         },
         None => RoutingStrategy::Failover,
     };
+    let constraints = match parse_constraints(&payload) {
+        Ok(value) => value.unwrap_or_default(),
+        Err(failure) => return failure.into_response(),
+    };
     match app
         .add_virtual_model(AddVirtualModelInput {
             name,
             display_name: opt_string(&payload, "display_name"),
             description: opt_string(&payload, "description"),
             strategy,
+            constraints,
         })
         .await
     {
@@ -1303,6 +1322,10 @@ pub(crate) async fn update_virtual_model(
         Ok(value) => value,
         Err(failure) => return failure.into_response(),
     };
+    let constraints = match parse_constraints(&payload) {
+        Ok(value) => value,
+        Err(failure) => return failure.into_response(),
+    };
     let app = app(&state);
     match app
         .update_virtual_model(UpdateVirtualModelInput {
@@ -1311,6 +1334,7 @@ pub(crate) async fn update_virtual_model(
             description: opt_string(&payload, "description"),
             strategy,
             enabled,
+            constraints,
         })
         .await
     {
@@ -1359,12 +1383,17 @@ pub(crate) async fn add_route_target(
         Ok(None) => 1,
         Err(failure) => return failure.into_response(),
     };
+    let constraints = match parse_constraints(&payload) {
+        Ok(value) => value.unwrap_or_default(),
+        Err(failure) => return failure.into_response(),
+    };
     match app
         .add_route_target(AddRouteTargetInput {
             virtual_model,
             model_id,
             priority,
             weight,
+            constraints,
         })
         .await
     {
@@ -1441,8 +1470,12 @@ pub(crate) async fn update_route_target(
         Ok(value) => value,
         Err(failure) => return failure.into_response(),
     };
+    let constraints = match parse_constraints(&payload) {
+        Ok(value) => value,
+        Err(failure) => return failure.into_response(),
+    };
     match app
-        .update_route_target(&id, priority, weight, enabled)
+        .update_route_target(&id, priority, weight, enabled, constraints)
         .await
     {
         Ok(target) => {
