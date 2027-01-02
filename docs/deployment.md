@@ -112,6 +112,16 @@ runtime status. Playground calls the existing client endpoints for basic Chat
 Completions and Responses requests. The browser helper is optional and does not
 form the main desktop path.
 
+The desktop management workspace uses a project management layout: a collapsible
+left navigation, a top workspace bar with connection and local serve status, a
+central work area, and a right Inspector. Providers are shown as cards with
+health, model and credential counts, filtering, grouping, enable/disable,
+testing and sync actions. Models are grouped by provider with search and
+capability labels. Routing provides an egui drag and drop canvas: drag a model
+from the palette onto a selected virtual model, move route nodes, inspect
+priority/weight/conditions/constraints, validate duplicate or empty routes, and
+save route order through the Admin API. The desktop edits no SQLite directly.
+
 ```text
 cargo build --locked --release --bin openresponsor --bin openresponsor-desktop
 ```
