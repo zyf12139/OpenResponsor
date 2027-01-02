@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use openresponsor_core::TokenUsage;
 use serde_json::{json, Map, Value};
 
@@ -27,6 +28,10 @@ const SUPPORTED_FIELDS: &[&str] = &[
     "previous_response_id",
     "conversation",
 ];
+
+pub const MAX_RESPONSES_IMAGE_DATA_URL_BYTES: usize = 8 * 1024 * 1024;
+const RESPONSES_IMAGE_MEDIA_TYPES: &[&str] =
+    &["image/gif", "image/jpeg", "image/png", "image/webp"];
 
 fn conversion_error(message: impl Into<String>) -> ConversionError {
     ConversionError(message.into())
@@ -195,6 +200,144 @@ pub fn parse_response_state_request(
     parse_state_fields(object)
 }
 
+fn validate_image_detail(value: Option<&Value>) -> Result<Option<String>, ConversionError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let detail = value
+        .as_str()
+        .ok_or_else(|| conversion_error("'detail' must be one of: low, high, auto"))?;
+    if !matches!(detail, "low" | "high" | "auto") {
+        return Err(conversion_error("'detail' must be one of: low, high, auto"));
+    }
+    Ok(Some(detail.to_string()))
+}
+
+fn validate_image_url(url: &str, field: &str) -> Result<String, ConversionError> {
+    if url.trim().is_empty() {
+        return Err(conversion_error(format!(
+            "'{field}' must be a non-empty string"
+        )));
+    }
+    if let Some(rest) = url.strip_prefix("data:") {
+        if url.len() > MAX_RESPONSES_IMAGE_DATA_URL_BYTES {
+            return Err(conversion_error(format!(
+                "'{field}' data URL exceeds the {} byte limit",
+                MAX_RESPONSES_IMAGE_DATA_URL_BYTES
+            )));
+        }
+        let (metadata, data) = rest.split_once(',').ok_or_else(|| {
+            conversion_error(format!("'{field}' data URL must include a base64 payload"))
+        })?;
+        let mut metadata_parts = metadata.split(';');
+        let media_type = metadata_parts
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !RESPONSES_IMAGE_MEDIA_TYPES.contains(&media_type.as_str()) {
+            return Err(conversion_error(format!(
+                "'{field}' data URL must use a supported image media type"
+            )));
+        }
+        let mut has_base64 = false;
+        for part in metadata_parts {
+            if part.eq_ignore_ascii_case("base64") {
+                has_base64 = true;
+            } else if !part.is_empty() {
+                return Err(conversion_error(format!(
+                    "'{field}' data URL contains an unsupported parameter"
+                )));
+            }
+        }
+        if !has_base64 {
+            return Err(conversion_error(format!(
+                "'{field}' data URL must use base64 encoding"
+            )));
+        }
+        if data.is_empty() {
+            return Err(conversion_error(format!(
+                "'{field}' data URL must include a non-empty base64 payload"
+            )));
+        }
+        if STANDARD.decode(data).is_err() {
+            return Err(conversion_error(format!(
+                "'{field}' data URL contains invalid base64"
+            )));
+        }
+        return Ok(url.to_string());
+    }
+    if let Some(host_and_path) = url.strip_prefix("https://") {
+        let host = host_and_path.split('/').next().unwrap_or_default();
+        if host.is_empty()
+            || host.starts_with('?')
+            || url
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+        {
+            return Err(conversion_error(format!(
+                "'{field}' must be an https URL or a supported data URL"
+            )));
+        }
+        return Ok(url.to_string());
+    }
+    Err(conversion_error(format!(
+        "'{field}' must be an https URL or a supported data URL"
+    )))
+}
+
+fn image_part(object: &Map<String, Value>, part_type: &str) -> Result<Value, ConversionError> {
+    for key in object.keys() {
+        if !matches!(key.as_str(), "type" | "image_url" | "detail") {
+            return Err(conversion_error(format!(
+                "unsupported Responses image field '{key}'"
+            )));
+        }
+    }
+
+    let (url, detail) = match object.get("image_url") {
+        Some(Value::String(url)) => (
+            validate_image_url(url, "image_url")?,
+            validate_image_detail(object.get("detail"))?,
+        ),
+        Some(Value::Object(image_url)) => {
+            for key in image_url.keys() {
+                if !matches!(key.as_str(), "url" | "detail") {
+                    return Err(conversion_error(format!(
+                        "unsupported Responses image field 'image_url.{key}'"
+                    )));
+                }
+            }
+            let url = image_url
+                .get("url")
+                .and_then(Value::as_str)
+                .ok_or_else(|| conversion_error("'image_url.url' must be a non-empty string"))?;
+            let detail =
+                validate_image_detail(image_url.get("detail").or_else(|| object.get("detail")))?;
+            (validate_image_url(url, "image_url.url")?, detail)
+        }
+        Some(_) => {
+            return Err(conversion_error(
+                "'image_url' must be a string or an object with a string 'url'",
+            ));
+        }
+        None => {
+            return Err(conversion_error(format!(
+                "Responses image part '{part_type}' must include 'image_url'"
+            )));
+        }
+    };
+
+    let mut image_url = Map::new();
+    image_url.insert("url".to_string(), Value::String(url));
+    if let Some(detail) = detail {
+        image_url.insert("detail".to_string(), Value::String(detail));
+    }
+    Ok(json!({"type": "image_url", "image_url": Value::Object(image_url)}))
+}
+
 fn content_to_chat(value: &Value) -> Result<Value, ConversionError> {
     match value {
         Value::String(_) => Ok(value.clone()),
@@ -217,10 +360,11 @@ fn content_to_chat(value: &Value) -> Result<Value, ConversionError> {
                         })?;
                         converted.push(json!({"type": "text", "text": text}));
                     }
-                    "input_image" | "image" | "image_url" => {
-                        return Err(conversion_error(format!(
-                            "Responses content part '{part_type}' is not supported yet"
-                        )));
+                    "input_image" | "image_url" => converted.push(image_part(object, part_type)?),
+                    "image" => {
+                        return Err(conversion_error(
+                            "unsupported Responses content part type 'image'",
+                        ));
                     }
                     _ => {
                         return Err(conversion_error(format!(
@@ -293,6 +437,11 @@ fn push_input_item(messages: &mut Vec<Value>, item: &Value) -> Result<(), Conver
                 .and_then(Value::as_str)
                 .ok_or_else(|| conversion_error("input_text must include a string 'text'"))?;
             messages.push(json!({"role": "user", "content": text}));
+            Ok(())
+        }
+        Some("input_image") | Some("image_url") => {
+            let content = content_to_chat(&Value::Array(vec![item.clone()]))?;
+            messages.push(json!({"role": "user", "content": content}));
             Ok(())
         }
         Some("function_call") => {
@@ -529,6 +678,47 @@ pub fn responses_to_chat_request(responses: &Value) -> Result<Value, ConversionE
     }
 
     Ok(Value::Object(chat))
+}
+
+fn is_data_image_part(part: &Value) -> bool {
+    part.get("type").and_then(Value::as_str) == Some("image_url")
+        && part
+            .pointer("/image_url/url")
+            .and_then(Value::as_str)
+            .is_some_and(|url| url.starts_with("data:"))
+}
+
+/// Remove inline image bytes before storing normalized Responses message history.
+///
+/// Remote image references remain available for continuation. A message that
+/// contains only an inline image is omitted because there is no safe replayable
+/// representation for its content.
+pub fn sanitize_messages_for_response_state(messages: &Value) -> Value {
+    let Some(messages) = messages.as_array() else {
+        return Value::Array(Vec::new());
+    };
+    let mut sanitized = Vec::with_capacity(messages.len());
+    for message in messages {
+        let Some(object) = message.as_object() else {
+            continue;
+        };
+        let Some(content) = object.get("content").and_then(Value::as_array) else {
+            sanitized.push(message.clone());
+            continue;
+        };
+        let content: Vec<Value> = content
+            .iter()
+            .filter(|part| !is_data_image_part(part))
+            .cloned()
+            .collect();
+        if content.is_empty() {
+            continue;
+        }
+        let mut message = object.clone();
+        message.insert("content".to_string(), Value::Array(content));
+        sanitized.push(Value::Object(message));
+    }
+    Value::Array(sanitized)
 }
 
 fn text_from_content(content: Option<&Value>) -> String {
@@ -1387,6 +1577,145 @@ mod tests {
         assert_eq!(chat["messages"][1]["role"], "tool");
         assert_eq!(chat["tools"][0]["function"]["name"], "lookup");
         assert_eq!(chat["tool_choice"]["function"]["name"], "lookup");
+    }
+
+    #[test]
+    fn converts_image_parts_and_preserves_mixed_content_order() {
+        let chat = responses_to_chat_request(&json!({
+            "model": "gpt-4.1",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "before"},
+                    {
+                        "type": "input_image",
+                        "image_url": "data:image/png;base64,aGVsbG8=",
+                        "detail": "high"
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "https://example.test/image.webp", "detail": "low"}
+                    },
+                    {"type": "text", "text": "after"}
+                ]
+            }, "next turn"],
+        }))
+        .expect("image conversion");
+
+        let content = &chat["messages"][0]["content"];
+        assert_eq!(content[0], json!({"type": "text", "text": "before"}));
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(
+            content[1]["image_url"],
+            json!({"url": "data:image/png;base64,aGVsbG8=", "detail": "high"})
+        );
+        assert_eq!(
+            content[2]["image_url"],
+            json!({"url": "https://example.test/image.webp", "detail": "low"})
+        );
+        assert_eq!(content[3], json!({"type": "text", "text": "after"}));
+        assert_eq!(chat["messages"][1]["content"], "next turn");
+
+        let anthropic =
+            crate::convert::openai_to_anthropic_request(&chat, "claude-3-5-sonnet").expect("IR");
+        assert_eq!(anthropic["messages"][0]["content"][1]["type"], "image");
+        assert_eq!(
+            anthropic["messages"][0]["content"][1]["source"]["media_type"],
+            "image/png"
+        );
+        assert_eq!(
+            anthropic["messages"][0]["content"][2]["source"]["url"],
+            "https://example.test/image.webp"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_image_fields_without_echoing_image_data() {
+        let cases = [
+            (json!({"type": "input_image", "image_url": 42}), "image_url"),
+            (
+                json!({
+                    "type": "input_image",
+                    "image_url": "https://example.test/image.png",
+                    "detail": "medium"
+                }),
+                "detail",
+            ),
+            (
+                json!({"type": "input_image", "image_url": "http://example.test/image.png"}),
+                "image_url",
+            ),
+            (
+                json!({"type": "input_image", "image_url": "data:image/svg+xml;base64,PHN2Zw=="}),
+                "image_url",
+            ),
+            (
+                json!({"type": "image", "source": {"type": "base64"}}),
+                "unsupported Responses content part type 'image'",
+            ),
+            (
+                json!({
+                    "type": "input_image",
+                    "image_url": "data:image/png;base64,aGVsbG8=",
+                    "unexpected": "secret"
+                }),
+                "unexpected",
+            ),
+        ];
+        for (part, field) in cases {
+            let error = responses_to_chat_request(&json!({
+                "model": "gpt-4.1",
+                "input": [{"type": "message", "role": "user", "content": [part]}]
+            }))
+            .expect_err("invalid image input");
+            assert!(error.0.contains(field), "error was: {}", error.0);
+            assert!(!error.0.contains("aGVsbG8="));
+        }
+
+        let oversized = format!(
+            "data:image/png;base64,{}",
+            "a".repeat(MAX_RESPONSES_IMAGE_DATA_URL_BYTES)
+        );
+        let error = responses_to_chat_request(&json!({
+            "model": "gpt-4.1",
+            "input": [{"type": "input_image", "image_url": oversized}]
+        }))
+        .expect_err("oversized image input");
+        assert!(error.0.contains("image_url"));
+        assert!(error.0.contains("limit"));
+    }
+
+    #[test]
+    fn removes_inline_image_data_from_response_state_messages() {
+        let messages = sanitize_messages_for_response_state(&json!([
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "keep"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}}
+                ]
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}}
+                ]
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "https://example.test/image.png"}}
+                ]
+            }
+        ]));
+        assert_eq!(messages.as_array().map(Vec::len), Some(2));
+        assert_eq!(messages[0]["content"][0]["text"], "keep");
+        assert_eq!(
+            messages[1]["content"][0]["image_url"]["url"],
+            "https://example.test/image.png"
+        );
+        assert!(!messages.to_string().contains("aGVsbG8="));
     }
 
     #[test]

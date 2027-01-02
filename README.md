@@ -172,7 +172,7 @@ Azure 复用现有 OpenAI-compatible chat、embeddings、images 和 audio 端点
 
 ### 使用 OpenAI Responses API
 
-Responses 请求会复用现有 API Key、模型路由、配额、用量和凭据轮换。当前支持字符串或消息数组形式的 `input`、`instructions`、函数 `tools`、`tool_choice`、`parallel_tool_calls`、`max_output_tokens`、`temperature`、`top_p`、`metadata`、`user`、`reasoning`/`reasoning_summary`、`function_call`/`function_call_output` 和基本流式输出。响应会提供稳定的 `id`、`created_at`、`status`、`incomplete_details`、`output_text`、reasoning output item，以及 function call 的非流式和 SSE 事件 envelope：
+Responses 请求会复用现有 API Key、模型路由、配额、用量和凭据轮换。当前支持字符串或消息数组形式的 `input`、`instructions`、函数 `tools`、`tool_choice`、`parallel_tool_calls`、`max_output_tokens`、`temperature`、`top_p`、`metadata`、`user`、`reasoning`/`reasoning_summary`、`function_call`/`function_call_output`、`input_image`/`image_url` 图像内容和基本流式输出。图像 URL 支持 `https://` 或 `image/png`、`image/jpeg`、`image/webp`、`image/gif` 的 base64 data URL，`detail` 可为 `low`、`high` 或 `auto`；单个 data URL 限制为 8 MiB。响应会提供稳定的 `id`、`created_at`、`status`、`incomplete_details`、`output_text`、reasoning output item，以及 function call 的非流式和 SSE 事件 envelope：
 
 ```bash
 curl http://127.0.0.1:8787/v1/responses \
@@ -186,7 +186,7 @@ curl http://127.0.0.1:8787/v1/responses \
   }'
 ```
 
-Responses 状态默认不保存；`store: true` 会在成功的非流式响应完成后保存规范化消息和 Responses envelope，流式响应只在完整收到上游结束事件后保存。保存记录按 API Key 隔离，支持同一 API Key 的 `previous_response_id` 链和字符串 `conversation`，跨 Key、过期或不存在的响应返回稳定的 `404 response_not_found`。状态记录默认按 `logging.retention_days`（默认 30 天）保留，`openresponsor prune` 和 `POST /api/v1/maintenance/prune` 会同时清理过期响应状态；普通请求日志不会保存原始 Responses body。图像输入、其他未实现字段以及无法安全转换到目标 Provider 的 reasoning 语义仍会返回明确错误，不会静默丢弃。
+Responses 状态默认不保存；`store: true` 会在成功的非流式响应完成后保存规范化消息和 Responses envelope，流式响应只在完整收到上游结束事件后保存。保存记录按 API Key 隔离，支持同一 API Key 的 `previous_response_id` 链和字符串 `conversation`，跨 Key、过期或不存在的响应返回稳定的 `404 response_not_found`。状态记录默认按 `logging.retention_days`（默认 30 天）保留，`openresponsor prune` 和 `POST /api/v1/maintenance/prune` 会同时清理过期响应状态；普通请求日志不会保存原始 Responses body。为避免把图片二进制写入状态，`store: true` 的消息历史会移除 inline data URL 图像，远程 `https://` 引用可以保留；图像输入、其他未实现字段以及无法安全转换到目标 Provider 的 reasoning 语义仍会返回明确错误，不会静默丢弃。
 
 ### 使用 OpenAI Embeddings API
 
@@ -622,7 +622,7 @@ enabled = true
 尚未实现（M5 后续切片及 M6+）：
 
 - 桌面端
-- Responses 的更完整状态语义、图像输入与更完整的工具事件语义
+- Responses 的更完整状态语义与更完整的工具事件语义
 - 更完整的 Azure 专属能力发现与资源级 deployment 管理
 - 更复杂的路由条件（按请求参数/上下文窗口选择目标）与参数级策略
 

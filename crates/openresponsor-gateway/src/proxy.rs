@@ -89,6 +89,9 @@ pub(crate) fn build_response_state(
     {
         messages.extend(assistant_messages.iter().cloned());
     }
+    let messages = openresponsor_protocol::responses::sanitize_messages_for_response_state(
+        &Value::Array(messages),
+    );
     Ok(ResponseState {
         id: id.to_string(),
         api_key_id: context.api_key_id.clone(),
@@ -102,7 +105,7 @@ pub(crate) fn build_response_state(
         previous_response_id: context.previous_response_id.clone(),
         conversation_id: context.conversation_id.clone(),
         output: response.clone(),
-        messages: Value::Array(messages),
+        messages,
         expires_at: context.expires_at,
     })
 }
@@ -2235,7 +2238,11 @@ async fn handle_proxy(
             .await;
             return failure.into_response();
         };
-        let Some(mut merged_messages) = previous.messages.as_array().cloned() else {
+        let previous_messages =
+            openresponsor_protocol::responses::sanitize_messages_for_response_state(
+                &previous.messages,
+            );
+        let Some(mut merged_messages) = previous_messages.as_array().cloned() else {
             let failure =
                 ApiFailure::internal(protocol, "Stored Responses message state is invalid.");
             record_failure(
@@ -2357,6 +2364,8 @@ async fn handle_proxy(
             .await;
             return failure.into_response();
         };
+        let messages =
+            openresponsor_protocol::responses::sanitize_messages_for_response_state(&messages);
         Some(ResponseStateContext {
             api_key_id,
             model: requested_model.clone(),

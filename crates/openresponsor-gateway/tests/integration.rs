@@ -3267,6 +3267,218 @@ async fn responses_api_converts_inputs_tools_and_non_streaming_output() {
 }
 
 #[tokio::test]
+async fn responses_api_accepts_images_and_keeps_inline_bytes_out_of_state() {
+    let harness = Harness::start().await;
+    harness
+        .seed_openai_provider(&["sk-responses-images"], None)
+        .await;
+    let (key, api_key) = harness.create_key(None).await;
+    let client = harness.client();
+
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "store": true,
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Describe these images."},
+                    {
+                        "type": "input_image",
+                        "image_url": "data:image/png;base64,aGVsbG8=",
+                        "detail": "high"
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "https://example.test/image.webp", "detail": "low"}
+                    }
+                ]
+            }]
+        }))
+        .send()
+        .await
+        .expect("responses image request");
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.expect("responses image json");
+    assert_eq!(body["status"], "completed");
+
+    let request = harness
+        .mock
+        .requests()
+        .into_iter()
+        .find(|request| request.path == "/v1/chat/completions")
+        .expect("image upstream request");
+    let content = request.body["messages"][0]["content"]
+        .as_array()
+        .expect("image content array");
+    assert_eq!(content[0]["text"], "Describe these images.");
+    assert_eq!(
+        content[1]["image_url"]["url"],
+        "data:image/png;base64,aGVsbG8="
+    );
+    assert_eq!(content[1]["image_url"]["detail"], "high");
+    assert_eq!(
+        content[2]["image_url"]["url"],
+        "https://example.test/image.webp"
+    );
+    assert_eq!(content[2]["image_url"]["detail"], "low");
+
+    let response_id = body["id"].as_str().expect("response id");
+    let stored_messages: String = sqlx::query_scalar(
+        "SELECT messages_json FROM response_states WHERE id = ? AND api_key_id = ?",
+    )
+    .bind(response_id)
+    .bind(&api_key.id)
+    .fetch_one(harness.store.pool())
+    .await
+    .expect("stored image messages");
+    assert!(!stored_messages.contains("aGVsbG8="));
+    assert!(stored_messages.contains("https://example.test/image.webp"));
+
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Stream this."},
+                    {
+                        "type": "input_image",
+                        "image_url": "https://example.test/stream.png",
+                        "detail": "auto"
+                    }
+                ]
+            }],
+            "stream": true
+        }))
+        .send()
+        .await
+        .expect("streaming image request");
+    assert_eq!(response.status(), 200);
+    let stream = response.text().await.expect("streaming image body");
+    assert!(stream.contains("event: response.created"));
+    assert!(stream.contains("event: response.completed"));
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn responses_api_rejects_invalid_images_and_filters_incapable_vision_models() {
+    let harness = Harness::start().await;
+    let (provider, model) = harness
+        .seed_openai_provider(&["sk-responses-image-errors"], None)
+        .await;
+    let mut stored = harness
+        .store
+        .get_model(&model.id)
+        .await
+        .expect("get image model")
+        .expect("image model exists");
+    stored.capabilities.vision = false;
+    harness
+        .store
+        .update_model(&stored)
+        .await
+        .expect("disable vision capability");
+    harness.add_model(&provider, "vision-model", None).await;
+    let (key, _) = harness.create_key(None).await;
+    let client = harness.client();
+
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "input": [{
+                "type": "input_image",
+                "image_url": "https://example.test/image.png"
+            }]
+        }))
+        .send()
+        .await
+        .expect("unauthenticated image request");
+    assert_eq!(response.status(), 401);
+    let error: Value = response.json().await.expect("unauthenticated image error");
+    assert_eq!(error["error"]["code"], "invalid_api_key");
+
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_image", "image_url": 42}]
+            }]
+        }))
+        .send()
+        .await
+        .expect("non-string image URL request");
+    assert_eq!(response.status(), 400);
+    let error: Value = response.json().await.expect("non-string image URL error");
+    assert_eq!(error["error"]["code"], "invalid_request");
+    assert!(error["error"]["message"]
+        .as_str()
+        .expect("image URL error message")
+        .contains("image_url"));
+
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{
+                    "type": "input_image",
+                    "image_url": "data:image/png;base64,aGVsbG8=",
+                    "unexpected": true
+                }]
+            }]
+        }))
+        .send()
+        .await
+        .expect("unknown image field request");
+    assert_eq!(response.status(), 400);
+    let error: Value = response.json().await.expect("unknown image field error");
+    assert!(error["error"]["message"]
+        .as_str()
+        .expect("unknown image field message")
+        .contains("unexpected"));
+
+    let response = client
+        .post(format!("{}/v1/responses", harness.base_url))
+        .header("authorization", format!("Bearer {key}"))
+        .json(&json!({
+            "model": "mock/mock-model",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{
+                    "type": "input_image",
+                    "image_url": "https://example.test/image.png"
+                }]
+            }]
+        }))
+        .send()
+        .await
+        .expect("vision capability request");
+    assert_eq!(response.status(), 400);
+    let error: Value = response.json().await.expect("vision capability error");
+    assert_eq!(error["error"]["code"], "capability_not_supported");
+    assert_eq!(harness.mock.request_count(), 0);
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn responses_api_persists_store_true_and_resumes_same_key_context() {
     let harness = Harness::start().await;
     harness
