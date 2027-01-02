@@ -118,13 +118,13 @@ Responses. Vision support depends on the selected model. The browser helper is
 optional and does not form the main desktop path.
 
 The desktop management workspace uses a project management layout: a compact
-top status bar, an adjustable three-level collapsible left navigation, a central
-work area, and centered closable editor modals. Providers are
+top status bar, three adjustable navigation columns, and a central work area.
+Providers are
 shown as cards with health, model and credential counts, filtering, grouping,
 enable/disable, testing and sync actions. Models are grouped by provider with
 search and capability labels. Routing provides an egui drag and drop canvas:
 drag a model from the palette onto a selected virtual model, move route nodes,
-inspect priority/weight/conditions/constraints in the centered editor, validate
+inspect priority/weight/conditions/constraints in the central workspace, validate
 duplicate or empty routes, and save route order through the Admin API. The
 desktop edits no SQLite directly.
 The Overview page refreshes health/readiness, Admin status, provider health,
@@ -153,8 +153,8 @@ server binary path. `Initialize data dir` runs the local `openresponsor init`
 command and holds a newly generated admin token in memory. `Start local serve`
 and `Stop local serve` manage only the process started by this window; the
 window can also refresh health/status for an already running gateway.
-The bottom-right gear opens a centered Settings modal that can save the API base
-URL and local listen configuration.
+The bottom-right gear switches the central work area to Settings, where the API
+base URL and local listen configuration can be saved.
 The desktop persists only language, scale, connection metadata and layout
 preferences in the operating system user configuration directory. Admin tokens,
 client keys, and provider secrets are never included in that file.
@@ -185,23 +185,22 @@ Settings includes **Prefer graphic mode**, saved with the other desktop
 preferences. Enabled mode uses color-coded vendor logos, locally painted
 gear/display/network/refresh/add/edit/delete/test/sync/expand/filter icons, and
 protocol/capability badges with tooltips. Action labels stay visible,
-especially for ambiguous or impactful operations. The left navigation has three
-levels: broad categories such as **Workbench**, **Model resources**, **Routing
-orchestration**, **Access control**, **Observability and operations**, and
-**System settings**; function groups such as Overview, Model Testing, Providers
-and connections, Model catalog, Route rules, Logs and usage, and Gateway
-connection; and actionable shortcuts such as connection test, provider/model
-sync, route validation, filtering, and preferences. Each level can expand or
-collapse, the current item is highlighted, and the sidebar divider can be
-dragged between 180 and 360 pixels. The width is persisted with other layout
-preferences. The top bar is intentionally compact and retains only the current
+especially for ambiguous or impactful operations. The left navigation has three fixed parallel columns: broad categories such as
+**Workbench**, **Model resources**, **Routing orchestration**, **Access control**,
+**Observability and operations**, and **System settings**; function groups such
+as Overview, Model Testing, Providers and connections, Model catalog, Route
+rules, Logs and usage, and Gateway connection; and actionable shortcuts such as
+connection test, provider/model sync, route validation, filtering, and
+preferences. Each column has its own scroll area, the current item is
+highlighted, and both dividers can be dragged to resize adjacent columns. The
+widths are persisted with other layout preferences. The top bar is intentionally compact and retains only the current
 workspace, health/admin status, and minimal connection/refresh/serve controls.
 Hover and keyboard focus apply visible background, border, and icon emphasis to
 navigation rows, icon buttons, cards, and the bottom-right Settings control.
 Settings is opened by a fixed gear button at the bottom right. Provider, model,
-virtual model, and route target forms open in a centered modal with an X/close
-button, Cancel, and Escape handling, so no right inspector panel can cover the
-main workspace. Disabled mode keeps the more text-forward layout. The language
+virtual model, route target, and connection forms replace the central workspace
+content with a back/cancel path; no right inspector or popup covers the main
+workspace. Disabled mode keeps the more text-forward layout. The language
 control retains Chinese and English choices; the existing 80/90/100/110/125/150%
 scale presets and Chinese font fallback are unchanged.
 
