@@ -741,11 +741,22 @@ pub(crate) async fn status(State(state): State<GatewayState>, request: Request) 
     if let Err(err) = state.inner.store.ping().await {
         return app_failure(AppError::Store(err)).into_response();
     }
+    let migration_status = match state.inner.store.migration_status().await {
+        Ok(status) => status,
+        Err(err) => return app_failure(AppError::Store(err)).into_response(),
+    };
     let retention_cleanup = state.retention_cleanup_status().await;
     json_response(
         200,
         &json!({
             "status": "ok",
+            "version": openresponsor_core::VERSION,
+            "build": {
+                "profile": openresponsor_core::BUILD_PROFILE,
+                "commit": openresponsor_core::BUILD_COMMIT,
+                "timestamp": openresponsor_core::BUILD_TIMESTAMP,
+            },
+            "schema": migration_status,
             "listen": state.inner.config.server.listen,
             "allow_remote": state.inner.config.server.allow_remote,
             "web_enabled": state.inner.config.web.enabled,

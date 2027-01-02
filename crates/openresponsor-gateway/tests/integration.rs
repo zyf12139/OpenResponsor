@@ -4407,6 +4407,16 @@ async fn admin_api_audit_export_import_and_metrics_work() {
     let status: Value = response.json().await.expect("status json");
     assert_eq!(status["status"], "ok");
     assert_eq!(status["admin_token_configured"], true);
+    assert_eq!(status["version"], openresponsor_core::VERSION);
+    assert_eq!(
+        status["build"]["profile"],
+        openresponsor_core::BUILD_PROFILE
+    );
+    assert_eq!(status["schema"]["compatible"], true);
+    assert_eq!(
+        status["schema"]["current_version"],
+        status["schema"]["latest_version"]
+    );
     assert!(status.get("admin_token_hash").is_none());
 
     let response = client
@@ -4537,4 +4547,48 @@ async fn admin_api_audit_export_import_and_metrics_work() {
     assert!(prune.get("usage_records_deleted").is_some());
 
     harness.shutdown().await;
+}
+
+#[test]
+fn release_artifacts_and_upgrade_docs_are_self_consistent() {
+    let cargo_toml = include_str!("../../../Cargo.toml");
+    let readme = include_str!("../../../README.md");
+    let changelog = include_str!("../../../CHANGELOG.md");
+    let deployment = include_str!("../../../docs/deployment.md");
+    let dockerfile = include_str!("../../../Dockerfile");
+    let dockerignore = include_str!("../../../.dockerignore");
+    let config_example = include_str!("../../../config.example.toml");
+    let migration_init = include_str!("../../openresponsor-store/migrations/0001_init.sql");
+    let migration_routing = include_str!("../../openresponsor-store/migrations/0002_routing.sql");
+    let migration_responses =
+        include_str!("../../openresponsor-store/migrations/0003_responses.sql");
+    let app_js = include_str!("../web/app.js");
+    let index_html = include_str!("../web/index.html");
+
+    assert!(cargo_toml.contains(&format!("version = \"{}\"", openresponsor_core::VERSION)));
+    assert!(readme.contains(&format!("当前版本：`{}`", openresponsor_core::VERSION)));
+    assert!(readme.contains("openresponsor about"));
+    assert!(readme.contains("openresponsor --data-dir ./data upgrade-check"));
+    assert!(changelog.contains(&format!(
+        "## [{}] - 2027-01-02",
+        openresponsor_core::VERSION
+    )));
+    assert!(deployment.contains("openresponsor --data-dir <data-dir> upgrade-check"));
+    assert!(deployment.contains("control-plane.json"));
+    assert!(deployment.contains("docker buildx build --platform"));
+    assert!(dockerfile.contains("COPY Cargo.toml Cargo.lock ./"));
+    assert!(dockerfile.contains("COPY crates ./crates"));
+    assert!(dockerfile.contains("VOLUME [\"/var/lib/openresponsor\"]"));
+    assert!(dockerfile.contains("USER openresponsor:openresponsor"));
+    assert!(dockerfile.contains("ENV OPENRESPONSOR_DATA_DIR=/var/lib/openresponsor"));
+    assert!(dockerfile.contains("HEALTHCHECK"));
+    assert!(dockerignore.contains("target"));
+    assert!(dockerignore.contains("data"));
+    assert!(config_example.contains("[web]"));
+    assert!(migration_init.contains("CREATE TABLE IF NOT EXISTS providers"));
+    assert!(migration_routing.contains("CREATE TABLE IF NOT EXISTS virtual_models"));
+    assert!(migration_responses.contains("CREATE TABLE IF NOT EXISTS response_states"));
+    assert!(index_html.contains("id=\"configuration-info\""));
+    assert!(app_js.contains("status.version"));
+    assert!(app_js.contains("schema.compatible"));
 }

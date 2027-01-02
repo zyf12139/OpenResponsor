@@ -346,7 +346,15 @@
   function renderConfiguration(status) {
     const cleanup = status.retention_cleanup || {};
     const deleted = cleanup.last_deleted || {};
+    const build = status.build || {};
+    const schema = status.schema || {};
     const items = [
+      ["Version", status.version || "Unknown"],
+      ["Build profile", build.profile || "Unknown"],
+      ["Build commit", build.commit || "Not set"],
+      ["Database schema", schema.compatible
+        ? `Compatible (${schema.current_version ?? "none"}/${schema.latest_version ?? "none"})`
+        : `Review required (${schema.current_version ?? "none"}/${schema.latest_version ?? "none"})`],
       ["Listen", status.listen],
       ["Remote access", status.allow_remote ? "Allowed" : "Loopback only"],
       ["Web UI", status.web_enabled ? "Enabled" : "Disabled"],

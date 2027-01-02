@@ -4,7 +4,9 @@
 
 A local-first, cross-platform model API gateway and centralized model manager written in Rust.
 
-> 当前进度：M0 工程底座 + M1 OpenAI-compatible 代理闭环 + M2 多提供商/多协议与虚拟模型路由 + M3 配额、管理 API 与可观测性 + M4 内嵌管理 Web UI 管理闭环 + M5 Responses、Gemini Provider、Azure OpenAI、Embeddings、Images、Audio Transcriptions、Audio Speech、Images edit/variations 与 Playground 第一切片。
+> 当前版本：`0.1.0`。版本唯一来源是根 `Cargo.toml` 的 `[workspace.package] version`；CLI `--version`/`about`、`/api/v1/status` 和 Settings 页面都读取同一版本。
+>
+> 当前进度：M0 工程底座 + M1 OpenAI-compatible 代理闭环 + M2 多提供商/多协议与虚拟模型路由 + M3 配额、管理 API 与可观测性 + M4 内嵌管理 Web UI 管理闭环 + M5 Responses、Gemini Provider、Azure OpenAI、Embeddings、Images、Audio Transcriptions、Audio Speech、Images edit/variations 与 Playground 第一切片 + M6 输入边界、日志脱敏、取消回归、保留清理、发布和升级校验。
 > 桌面端与更完整的协议语义等后续范围见会话规划 `plan.md` 与下文「当前范围」。
 
 ## 特性（M0–M5）
@@ -346,8 +348,10 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 
 | 命令 | 说明 |
 |---|---|
+| `about` / `version` | 显示统一版本、可选构建元数据、解析后的数据目录、配置路径和 master key 来源；不显示 token 或密钥 |
 | `init` | 初始化数据目录、`config.toml`、SQLite 数据库、master key、admin token |
-| `doctor` | 检查配置、数据库、master key、admin token、监听配置；失败返回非零退出码 |
+| `doctor` | 检查数据目录、配置、数据库、SQLite schema、master key、admin token、监听配置；失败返回非零退出码 |
+| `upgrade-check` | 在替换二进制前后检查本地状态、数据库迁移和配置兼容性；失败返回非零退出码 |
 | `serve [--retention-cleanup-enabled] [--retention-cleanup-interval-secs N] [--retention-cleanup-on-start] [--retention-days N]` | 前台启动代理服务；可用命令行参数临时启用/配置后台清理，支持 Ctrl-C/SIGTERM 优雅关闭 |
 | `provider add --name --kind --base-url [--auth-type] [--auth-header] [--api-version] [--header K=V] [--api-key-env V]` | 添加提供商（`--kind openai / openai-compatible / azure_openai / anthropic / ollama`），可选同时写入首个凭据 |
 | `provider credential-add --provider --label [--api-key-env V] [--priority]` | 为已有提供商添加凭据（优先级数字越小越先尝试） |
@@ -439,7 +443,8 @@ Playground 页面使用独立的客户端 API Key，不会复用或发送 admin 
 嵌入二进制，不需要 Node、静态资源目录或外部数据库。Linux、macOS、Windows
 分别分发对应平台的 release binary，并让每个平台的服务固定使用同一个
 `--data-dir`。升级时先停止服务，备份完整数据目录，再替换二进制、运行
-`doctor` 并检查 `/readyz`；不要删除或重新生成 `master.key`。
+`upgrade-check` 和 `doctor` 并检查 `/readyz`；不要删除或重新生成 `master.key`。
+`openresponsor about` 可显示版本、构建信息、实际数据目录和配置路径。
 
 默认只监听回环地址。对容器或反向代理使用非回环监听时，必须同时设置
 `server.allow_remote = true` 或 `OPENRESPONSOR_ALLOW_REMOTE=true`。网关本身不
@@ -447,6 +452,25 @@ Playground 页面使用独立的客户端 API Key，不会复用或发送 admin 
 终止 HTTPS、限制来源、正确转发 SSE，并设置足够的长连接和上游超时。服务模板
 位于 `deploy/`，只提供配置示例，不会自动安装系统服务。更完整的操作步骤见
 [`docs/deployment.md`](docs/deployment.md)。
+
+发布前可用以下命令验证构建和本地运行状态：
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --locked --release --bin openresponsor
+openresponsor --data-dir ./data about
+openresponsor --data-dir ./data upgrade-check
+```
+
+`upgrade-check` 会打开 SQLite 并执行内嵌 migrations，然后报告当前/最新 schema
+版本、待处理或异常 migration；请在替换二进制前先做完整目录备份。需要跨数据目录
+迁移时可另外使用 `openresponsor --data-dir ./old export --output control-plane.json`
+和目标目录的 `openresponsor --data-dir ./new import control-plane.json`。默认导出不含
+提供商密钥和可用的 API Key 校验值；`--include-secrets` 只应在受保护的迁移介质上使用，
+并且不会导出客户端 API Key 明文。完整恢复仍应复制 SQLite、`config.toml` 和同一
+master key；控制面导出/导入不能替代文件级备份。
 
 ## HTTP API（M1/M2）
 

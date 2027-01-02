@@ -32,6 +32,8 @@ pub struct Store {
     pool: SqlitePool,
 }
 
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
 #[derive(Debug, Clone, Default)]
 pub struct RequestLogFilter {
     pub api_key_id: Option<String>,
@@ -56,6 +58,31 @@ pub struct PruneStats {
     pub request_logs_deleted: u64,
     pub usage_records_deleted: u64,
     pub response_states_deleted: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MigrationInfo {
+    pub version: i64,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MigrationStatus {
+    pub current_version: Option<i64>,
+    pub latest_version: Option<i64>,
+    pub expected: Vec<MigrationInfo>,
+    pub applied: Vec<MigrationInfo>,
+    pub pending: Vec<MigrationInfo>,
+    pub unexpected: Vec<MigrationInfo>,
+    pub failed: Vec<MigrationInfo>,
+    pub compatible: bool,
+}
+
+#[derive(Debug, FromRow)]
+struct MigrationRow {
+    version: i64,
+    description: String,
+    success: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,7 +130,7 @@ impl Store {
     }
 
     async fn from_pool(pool: SqlitePool) -> Result<Self, StoreError> {
-        sqlx::migrate!("./migrations").run(&pool).await?;
+        MIGRATOR.run(&pool).await?;
         Ok(Self { pool })
     }
 
@@ -114,6 +141,72 @@ impl Store {
     pub async fn ping(&self) -> Result<(), StoreError> {
         sqlx::query("SELECT 1").fetch_one(&self.pool).await?;
         Ok(())
+    }
+
+    pub async fn migration_status(&self) -> Result<MigrationStatus, StoreError> {
+        let rows = sqlx::query_as::<_, MigrationRow>(
+            "SELECT version, description, success
+             FROM _sqlx_migrations
+             ORDER BY version",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let expected: Vec<MigrationInfo> = MIGRATOR
+            .iter()
+            .map(|migration| MigrationInfo {
+                version: migration.version,
+                description: migration.description.to_string(),
+            })
+            .collect();
+        let expected_versions: std::collections::BTreeSet<i64> =
+            expected.iter().map(|migration| migration.version).collect();
+        let applied: Vec<MigrationInfo> = rows
+            .iter()
+            .filter(|row| row.success != 0 && expected_versions.contains(&row.version))
+            .map(|row| MigrationInfo {
+                version: row.version,
+                description: row.description.clone(),
+            })
+            .collect();
+        let failed: Vec<MigrationInfo> = rows
+            .iter()
+            .filter(|row| row.success == 0)
+            .map(|row| MigrationInfo {
+                version: row.version,
+                description: row.description.clone(),
+            })
+            .collect();
+        let unexpected: Vec<MigrationInfo> = rows
+            .iter()
+            .filter(|row| row.success != 0 && !expected_versions.contains(&row.version))
+            .map(|row| MigrationInfo {
+                version: row.version,
+                description: row.description.clone(),
+            })
+            .collect();
+        let applied_versions: std::collections::BTreeSet<i64> =
+            applied.iter().map(|migration| migration.version).collect();
+        let pending = expected
+            .iter()
+            .filter(|migration| !applied_versions.contains(&migration.version))
+            .cloned()
+            .collect::<Vec<_>>();
+        let current_version = applied.iter().map(|migration| migration.version).max();
+        let latest_version = expected.iter().map(|migration| migration.version).max();
+        let compatible =
+            failed.is_empty() && unexpected.is_empty() && pending.is_empty() && !applied.is_empty();
+
+        Ok(MigrationStatus {
+            current_version,
+            latest_version,
+            expected,
+            applied,
+            pending,
+            unexpected,
+            failed,
+            compatible,
+        })
     }
 
     // ----- settings -----
@@ -1709,6 +1802,18 @@ mod tests {
         assert_eq!(store.list_providers().await.expect("list").len(), 1);
         assert!(store.delete_provider(&provider.id).await.expect("delete"));
         assert!(store.list_providers().await.expect("list").is_empty());
+    }
+
+    #[tokio::test]
+    async fn migration_status_matches_embedded_schema() {
+        let store = Store::in_memory().await.expect("store");
+        let status = store.migration_status().await.expect("migration status");
+        assert!(status.compatible);
+        assert_eq!(status.current_version, status.latest_version);
+        assert!(status.pending.is_empty());
+        assert!(status.unexpected.is_empty());
+        assert!(status.failed.is_empty());
+        assert_eq!(status.applied.len(), status.expected.len());
     }
 
     #[tokio::test]

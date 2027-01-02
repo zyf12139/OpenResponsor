@@ -89,6 +89,18 @@ The repository includes service templates for systemd, launchd, and Windows
 `New-Service` under `deploy/`; review paths and the service account before
 installing them.
 
+Check the binary and its resolved paths without starting the gateway:
+
+```text
+openresponsor --version
+openresponsor --data-dir ./data about
+```
+
+The version comes from the workspace package metadata. Optional commit and
+build timestamp fields are only shown when the binary was built with
+`OPENRESPONSOR_BUILD_COMMIT` or `OPENRESPONSOR_BUILD_TIMESTAMP`; no secret is
+read or printed by these commands.
+
 ## Network and TLS
 
 The default listen address is `127.0.0.1:8787`. A non-loopback address is
@@ -109,11 +121,32 @@ without TLS, network access control, and the admin token.
 
 ## Upgrade
 
-1. Stop the process and wait for graceful shutdown.
-2. Back up the complete data directory.
-3. Replace only the binary, keeping the data directory and master key.
-4. Run `openresponsor --data-dir <data-dir> doctor`.
-5. Start the new binary and inspect `/readyz` and the logs.
+Before replacing the binary:
+
+```text
+openresponsor --data-dir <data-dir> about
+openresponsor --data-dir <data-dir> doctor
+openresponsor --data-dir <data-dir> export --output <backup-dir>/control-plane.json
+```
+
+Stop the process and wait for graceful shutdown, then copy the complete
+`<data-dir>` directory to a protected backup location. A metadata-only export
+is useful for an auditable migration but does not replace the filesystem
+backup.
+
+Replace only the binary, keeping the data directory and master key. Before
+starting the new process, run:
+
+```text
+openresponsor --data-dir <data-dir> about
+openresponsor --data-dir <data-dir> upgrade-check
+openresponsor --data-dir <data-dir> doctor
+```
+
+`upgrade-check` opens the database using the new binary, runs the embedded
+SQLite migrations, validates the migration table, and reports pending,
+unexpected, or failed schema entries. Keep the previous binary until this
+check passes. Start the service only after the check and inspect `/readyz`.
 
 SQLite migrations run when the application opens the database. Do not copy an
 old `config.toml` over a newer one without reviewing new defaults. Keep the
@@ -129,7 +162,55 @@ auditable migration, but it is not a replacement for a full backup of the
 SQLite database and key material.
 
 To restore, stop the gateway, replace the data directory with the backup,
-restore ownership and permissions for the service account, run `doctor`, and
-start the same or a compatible release. If the master key is lost, encrypted
-provider credentials cannot be recovered; add them again after restoring the
-database.
+restore ownership and permissions for the service account, then run:
+
+```text
+openresponsor --data-dir <restored-dir> upgrade-check
+openresponsor --data-dir <restored-dir> doctor
+```
+
+Start the same or a compatible release only after both checks pass. If the
+master key is lost, encrypted provider credentials cannot be recovered; add
+them again after restoring the database. An environment-backed key must be
+re-injected with the same value, and a keychain-backed key must be available
+from the same OS account/keychain.
+
+For a control-plane migration into a newly initialized directory:
+
+```text
+openresponsor --data-dir <new-dir> init
+openresponsor --data-dir <new-dir> import <backup-dir>/control-plane.json
+openresponsor --data-dir <new-dir> upgrade-check
+```
+
+The import skips entries that already exist. Provider secrets can be included
+only with the explicitly sensitive `--include-secrets` export option; client
+API Key plaintext is never exported, so recreate those keys when a metadata
+only export is used.
+
+## Release verification
+
+The release binary embeds the SPA and migrations. Run these checks from the
+repository before packaging:
+
+```text
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --locked --release --bin openresponsor
+node --check crates\openresponsor-gateway\web\app.js
+```
+
+The Dockerfile copies `Cargo.lock` and the complete `crates` tree, uses the
+release binary as its only application artifact, creates a persistent data
+volume, runs as `openresponsor`, and probes `/healthz`. Docker platform
+selection is explicit at build time; for example:
+
+```text
+docker buildx build --platform linux/amd64 --tag openresponsor:local .
+```
+
+The resulting image still needs a runtime smoke check with a persistent
+volume. The repository's integration tests statically verify the embedded Web
+UI markers, migrations, Docker inputs, non-root user, volume, and documented
+upgrade commands when Docker is not installed on the development machine.

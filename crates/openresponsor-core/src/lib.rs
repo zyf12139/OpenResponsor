@@ -9,6 +9,16 @@ pub use model_catalog::*;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+/// The single application version comes from the workspace package metadata.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const BUILD_PROFILE: &str = if cfg!(debug_assertions) {
+    "debug"
+} else {
+    "release"
+};
+pub const BUILD_COMMIT: Option<&str> = option_env!("OPENRESPONSOR_BUILD_COMMIT");
+pub const BUILD_TIMESTAMP: Option<&str> = option_env!("OPENRESPONSOR_BUILD_TIMESTAMP");
+
 pub fn now() -> DateTime<Utc> {
     Utc::now()
 }
@@ -65,8 +75,14 @@ pub fn json_exceeds_nesting_depth(value: &serde_json::Value, max_depth: usize) -
 
 #[cfg(test)]
 mod tests {
-    use super::{json_exceeds_nesting_depth, sanitize_credential_error};
+    use super::{json_exceeds_nesting_depth, sanitize_credential_error, VERSION};
     use serde_json::json;
+
+    #[test]
+    fn exposes_workspace_version() {
+        assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
+        assert!(!VERSION.is_empty());
+    }
 
     #[test]
     fn sanitizes_upstream_body_and_transport_details() {

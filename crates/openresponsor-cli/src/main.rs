@@ -21,7 +21,7 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(
     name = "openresponsor",
-    version,
+    version = openresponsor_core::VERSION,
     about = "Local-first model API gateway and centralized model manager"
 )]
 struct Cli {
@@ -40,10 +40,16 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Print version and build/runtime path information
+    About,
+    /// Print the application version
+    Version,
     /// Initialize data directory, config template, database, master key and admin token
     Init,
     /// Check configuration, database, master key and admin setup
     Doctor,
+    /// Check database migrations and local state before or after an upgrade
+    UpgradeCheck,
     /// Run the gateway server in the foreground
     Serve {
         /// Enable the background retention cleanup for this process
@@ -429,11 +435,16 @@ async fn run(cli: Cli) -> Result<i32> {
         json,
         command,
     } = cli;
+    if matches!(&command, Command::Version) {
+        return cmd_version(json);
+    }
     let loaded = openresponsor_config::load(data_dir.as_deref(), config.as_deref())?;
 
     match command {
+        Command::About => cmd_about(loaded, json),
         Command::Init => cmd_init(loaded, json).await,
         Command::Doctor => cmd_doctor(loaded, json).await,
+        Command::UpgradeCheck => cmd_upgrade_check(loaded, json).await,
         Command::Serve {
             retention_cleanup_enabled,
             retention_cleanup_interval_secs,
@@ -483,6 +494,7 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Command::Audit { limit, offset } => cmd_audit(loaded, limit, offset, json).await,
         Command::Prune { days } => cmd_prune(loaded, days, json).await,
+        Command::Version => unreachable!("version is handled before configuration loading"),
     }
 }
 
@@ -493,6 +505,75 @@ struct LogsArgs {
     model: Option<String>,
     status: Option<i32>,
     since: Option<String>,
+}
+
+fn about_value(loaded: &LoadedConfig) -> serde_json::Value {
+    json!({
+        "name": "OpenResponsor",
+        "version": openresponsor_core::VERSION,
+        "build": {
+            "profile": openresponsor_core::BUILD_PROFILE,
+            "commit": openresponsor_core::BUILD_COMMIT,
+            "timestamp": openresponsor_core::BUILD_TIMESTAMP,
+        },
+        "data_dir": loaded.data_dir.to_string_lossy(),
+        "config_path": loaded.config_path.to_string_lossy(),
+        "config_exists": loaded.config_exists,
+        "path_resolution": {
+            "data_dir": "--data-dir > OPENRESPONSOR_DATA_DIR > config.data.dir > platform default",
+            "config": "--config > <data-dir>/config.toml",
+        },
+        "master_key_source": loaded.config.security.master_key_source.as_str(),
+    })
+}
+
+fn cmd_about(loaded: LoadedConfig, json_output: bool) -> Result<i32> {
+    let details = about_value(&loaded);
+    if json_output {
+        print_json(&details)?;
+    } else {
+        println!("OpenResponsor {}", openresponsor_core::VERSION);
+        println!(
+            "  build:       {}",
+            details["build"]["profile"].as_str().unwrap_or("unknown")
+        );
+        println!(
+            "  commit:      {}",
+            details["build"]["commit"].as_str().unwrap_or("not set")
+        );
+        println!(
+            "  built:       {}",
+            details["build"]["timestamp"].as_str().unwrap_or("not set")
+        );
+        println!("  data dir:    {}", loaded.data_dir.display());
+        println!(
+            "  config:      {} ({})",
+            loaded.config_path.display(),
+            if loaded.config_exists {
+                "loaded"
+            } else {
+                "not found; defaults apply"
+            }
+        );
+        println!(
+            "  master key:  {}",
+            loaded.config.security.master_key_source.as_str()
+        );
+        println!("  path source: --data-dir > OPENRESPONSOR_DATA_DIR > config.data.dir > platform default");
+    }
+    Ok(0)
+}
+
+fn cmd_version(json_output: bool) -> Result<i32> {
+    if json_output {
+        print_json(&json!({
+            "name": "OpenResponsor",
+            "version": openresponsor_core::VERSION,
+        }))?;
+    } else {
+        println!("OpenResponsor {}", openresponsor_core::VERSION);
+    }
+    Ok(0)
 }
 
 async fn cmd_init(loaded: LoadedConfig, json: bool) -> Result<i32> {
@@ -555,6 +636,59 @@ async fn cmd_doctor(loaded: LoadedConfig, json: bool) -> Result<i32> {
                 check.detail
             );
         }
+    }
+    Ok(if all_ok { 0 } else { 1 })
+}
+
+async fn cmd_upgrade_check(loaded: LoadedConfig, json: bool) -> Result<i32> {
+    let report = openresponsor_app::doctor(&loaded).await;
+    let all_ok = report.all_ok();
+    if json {
+        let checks: Vec<_> = report
+            .checks
+            .iter()
+            .map(|check| {
+                json!({
+                    "name": check.name,
+                    "ok": check.ok,
+                    "detail": check.detail,
+                })
+            })
+            .collect();
+        print_json(&json!({
+            "command": "upgrade-check",
+            "version": openresponsor_core::VERSION,
+            "data_dir": loaded.data_dir.to_string_lossy(),
+            "config_path": loaded.config_path.to_string_lossy(),
+            "compatible": all_ok,
+            "checks": checks,
+            "next": if all_ok {
+                "safe to start this binary after reviewing the backup"
+            } else {
+                "resolve failed checks before starting or importing data"
+            },
+        }))?;
+    } else {
+        println!(
+            "OpenResponsor upgrade check for {}",
+            loaded.data_dir.display()
+        );
+        for check in &report.checks {
+            println!(
+                "[{}] {}: {}",
+                if check.ok { "OK" } else { "FAIL" },
+                check.name,
+                check.detail
+            );
+        }
+        println!(
+            "{}",
+            if all_ok {
+                "Upgrade check passed. Keep the backup and start the new binary."
+            } else {
+                "Upgrade check failed. Resolve the checks before starting or importing data."
+            }
+        );
     }
     Ok(if all_ok { 0 } else { 1 })
 }
@@ -1637,5 +1771,35 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{about_value, cmd_version};
+    use openresponsor_config::{BootstrapConfig, LoadedConfig};
+    use std::path::PathBuf;
+
+    #[test]
+    fn about_reports_shared_version_and_resolved_paths() {
+        let loaded = LoadedConfig {
+            config: BootstrapConfig::default(),
+            data_dir: PathBuf::from("data"),
+            config_path: PathBuf::from("data/config.toml"),
+            config_exists: false,
+        };
+        let value = about_value(&loaded);
+        assert_eq!(value["version"], openresponsor_core::VERSION);
+        assert_eq!(value["data_dir"], "data");
+        assert_eq!(value["config_path"], "data/config.toml");
+        assert_eq!(value["config_exists"], false);
+        assert!(value["path_resolution"]["data_dir"]
+            .as_str()
+            .is_some_and(|text| text.contains("OPENRESPONSOR_DATA_DIR")));
+    }
+
+    #[test]
+    fn version_command_does_not_need_configuration() {
+        assert_eq!(cmd_version(true).expect("version output"), 0);
     }
 }

@@ -259,6 +259,24 @@ pub async fn init(loaded: LoadedConfig) -> Result<InitOutcome, AppError> {
 pub async fn doctor(loaded: &LoadedConfig) -> DoctorReport {
     let mut report = DoctorReport::default();
 
+    match fs::metadata(&loaded.data_dir) {
+        Ok(metadata) if metadata.is_dir() => report.push(
+            "data directory",
+            true,
+            format!("{}", loaded.data_dir.display()),
+        ),
+        Ok(_) => report.push(
+            "data directory",
+            false,
+            format!("{} is not a directory", loaded.data_dir.display()),
+        ),
+        Err(err) => report.push(
+            "data directory",
+            false,
+            format!("{} is unavailable: {err}", loaded.data_dir.display()),
+        ),
+    }
+
     match loaded.config.validate() {
         Ok(()) => report.push(
             "config",
@@ -274,6 +292,27 @@ pub async fn doctor(loaded: &LoadedConfig) -> DoctorReport {
             Ok(store) => match store.ping().await {
                 Ok(()) => {
                     report.push("database", true, format!("ok ({})", db_path.display()));
+                    match store.migration_status().await {
+                        Ok(status) => {
+                            let current = status
+                                .current_version
+                                .map_or_else(|| "none".to_string(), |value| value.to_string());
+                            let latest = status
+                                .latest_version
+                                .map_or_else(|| "none".to_string(), |value| value.to_string());
+                            report.push(
+                                "schema",
+                                status.compatible,
+                                format!(
+                                    "migration {current}/{latest}; pending={}, unexpected={}, failed={}",
+                                    status.pending.len(),
+                                    status.unexpected.len(),
+                                    status.failed.len()
+                                ),
+                            );
+                        }
+                        Err(err) => report.push("schema", false, err.to_string()),
+                    }
                     Some(store)
                 }
                 Err(err) => {
